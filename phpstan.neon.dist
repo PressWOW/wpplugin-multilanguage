@@ -1,0 +1,19 @@
+parameters:
+	phpVersion: 80500
+	level: 6
+	treatPhpDocTypesAsCertain: false
+	tmpDir: .phpstan-cache
+	paths:
+		- presswow-multilanguage.php
+		- uninstall.php
+		- src
+	scanFiles:
+		- vendor/php-stubs/wordpress-stubs/wordpress-stubs.php
+		- vendor/php-stubs/wp-cli-stubs/wp-cli-stubs.php
+		- qa/phpstan-stubs/plugin-constants.stub
+	excludePaths:
+		analyse:
+			- vendor
+			- node_modules (?)
+			- build (?)
+			- bin

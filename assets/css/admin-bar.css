@@ -1,0 +1,46 @@
+/**
+ * PressWOW Multi-Language administration toolbar.
+ */
+
+#wpadminbar .pwmlang-admin-bar__label {
+	align-items: center;
+	display: inline-flex;
+	gap: 6px;
+}
+
+#wpadminbar .pwmlang-admin-bar__flag {
+	border-radius: 1px;
+	box-shadow: 0 0 0 1px rgb(255 255 255 / 22%);
+	display: block;
+	flex: 0 0 auto;
+	height: 14px;
+	object-fit: cover;
+	width: 20px;
+}
+
+#wpadminbar .pwmlang-admin-bar__flag--empty {
+	background: rgb(255 255 255 / 12%);
+	box-shadow: inset 0 0 0 1px rgb(255 255 255 / 22%);
+}
+
+#wpadminbar .pwmlang-admin-bar__globe {
+	align-items: center;
+	display: inline-flex;
+	float: none;
+	height: 16px;
+	justify-content: center;
+	line-height: 16px;
+	margin: 0;
+	padding: 0;
+	width: 16px;
+}
+
+#wpadminbar .pwmlang-admin-bar__globe svg {
+	fill: currentcolor;
+	height: 16px;
+	width: 16px;
+}
+
+#wpadminbar .pwmlang-admin-bar__check {
+	margin-inline-start: 4px;
+}

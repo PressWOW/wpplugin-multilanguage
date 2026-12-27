@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit bootstrap="tests/bootstrap.php" colors="true">
+	<testsuites>
+		<testsuite name="PressWOW Multi-Language Integration">
+			<directory>tests/phpunit</directory>
+			<exclude>tests/phpunit/features/query</exclude>
+		</testsuite>
+		<testsuite name="PressWOW Multi-Language Unit">
+			<directory suffix="Test.php">qa/phpunittests/Unit</directory>
+			<exclude>qa/phpunittests/Unit/features/updates/Console_Update_Client_Test.php</exclude>
+		</testsuite>
+		<testsuite name="query">
+			<directory suffix="Test.php">tests/phpunit/features/query</directory>
+		</testsuite>
+	</testsuites>
+	<coverage>
+		<include>
+			<file>presswow-multilanguage.php</file>
+			<directory suffix=".php">src</directory>
+		</include>
+		<exclude>
+			<directory>vendor</directory>
+			<directory>tests</directory>
+			<directory>qa</directory>
+			<directory>bin</directory>
+		</exclude>
+	</coverage>
+	<php>
+		<env name="WP_PHPUNIT__TABLE_PREFIX" value="wptests_"/>
+	</php>
+</phpunit>

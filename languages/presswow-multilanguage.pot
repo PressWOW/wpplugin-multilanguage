@@ -1,0 +1,1423 @@
+# Copyright (C) 2026 PressWOW
+# This file is distributed under the Proprietary.
+msgid ""
+msgstr ""
+"Project-Id-Version: PressWOW Multi-Language 0.4.0\n"
+"Report-Msgid-Bugs-To: https://github.com/PressWOW/wp-plugin-multilanguage/issues\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"POT-Creation-Date: 2026-08-13T14:54:09+00:00\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"X-Generator: WP-CLI 2.12.0\n"
+"X-Domain: presswow-multilanguage\n"
+
+#. Plugin Name of the plugin
+#: presswow-multilanguage.php
+msgid "PressWOW Multi-Language"
+msgstr ""
+
+#. Plugin URI of the plugin
+#: presswow-multilanguage.php
+msgid "https://presswow.com/multilanguage"
+msgstr ""
+
+#. Description of the plugin
+#: presswow-multilanguage.php
+msgid "Folder-based multilingual content management for WordPress."
+msgstr ""
+
+#. Author of the plugin
+#: presswow-multilanguage.php
+msgid "PressWOW"
+msgstr ""
+
+#. Author URI of the plugin
+#: presswow-multilanguage.php
+msgid "https://presswow.com"
+msgstr ""
+
+#. translators: %s: Required PHP version.
+#. translators: %s: required PHP version.
+#: presswow-multilanguage.php:66
+#: src/Generated/Plugin_Kernel.php:45
+#, php-format
+msgid "PressWOW Multi-Language requires PHP %s or higher."
+msgstr ""
+
+#. translators: %s: Required WordPress version.
+#. translators: %s: required WordPress version.
+#: presswow-multilanguage.php:74
+#: src/Generated/Plugin_Kernel.php:53
+#, php-format
+msgid "PressWOW Multi-Language requires WordPress %s or higher."
+msgstr ""
+
+#: src/Admin/Admin_Assets.php:66
+msgid "Taxonomy changes are unavailable when selected posts use different languages."
+msgstr ""
+
+#: src/Admin/Admin_Assets.php:67
+msgid "Taxonomy changes are unavailable because the post language could not be determined."
+msgstr ""
+
+#: src/Admin/Admin_Assets.php:94
+msgid "Saving…"
+msgstr ""
+
+#: src/Admin/Admin_Assets.php:95
+msgid "Saved."
+msgstr ""
+
+#: src/Admin/Admin_Assets.php:96
+msgid "The language change could not be saved."
+msgstr ""
+
+#. translators: 1: Language being deleted. 2: Replacement language.
+#: src/Admin/Admin_Assets.php:98
+#, php-format
+msgid "Delete %1$s and move its content to %2$s? This cannot be undone after reassignment starts."
+msgstr ""
+
+#: src/Admin/Admin_Bar.php:91
+msgid "All languages"
+msgstr ""
+
+#: src/Admin/Admin_Context.php:86
+msgid "You are not allowed to change the language context."
+msgstr ""
+
+#: src/Admin/Admin_Context.php:90
+msgid "The selected language is unavailable."
+msgstr ""
+
+#: src/Admin/Comment_List.php:86
+#: src/Admin/Settings/Languages_Tab.php:54
+#: src/Admin/Settings/Languages_Tab.php:63
+#: src/Admin/Settings/Languages_Tab.php:82
+#: src/js/editor/CurrentPostPanel.js:17
+msgid "Language"
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:42
+#: src/Admin/Language_Deletion_Page.php:43
+#: src/Admin/Language_Deletion_Page.php:59
+#: src/Admin/Settings/Languages_Tab.php:121
+msgid "Delete language"
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:52
+#: src/Admin/Language_Deletion_Page.php:102
+msgid "You are not allowed to delete multilingual languages."
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:63
+msgid "Back to Languages"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Language_Deletion_Page.php:70
+#, php-format
+msgid "%s becomes inactive immediately. A background task then moves its content before removing the language."
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:75
+msgid "Posts, pages, media, terms, and comments are preserved. If the destination already has a translation in the same group, the moved item is kept and detached from that group. Language-specific option values are removed."
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:81
+msgid "Move existing content to"
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:83
+#: src/Admin/Settings/Languages_Tab.php:135
+msgid "Select a language…"
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:89
+msgid "The migration runs in the background. You can cancel it only before content reassignment starts."
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:91
+msgid "Confirm deletion"
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:92
+#: src/Admin/Operations_Status.php:77
+msgid "Cancel"
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:115
+msgid "The language deletion could not be started."
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:127
+msgid "Choose a different active language for the existing content."
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:150
+msgid "The requested language is not registered."
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:153
+msgid "Choose another active default language before deleting this language."
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:163
+msgid "This language is unavailable while a background language operation is running."
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:175
+msgid "Add or activate another language before deleting this language."
+msgstr ""
+
+#: src/Admin/Language_Deletion_Page.php:216
+msgid "Language deletion started."
+msgstr ""
+
+#: src/Admin/Operations_Status.php:27
+msgid "No background tasks"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:27
+msgid "Language changes and content preparation will appear here."
+msgstr ""
+
+#: src/Admin/Operations_Status.php:30
+msgid "Background tasks"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:30
+msgid "Task"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:30
+#: src/Admin/Operations_Status.php:58
+#: src/Sync/Built_In_Field_Catalog.php:237
+msgid "Status"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:30
+#: src/Admin/Operations_Status.php:61
+msgid "Progress"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:30
+#: src/Admin/Operations_Status.php:64
+#: src/Admin/Settings/Languages_Tab.php:54
+#: src/Admin/Settings/Languages_Tab.php:75
+#: src/Admin/Settings/Languages_Tab.php:82
+msgid "Actions"
+msgstr ""
+
+#. translators: %d: Number of processed items.
+#: src/Admin/Operations_Status.php:63
+#, php-format
+msgid "%d item"
+msgid_plural "%d items"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/Admin/Operations_Status.php:68
+msgid "Retry"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:81
+msgid "No actions available"
+msgstr ""
+
+#. translators: 1: Previous language code. 2: New language code.
+#: src/Admin/Operations_Status.php:91
+#, php-format
+msgid "Change language code from %1$s to %2$s"
+msgstr ""
+
+#. translators: %s: Language code.
+#: src/Admin/Operations_Status.php:93
+#, php-format
+msgid "Remove %s"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:94
+msgid "Prepare existing content"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:95
+msgid "Prepare media translations"
+msgstr ""
+
+#. translators: %s: Language code.
+#: src/Admin/Operations_Status.php:97
+#, php-format
+msgid "Prepare media for %s"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:98
+msgid "Index shared media files"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:99
+msgid "Background maintenance"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:105
+#: src/Admin/Operations_Status.php:111
+msgid "Waiting"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:106
+msgid "In progress"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:107
+msgid "Complete"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:108
+msgid "Failed"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:109
+msgid "Cancelling"
+msgstr ""
+
+#: src/Admin/Operations_Status.php:110
+msgid "Cancelled"
+msgstr ""
+
+#. translators: 1: Action label. 2: Background operation type.
+#: src/Admin/Operations_Status.php:118
+#, php-format
+msgid "%1$s %2$s operation"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Post_List.php:72
+#: src/Admin/Term_List.php:56
+#, php-format
+msgid "%s translation"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Post_List.php:138
+#: src/Admin/Term_List.php:139
+#, php-format
+msgid "Edit %s translation"
+msgstr ""
+
+#: src/Admin/Post_List.php:139
+#: src/Admin/Settings/Languages_Tab.php:75
+#: src/Admin/Term_List.php:140
+#: src/js/editor/LanguageRow.js:27
+msgid "Edit"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Post_List.php:148
+#: src/Admin/Post_List.php:169
+#: src/Admin/Term_List.php:151
+#: src/Admin/Term_List.php:171
+#: src/js/editor/LanguageRow.js:77
+#, php-format,js-format
+msgid "Create %s translation"
+msgstr ""
+
+#: src/Admin/Post_List.php:149
+#: src/Admin/Term_List.php:152
+msgid "Create"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Post_List.php:185
+#: src/Admin/Term_List.php:189
+#: src/js/editor/LanguageRow.js:39
+#, php-format,js-format
+msgid "%s translation is unavailable"
+msgstr ""
+
+#: src/Admin/Post_List.php:186
+#: src/Admin/Term_List.php:190
+#: src/js/editor/LanguageRow.js:46
+msgid "Unavailable"
+msgstr ""
+
+#: src/Admin/Post_Translation_Creation_Action.php:34
+msgid "You cannot translate that post."
+msgstr ""
+
+#: src/Admin/Post_Translation_Creation_Action.php:66
+msgid "The attachment translation could not be created."
+msgstr ""
+
+#: src/Admin/Settings/Action_Handler.php:22
+msgid "The requested settings action is invalid."
+msgstr ""
+
+#: src/Admin/Settings/Content_Actions.php:28
+msgid "The requested content action is invalid."
+msgstr ""
+
+#: src/Admin/Settings/Content_Actions.php:46
+#: src/Admin/Settings/Content_Actions.php:52
+#: src/Admin/Settings/Content_Actions.php:59
+msgid "The submitted content modes are invalid."
+msgstr ""
+
+#: src/Admin/Settings/Content_Tab.php:32
+msgid "Content Types"
+msgstr ""
+
+#: src/Admin/Settings/Content_Tab.php:44
+msgid "Add an active default language before enabling multilingual content."
+msgstr ""
+
+#: src/Admin/Settings/Content_Tab.php:54
+msgid "Go to Languages"
+msgstr ""
+
+#: src/Admin/Settings/Content_Tab.php:59
+msgid "Post types"
+msgstr ""
+
+#: src/Admin/Settings/Content_Tab.php:60
+msgid "Taxonomies"
+msgstr ""
+
+#: src/Admin/Settings/Content_Tab.php:61
+msgid "Save content types"
+msgstr ""
+
+#: src/Admin/Settings/Content_Tab.php:74
+msgid "Content type"
+msgstr ""
+
+#: src/Admin/Settings/Content_Tab.php:74
+#: src/Admin/Settings/Content_Tab.php:103
+msgid "Off"
+msgstr ""
+
+#: src/Admin/Settings/Content_Tab.php:74
+#: src/Admin/Settings/Content_Tab.php:101
+msgid "Separate translations"
+msgstr ""
+
+#: src/Admin/Settings/Content_Tab.php:74
+#: src/Admin/Settings/Content_Tab.php:102
+msgid "One shared item"
+msgstr ""
+
+#. translators: 1: Content type label. 2: Multilingual mode label.
+#: src/Admin/Settings/Content_Tab.php:88
+#, php-format
+msgid "%1$s: %2$s"
+msgstr ""
+
+#: src/Admin/Settings/Fields_Actions.php:26
+msgid "The requested field action is invalid."
+msgstr ""
+
+#: src/Admin/Settings/Fields_Tab.php:32
+msgid "Copy Rules"
+msgstr ""
+
+#: src/Admin/Settings/Fields_Tab.php:40
+msgid "No copy rules yet"
+msgstr ""
+
+#: src/Admin/Settings/Fields_Tab.php:41
+msgid "Enable separate translations for a content type first."
+msgstr ""
+
+#: src/Admin/Settings/Fields_Tab.php:51
+msgid "Choose content types"
+msgstr ""
+
+#: src/Admin/Settings/Fields_Tab.php:68
+msgid "Field"
+msgstr ""
+
+#: src/Admin/Settings/Fields_Tab.php:68
+#: src/Admin/Settings/Fields_Tab.php:70
+msgid "Copy to new translation"
+msgstr ""
+
+#: src/Admin/Settings/Fields_Tab.php:68
+#: src/Admin/Settings/Fields_Tab.php:77
+msgid "Keep synchronized"
+msgstr ""
+
+#. translators: %s: Field label.
+#: src/Admin/Settings/Fields_Tab.php:73
+#, php-format
+msgid "Copy %s to a new translation"
+msgstr ""
+
+#: src/Admin/Settings/Fields_Tab.php:75
+#: src/Admin/Settings/Fields_Tab.php:82
+msgid "Not available"
+msgstr ""
+
+#. translators: %s: Field label.
+#: src/Admin/Settings/Fields_Tab.php:80
+#, php-format
+msgid "Keep %s synchronized"
+msgstr ""
+
+#: src/Admin/Settings/Fields_Tab.php:88
+msgid "Save field behavior"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Actions.php:50
+msgid "The requested language action is invalid."
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:30
+#: src/js/editor/LanguagesPanel.js:8
+msgid "Languages"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:51
+#: src/Admin/Settings/Languages_Tab.php:53
+msgid "Configured languages"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:54
+#: src/Admin/Settings/Languages_Tab.php:82
+msgid "Order"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:54
+#: src/Admin/Settings/Languages_Tab.php:70
+#: src/Admin/Settings/Languages_Tab.php:82
+msgid "Locale"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:54
+#: src/Admin/Settings/Languages_Tab.php:72
+#: src/Admin/Settings/Languages_Tab.php:82
+msgid "Active"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:54
+#: src/Admin/Settings/Languages_Tab.php:74
+#: src/Admin/Settings/Languages_Tab.php:82
+msgid "Default"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:60
+#, php-format
+msgid "Drag to reorder %s"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:68
+msgid "Show more details"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:72
+#, php-format
+msgid "%s active"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:74
+#, php-format
+msgid "Use %s as default"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:95
+#: src/Admin/Settings/Languages_Tab.php:151
+msgid "Language URL code"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:95
+#, php-format
+msgid "%s code"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:97
+#: src/Admin/Settings/Languages_Tab.php:152
+msgid "WordPress locale"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:97
+#, php-format
+msgid "%s locale"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:99
+#: src/Admin/Settings/Languages_Tab.php:153
+msgid "English name"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:99
+#, php-format
+msgid "%s name"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:101
+#: src/Admin/Settings/Languages_Tab.php:154
+msgid "Name in this language"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:101
+#, php-format
+msgid "%s native name"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:105
+#: src/Admin/Settings/Languages_Tab.php:158
+#: src/Admin/Settings/Languages_Tab.php:164
+msgid "Text direction"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:107
+#: src/Admin/Settings/Languages_Tab.php:160
+msgid "Left to right"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:108
+#: src/Admin/Settings/Languages_Tab.php:161
+msgid "Right to left"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:112
+#, php-format
+msgid "%s direction"
+msgstr ""
+
+#. translators: %s: Language name.
+#: src/Admin/Settings/Languages_Tab.php:116
+#: src/Admin/Settings/Languages_Tab.php:186
+#, php-format
+msgid "%s flag"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:119
+msgid "Done"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:120
+msgid "Choose another default language before deleting this language."
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:130
+#: src/Admin/Settings/Languages_Tab.php:171
+msgid "Add language"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:133
+msgid "Choose a language"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:145
+msgid "Custom language"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:149
+msgid "Advanced settings"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:167
+#: src/Admin/Settings/Languages_Tab.php:209
+msgid "Flag"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:170
+msgid "Activate this language"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:179
+msgid "Add your first language"
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:179
+msgid "Choose a language below to start."
+msgstr ""
+
+#: src/Admin/Settings/Languages_Tab.php:214
+msgid "No flag"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:21
+msgid "English"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:27
+msgid "United States"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:28
+msgid "United Kingdom"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:29
+msgid "Australia"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:33
+msgid "German"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:39
+#: src/Admin/Settings/Language_Preset_Catalog.php:51
+#: src/Admin/Settings/Language_Preset_Catalog.php:64
+msgid "Switzerland"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:40
+msgid "Germany"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:41
+msgid "Austria"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:45
+msgid "French"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:52
+msgid "France"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:53
+#: src/Admin/Settings/Language_Preset_Catalog.php:99
+msgid "Belgium"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:54
+msgid "Canada"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:58
+msgid "Italian"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:65
+msgid "Italy"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:69
+msgid "Spanish"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:75
+msgid "Spain"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:76
+msgid "Mexico"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:77
+msgid "Argentina"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:81
+msgid "Portuguese"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:87
+msgid "Brazil"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:88
+msgid "Portugal"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:92
+msgid "Dutch"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:98
+msgid "Netherlands"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:103
+msgid "Chinese"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:109
+msgid "Simplified Chinese"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:110
+msgid "Traditional Chinese"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:111
+msgid "Hong Kong"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:114
+msgid "Japanese"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:114
+msgid "Japan"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:115
+msgid "Korean"
+msgstr ""
+
+#: src/Admin/Settings/Language_Preset_Catalog.php:115
+msgid "South Korea"
+msgstr ""
+
+#: src/Admin/Settings/Operations_Actions.php:36
+msgid "The requested operation action is invalid."
+msgstr ""
+
+#: src/Admin/Settings/Operations_Tab.php:23
+msgid "Background Tasks"
+msgstr ""
+
+#: src/Admin/Settings_Page.php:52
+#: src/Admin/Settings_Page.php:53
+#: src/Admin/Settings_Page.php:127
+msgid "Multi-Language"
+msgstr ""
+
+#: src/Admin/Settings_Page.php:104
+msgid "You are not allowed to manage multilingual settings."
+msgstr ""
+
+#: src/Admin/Settings_Page.php:115
+msgid "The settings change could not be saved."
+msgstr ""
+
+#: src/Admin/Settings_Page.php:129
+msgid "Multi-Language settings"
+msgstr ""
+
+#: src/Admin/Settings_Page.php:153
+msgid "Settings saved."
+msgstr ""
+
+#: src/Admin/Settings_Page.php:153
+msgid "Settings could not be saved."
+msgstr ""
+
+#: src/Admin/Term_Translation_Creation_Action.php:36
+msgid "You cannot translate that term."
+msgstr ""
+
+#: src/Admin/Term_Translation_Creation_Action.php:41
+msgid "The source term no longer exists."
+msgstr ""
+
+#: src/Content/Post_Translation_Creator.php:78
+msgid "The source post is unavailable for translation."
+msgstr ""
+
+#: src/Content/Post_Translation_Creator.php:85
+msgid "This post type is not enabled for translations."
+msgstr ""
+
+#: src/Content/Post_Translation_Creator.php:92
+msgid "You are not allowed to translate this post."
+msgstr ""
+
+#: src/Content/Post_Translation_Creator.php:105
+msgid "You are not allowed to create this post type."
+msgstr ""
+
+#: src/Content/Post_Translation_Creator.php:117
+#: src/Terms/Term_Translation_Creation_Access.php:41
+#: src/Terms/Term_Translation_Creation_Service.php:123
+#: src/Terms/Term_Translation_Mutation_Commands.php:47
+#: src/Terms/Term_Translation_Mutation_Commands.php:76
+#: src/Terms/Term_Translation_Mutation_Commands.php:110
+#: src/Terms/Term_Translation_Mutation_Commands.php:126
+msgid "The target language is unavailable."
+msgstr ""
+
+#: src/Content/Post_Translation_Creator.php:129
+msgid "The source post has no language."
+msgstr ""
+
+#: src/Content/Post_Translation_Creator.php:170
+msgid "The target translation could not be attached because the group changed."
+msgstr ""
+
+#: src/Content/Post_Translation_Creator.php:180
+msgid "The post translation could not be created."
+msgstr ""
+
+#: src/Content/Post_Translation_Creator.php:312
+msgid "The requested translation is unavailable."
+msgstr ""
+
+#: src/Content/Post_Translation_Creator.php:323
+msgid "The translation was created but a later step could not finish. The saved post was preserved."
+msgstr ""
+
+#: src/Generated/Plugin_Kernel.php:189
+msgid "PressWOW Multi-Language cannot start because its Composer dependencies are missing."
+msgstr ""
+
+#: src/Integration/Post_Language_Change_Error_Mapper.php:27
+msgid "The post is unavailable for a language change."
+msgstr ""
+
+#: src/Integration/Post_Language_Change_Error_Mapper.php:32
+msgid "This post type is not enabled for language changes."
+msgstr ""
+
+#: src/Integration/Post_Language_Change_Error_Mapper.php:37
+msgid "You are not allowed to edit every affected post."
+msgstr ""
+
+#: src/Integration/Post_Language_Change_Error_Mapper.php:42
+#: src/REST/Context_Controller.php:90
+#: src/REST/Translation_REST_Errors.php:44
+#: src/js/editor/api.js:21
+msgid "The requested language is unavailable."
+msgstr ""
+
+#: src/Integration/Post_Language_Change_Error_Mapper.php:48
+msgid "This post has no pending language remapping."
+msgstr ""
+
+#: src/Integration/Post_Language_Change_Error_Mapper.php:53
+msgid "The post language conflicts with its translation group."
+msgstr ""
+
+#: src/Integration/Post_Language_Change_Error_Mapper.php:58
+msgid "The post language could not be changed."
+msgstr ""
+
+#: src/Integration/Post_Language_Change_Error_Mapper.php:69
+msgid "The previous language change still has dependent work to retry."
+msgstr ""
+
+#: src/Integration/Public_API.php:303
+msgid "You are not allowed to edit this post."
+msgstr ""
+
+#: src/Integration/Public_API.php:327
+msgid "You are not allowed to edit this term."
+msgstr ""
+
+#: src/Integration/Public_API.php:381
+msgid "Language mutations are available only for linked content."
+msgstr ""
+
+#: src/Jobs/Job_Runner.php:226
+msgid "You are not allowed to run multilingual background jobs."
+msgstr ""
+
+#: src/Languages/Language_Settings_Snapshot.php:37
+msgid "These language settings changed after you opened this page. Reload the page, review the latest values, and apply your changes again."
+msgstr ""
+
+#: src/Media/Attachment_Edit_Coordinator.php:158
+msgid "This shared attachment is already being edited. Reload it and try again."
+msgstr ""
+
+#: src/Media/Attachment_Edit_Coordinator.php:176
+msgid "This shared attachment is already being processed. Reload it and try again."
+msgstr ""
+
+#: src/Media/Attachment_Field_Registry.php:265
+#: src/Sync/Built_In_Field_Catalog.php:232
+msgid "Title"
+msgstr ""
+
+#: src/Media/Attachment_Field_Registry.php:266
+msgid "Caption"
+msgstr ""
+
+#: src/Media/Attachment_Field_Registry.php:267
+#: src/Sync/Built_In_Field_Catalog.php:248
+msgid "Description"
+msgstr ""
+
+#: src/Media/Attachment_Field_Registry.php:268
+msgid "Alternative text"
+msgstr ""
+
+#: src/Media/Attachment_Field_Registry.php:269
+msgid "Attached file"
+msgstr ""
+
+#: src/Media/Attachment_Field_Registry.php:270
+msgid "MIME type"
+msgstr ""
+
+#: src/Media/Attachment_Field_Registry.php:271
+msgid "Dimensions and generated sizes"
+msgstr ""
+
+#: src/Media/Attachment_Field_Registry.php:272
+msgid "Original image"
+msgstr ""
+
+#: src/Media/Attachment_Field_Registry.php:273
+msgid "Backup sizes"
+msgstr ""
+
+#: src/Media/Attachment_Field_Registry.php:274
+#: src/Sync/Built_In_Field_Catalog.php:242
+msgid "Parent"
+msgstr ""
+
+#: src/Media/Featured_Image_Language_Boundary.php:92
+msgid "The featured image has no translation in the post language."
+msgstr ""
+
+#: src/Query/Rest_Query_Filter.php:70
+msgid "Limit the collection to one registered language."
+msgstr ""
+
+#: src/REST/Context_Controller.php:100
+msgid "You are not allowed to change language context."
+msgstr ""
+
+#: src/REST/Context_Controller.php:109
+#: src/REST/Jobs_Controller.php:118
+#: src/REST/Object_Language_Controller.php:156
+#: src/REST/Post_Translations_Controller.php:225
+#: src/REST/Post_Translations_Controller.php:258
+#: src/REST/Settings_Controller.php:155
+#: src/REST/Term_Translations_Controller.php:225
+msgid "A valid REST nonce is required."
+msgstr ""
+
+#: src/REST/Fields_Controller.php:92
+msgid "You are not allowed to inspect multilingual fields."
+msgstr ""
+
+#: src/REST/Jobs_Controller.php:79
+msgid "The background job is unavailable or currently locked."
+msgstr ""
+
+#: src/REST/Jobs_Controller.php:88
+msgid "The background job was not found."
+msgstr ""
+
+#: src/REST/Jobs_Controller.php:93
+msgid "The background job changed concurrently."
+msgstr ""
+
+#: src/REST/Jobs_Controller.php:97
+msgid "The background job could not be retried."
+msgstr ""
+
+#: src/REST/Jobs_Controller.php:106
+msgid "You are not allowed to inspect background jobs."
+msgstr ""
+
+#: src/REST/Object_Language_Controller.php:152
+#: src/REST/Post_Translations_Controller.php:254
+#: src/REST/Term_Translations_Controller.php:221
+msgid "Authentication is required."
+msgstr ""
+
+#: src/REST/Object_Language_Controller.php:165
+#: src/REST/Post_Translations_Controller.php:221
+#: src/REST/Post_Translations_Controller.php:233
+#: src/REST/Post_Translations_Controller.php:273
+#: src/REST/Term_Translations_Controller.php:199
+#: src/REST/Term_Translations_Controller.php:234
+msgid "The requested object is unavailable."
+msgstr ""
+
+#: src/REST/Object_Language_Controller.php:181
+#: src/REST/Post_Translations_Controller.php:171
+#: src/REST/Post_Translations_Controller.php:204
+#: src/REST/Term_Translations_Controller.php:249
+#: src/js/editor/api.js:9
+msgid "You cannot edit every affected object."
+msgstr ""
+
+#: src/REST/Post_Translations_Controller.php:176
+#: src/js/editor/api.js:13
+msgid "The target language already has a translation."
+msgstr ""
+
+#: src/REST/Post_Translations_Controller.php:177
+#: src/REST/Post_Translations_Controller.php:206
+#: src/REST/Term_Translations_Controller.php:182
+msgid "The translation group changed."
+msgstr ""
+
+#: src/REST/Post_Translations_Controller.php:188
+msgid "The target object has an invalid language assignment."
+msgstr ""
+
+#: src/REST/Resource_Fields.php:260
+msgid "Exact two-character content language."
+msgstr ""
+
+#: src/REST/Resource_Fields.php:271
+msgid "Visible translation resources."
+msgstr ""
+
+#: src/REST/Settings_Controller.php:96
+msgid "The settings action is missing required data."
+msgstr ""
+
+#: src/REST/Settings_Controller.php:129
+msgid "The settings action is invalid."
+msgstr ""
+
+#: src/REST/Settings_Controller.php:134
+msgid "The settings change could not be persisted."
+msgstr ""
+
+#: src/REST/Settings_Controller.php:143
+msgid "You are not allowed to view multilingual settings."
+msgstr ""
+
+#: src/REST/Term_Translations_Controller.php:136
+msgid "The requested term is unavailable."
+msgstr ""
+
+#: src/REST/Term_Translations_Controller.php:144
+msgid "The created term could not be resolved."
+msgstr ""
+
+#: src/REST/Translation_Schemas.php:40
+msgid "Whether the editable post has stored translation-group membership; null outside post edit context."
+msgstr ""
+
+#: src/REST/Translation_Schemas.php:44
+msgid "Derived translation-member lifecycle states in post edit context."
+msgstr ""
+
+#: src/Routing/Rewrite_Manager.php:307
+msgid "PressWOW Multi-Language requires pretty permalinks. Language-folder routing is currently disabled."
+msgstr ""
+
+#: src/Settings/Settings_Commands.php:118
+msgid "The content mode changes could not be saved."
+msgstr ""
+
+#. translators: %s: comma-separated content type identifiers.
+#: src/Settings/Settings_Commands.php:121
+#, php-format
+msgid "The content mode changes were only partially saved. Completed: %s."
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:233
+msgid "Content"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:234
+msgid "Excerpt"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:235
+msgid "Author"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:236
+msgid "Publication date"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:238
+msgid "Comment status"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:239
+msgid "Ping status"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:240
+msgid "Password"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:241
+msgid "Menu order"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:243
+msgid "Template"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:244
+msgid "Featured image"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:245
+msgid "Taxonomy assignments"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:246
+msgid "Name"
+msgstr ""
+
+#: src/Sync/Built_In_Field_Catalog.php:247
+msgid "Slug"
+msgstr ""
+
+#: src/Terms/Stable_Term_Group_Authorization.php:51
+msgid "The term translation group changed while access was being checked. Please retry."
+msgstr ""
+
+#: src/Terms/Stable_Term_Group_Authorization.php:105
+#: src/Terms/Term_Update_Coordinator.php:239
+msgid "You are not allowed to edit every affected term."
+msgstr ""
+
+#: src/Terms/Term_Assignment_Coordinator.php:311
+msgid "Taxonomy assignments changed while their translations were being resolved. Please retry."
+msgstr ""
+
+#: src/Terms/Term_Assignment_Lock.php:59
+msgid "A nested taxonomy assignment attempted to leave the active synchronization scope."
+msgstr ""
+
+#: src/Terms/Term_Assignment_Lock.php:77
+msgid "Another language or taxonomy assignment change is in progress. Please retry."
+msgstr ""
+
+#: src/Terms/Term_Assignment_Policy.php:56
+#: src/Terms/Term_Assignment_REST_Adapter.php:92
+msgid "The post has no language for term assignment."
+msgstr ""
+
+#: src/Terms/Term_Assignment_Policy.php:106
+msgid "One or more assigned terms are unavailable."
+msgstr ""
+
+#: src/Terms/Term_Assignment_Policy.php:122
+msgid "Assigned terms must use the post language."
+msgstr ""
+
+#: src/Terms/Term_Assignment_Policy.php:175
+msgid "Remove or translate incompatible post assignments before changing this term language."
+msgstr ""
+
+#: src/Terms/Term_Assignment_REST_Adapter.php:183
+msgid "The requested post language is unavailable."
+msgstr ""
+
+#: src/Terms/Term_Collision_Filter.php:131
+#: src/Terms/Term_Update_Coordinator.php:165
+msgid "A term with that name or slug already exists in this language."
+msgstr ""
+
+#: src/Terms/Term_Collision_Lock.php:41
+msgid "Another term in this language scope is being changed. Please retry."
+msgstr ""
+
+#: src/Terms/Term_Parent_Language_Policy.php:59
+msgid "The parent term must use the same language as the child term."
+msgstr ""
+
+#: src/Terms/Term_Translation_Creation_Access.php:28
+#: src/Terms/Term_Translation_Creation_Service.php:77
+msgid "The source term is unavailable."
+msgstr ""
+
+#: src/Terms/Term_Translation_Creation_Access.php:32
+msgid "The source taxonomy is unavailable."
+msgstr ""
+
+#: src/Terms/Term_Translation_Creation_Access.php:35
+#: src/Terms/Term_Translation_Mutation_Commands.php:44
+#: src/Terms/Term_Translation_Mutation_Commands.php:87
+#: src/Terms/Term_Translation_Mutation_Commands.php:107
+msgid "The taxonomy is not enabled for multilingual terms."
+msgstr ""
+
+#: src/Terms/Term_Translation_Creation_Access.php:38
+msgid "You are not allowed to create term translations."
+msgstr ""
+
+#: src/Terms/Term_Translation_Creation_Access.php:48
+msgid "The source term has no language."
+msgstr ""
+
+#: src/Terms/Term_Translation_Creation_Service.php:120
+msgid "The term translation group changed."
+msgstr ""
+
+#: src/Terms/Term_Translation_Creation_Service.php:126
+msgid "The term translation could not be created."
+msgstr ""
+
+#: src/Terms/Term_Translation_Mutation_Commands.php:41
+msgid "The target term is unavailable."
+msgstr ""
+
+#: src/Terms/Term_Translation_Mutation_Commands.php:72
+#: src/Terms/Term_Translation_Mutation_Commands.php:78
+msgid "The term could not be linked to that translation group."
+msgstr ""
+
+#: src/Terms/Term_Translation_Mutation_Commands.php:96
+#: src/Terms/Term_Translation_Mutation_Commands.php:98
+msgid "The term could not be removed from its translation group."
+msgstr ""
+
+#: src/Terms/Term_Translation_Mutation_Commands.php:124
+msgid "The term language conflicts with its translation group."
+msgstr ""
+
+#: src/Terms/Term_Translation_Mutation_Commands.php:128
+msgid "The term language could not be changed."
+msgstr ""
+
+#: src/Terms/Term_Update_Coordinator.php:50
+#: src/Terms/Term_Update_Coordinator.php:102
+#: src/Terms/Term_Update_Coordinator.php:147
+msgid "The term does not belong to the requested taxonomy."
+msgstr ""
+
+#: src/Terms/Term_Update_Coordinator.php:75
+#: src/Terms/Term_Update_Coordinator.php:81
+msgid "The translated term update failed and its previous state could not be restored."
+msgstr ""
+
+#: src/Terms/Term_Update_Coordinator.php:83
+msgid "The translated term could not be updated."
+msgstr ""
+
+#: src/Translations/Post_Replacement_Coordinator.php:193
+msgid "Translations must use the same content type."
+msgstr ""
+
+#: src/js/admin/index.js:21
+msgid "Scrollable multilingual content list"
+msgstr ""
+
+#: src/js/editor/api.js:17
+msgid "The translation group changed. Reload and try again."
+msgstr ""
+
+#: src/js/editor/api.js:25
+msgid "The translation could not be assigned."
+msgstr ""
+
+#: src/js/editor/api.js:29
+msgid "A language update is still finishing. Try again shortly."
+msgstr ""
+
+#: src/js/editor/api.js:33
+msgid "Your session expired. Reload the editor and try again."
+msgstr ""
+
+#: src/js/editor/api.js:51
+msgid "The translation request failed. Reload and try again."
+msgstr ""
+
+#: src/js/editor/CurrentPostPanel.js:13
+msgid "Post language"
+msgstr ""
+
+#: src/js/editor/CurrentPostPanel.js:34
+msgid "Change language"
+msgstr ""
+
+#: src/js/editor/GroupActions.js:44
+msgid "This language already has a group member. Replace it?"
+msgstr ""
+
+#: src/js/editor/GroupActions.js:64
+msgid "Remove from translations"
+msgstr ""
+
+#: src/js/editor/GroupActions.js:72
+msgid "Link an existing post"
+msgstr ""
+
+#: src/js/editor/GroupActions.js:75
+msgid "Post ID"
+msgstr ""
+
+#: src/js/editor/GroupActions.js:84
+msgid "Translation language"
+msgstr ""
+
+#: src/js/editor/GroupActions.js:99
+msgid "Link post"
+msgstr ""
+
+#: src/js/editor/LanguageRow.js:25
+msgid "View"
+msgstr ""
+
+#: src/js/editor/LanguageRow.js:30
+msgid "Editing"
+msgstr ""
+
+#: src/js/editor/LanguageRow.js:52
+msgid "Current"
+msgstr ""
+
+#. translators: 1: Action, 2: Language name.
+#: src/js/editor/LanguageRow.js:59
+#, js-format
+msgid "%1$s %2$s translation"
+msgstr ""
+
+#: src/js/editor/LanguageRow.js:81
+msgid "Add"
+msgstr ""
+
+#. translators: %s: Current language name.
+#: src/js/editor/LanguagesPanel.js:15
+#, js-format
+msgid "Current language: %s"
+msgstr ""
+
+#: src/js/editor/save.js:11
+msgid "Save the current post before changing its translations."
+msgstr ""
+
+#: src/js/editor/save.js:19
+msgid "The editor could not save this post. Reload and try again."
+msgstr ""
+
+#: src/js/editor/TranslationGroupPanel.js:8
+msgid "Advanced"
+msgstr ""
+
+#: src/js/editor/TranslationSidebar.js:34
+msgid "Translations"
+msgstr ""
+
+#: src/js/editor/TranslationSidebar.js:46
+msgid "Loading translations…"
+msgstr ""
+
+#: src/js/editor/useTranslationSidebarController.js:103
+msgid "Translations updated."
+msgstr ""
+
+#: src/js/editor/useTranslationSidebarController.js:151
+msgid "This language was filled by another request. Replace that group member?"
+msgstr ""
+
+#: src/js/editor/useTranslationSidebarController.js:175
+msgid "Not linked to a translation group"
+msgstr ""
+
+#: src/js/editor/useTranslationSidebarController.js:179
+msgid "1 translation"
+msgstr ""
+
+#. translators: %d: Number of translations.
+#: src/js/editor/useTranslationSidebarController.js:181
+#, js-format
+msgid "%d translations"
+msgstr ""

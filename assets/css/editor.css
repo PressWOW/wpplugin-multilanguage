@@ -1,0 +1,129 @@
+.pwmlang-editor {
+	padding: 0;
+}
+
+.pwmlang-editor__loading {
+	align-items: center;
+	display: flex;
+	gap: 8px;
+}
+
+.pwmlang-editor__languages {
+	display: grid;
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+.pwmlang-editor__language-row {
+	align-items: center;
+	border-bottom: 1px solid var(--wpds-color-stroke-surface-neutral);
+	display: flex;
+	gap: 12px;
+	justify-content: space-between;
+	min-height: 40px;
+	padding: 4px 0;
+}
+
+.pwmlang-editor__language-row:last-child {
+	border-bottom: 0;
+}
+
+.pwmlang-editor__language-name,
+.pwmlang-editor__candidate {
+	align-items: center;
+	display: flex;
+	gap: 8px;
+}
+
+.pwmlang-editor__flag {
+	align-items: center;
+	display: inline-flex;
+	flex: 0 0 18px;
+	height: 12px;
+	justify-content: center;
+	width: 18px;
+}
+
+.pwmlang-editor__flag:empty {
+	background: var(--wpds-color-background-surface-neutral-weak);
+	border-radius: var(--wpds-border-radius-sm);
+	box-shadow: inset 0 0 0 1px var(--wpds-color-stroke-surface-neutral);
+}
+
+.pwmlang-editor__flag img {
+	display: block;
+	max-height: 12px;
+	max-width: 18px;
+}
+
+.pwmlang-editor__current,
+.pwmlang-editor__unavailable {
+	color: var(--wpds-color-foreground-content-neutral-weak);
+	font-size: 12px;
+}
+
+.pwmlang-editor__link-form {
+	display: grid;
+	gap: 12px;
+}
+
+.components-button + .pwmlang-editor__link-form {
+	border-top: 1px solid var(--wpds-color-stroke-surface-neutral);
+	margin-top: 16px;
+	padding-top: 16px;
+}
+
+.pwmlang-editor__link-help,
+.pwmlang-editor__link-impact,
+.pwmlang-editor__search-status {
+	color: var(--wpds-color-foreground-content-neutral-weak);
+	font-size: 12px;
+	margin: 0;
+}
+
+.pwmlang-editor__post-search {
+	border: 0;
+	margin: 0;
+	min-width: 0;
+	padding: 0;
+}
+
+.pwmlang-editor__link-impact {
+	color: var(--wpds-color-foreground-content-neutral);
+}
+
+.pwmlang-editor__language-control {
+	display: grid;
+	gap: 12px;
+}
+
+.pwmlang-editor__language-select {
+	align-items: end;
+	display: grid;
+	gap: 8px;
+	grid-template-columns: 18px minmax(0, 1fr);
+}
+
+.pwmlang-editor__language-select > .pwmlang-editor__flag {
+	margin-bottom: 14px;
+}
+
+.pwmlang-editor__language-select > :last-child {
+	min-width: 0;
+}
+
+.pwmlang-editor__candidate {
+	width: 100%;
+}
+
+.pwmlang-editor__candidate > :first-child {
+	flex: 1 1 auto;
+}
+
+.pwmlang-editor__chain {
+	color: var(--wpds-color-foreground-content-neutral-weak);
+	flex: 0 0 auto;
+	height: 16px;
+	width: 16px;
+}
