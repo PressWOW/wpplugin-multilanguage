@@ -7,153 +7,33 @@
 
 declare( strict_types=1 );
 
-use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
-use PressWOW\MultiLanguage\Jobs\Job_Store;
-use PressWOW\MultiLanguage\Database\Post_Language_Reader;
-use PressWOW\MultiLanguage\Database\Cache_Versions;
-use PressWOW\MultiLanguage\Database\Term_Language_Reader;
-use PressWOW\MultiLanguage\Database\Term_Identity_Reader;
-use PressWOW\MultiLanguage\Database\Translation_Group_Read_Model;
-use PressWOW\MultiLanguage\Integration\Translation_Visibility_Policy;
 use PressWOW\MultiLanguage\Context\Language_Context;
 use PressWOW\MultiLanguage\Context\Scoped_Context;
+use PressWOW\MultiLanguage\Database\Cache_Versions;
+use PressWOW\MultiLanguage\Database\Post_Language_Reader;
+use PressWOW\MultiLanguage\Database\Term_Identity_Reader;
+use PressWOW\MultiLanguage\Database\Term_Language_Reader;
+use PressWOW\MultiLanguage\Database\Translation_Group_Read_Model;
+use PressWOW\MultiLanguage\Integration\Translation_Visibility_Policy;
+use PressWOW\MultiLanguage\Jobs\Job_Store;
 use PressWOW\MultiLanguage\Languages\Flag_Registry;
 use PressWOW\MultiLanguage\Languages\Language_Availability;
 use PressWOW\MultiLanguage\Languages\Language_Catalog;
 use PressWOW\MultiLanguage\Languages\Language_Commands;
 use PressWOW\MultiLanguage\Languages\Language_Mutation_Commands;
 use PressWOW\MultiLanguage\Languages\Language_Validator;
-use PressWOW\MultiLanguage\Options\Multilingual_Settings_Validator;
-use PressWOW\MultiLanguage\Options\Settings_Repository;
+use PressWOW\MultiLanguage\Modes\Configuration\Taxonomy_Registry;
+use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
 use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
-use PressWOW\MultiLanguage\Modes\Content_Mode;
 use PressWOW\MultiLanguage\Modes\Linked\Backfill_Coordination_Repository;
 use PressWOW\MultiLanguage\Modes\Linked\Linked_Backfill_Coordinator;
 use PressWOW\MultiLanguage\Modes\Linked\Linked_Mode_Transitioner;
-use PressWOW\MultiLanguage\Modes\Linked\Linked_Object_Type;
-use PressWOW\MultiLanguage\Modes\Linked\Registration_Opt_In_Activator;
+use PressWOW\MultiLanguage\Options\Multilingual_Settings_Validator;
+use PressWOW\MultiLanguage\Options\Settings_Repository;
 use PressWOW\MultiLanguage\Routing\Hreflang;
 use PressWOW\MultiLanguage\Routing\Link_Resolver;
-use PressWOW\MultiLanguage\Modes\Configuration\Taxonomy_Registry;
 
-final class Test_Mode_Runtime {
-
-	public function __construct(
-		public readonly Content_Mode_Registry $modes,
-		public readonly Test_Linked_Mode_Runtime $activator
-	) {}
-}
-
-final class Test_Linked_Mode_Runtime {
-
-	public function __construct(
-		private Linked_Mode_Transitioner $transitions,
-		private Backfill_Coordination_Repository $coordination,
-		private Linked_Backfill_Coordinator $backfills,
-		private Registration_Opt_In_Activator $registration
-	) {}
-
-	public function transition_post_type( string $post_type, ?Content_Mode $mode ): void {
-		$this->transitions->transition( Linked_Object_Type::post_type( $post_type ), $mode );
-	}
-
-	public function transition_taxonomy( string $taxonomy, ?Content_Mode $mode ): void {
-		$this->transitions->transition( Linked_Object_Type::taxonomy( $taxonomy ), $mode );
-	}
-
-	public function activate_post_type( string $post_type, bool $internal = false ): string {
-		return $this->transitions->activate( Linked_Object_Type::post_type( $post_type ), $internal );
-	}
-
-	public function activate_taxonomy( string $taxonomy, bool $opt_in = false ): string {
-		return $this->transitions->activate( Linked_Object_Type::taxonomy( $taxonomy ), $opt_in );
-	}
-
-	public function leave_post_type( string $post_type, ?Content_Mode $mode ): void {
-		$this->transitions->leave( Linked_Object_Type::post_type( $post_type ), $mode );
-	}
-
-	public function leave_taxonomy( string $taxonomy, ?Content_Mode $mode ): void {
-		$this->transitions->leave( Linked_Object_Type::taxonomy( $taxonomy ), $mode );
-	}
-
-	public function is_internal_gutenberg_type( string $post_type ): bool {
-		return $this->coordination->is_internal_gutenberg_type( $post_type );
-	}
-
-	public function is_backfilling_post_type( string $post_type ): bool {
-		return $this->coordination->is_backfilling( Linked_Object_Type::post_type( $post_type ) );
-	}
-
-	public function is_backfilling_taxonomy( string $taxonomy ): bool {
-		return $this->coordination->is_backfilling( Linked_Object_Type::taxonomy( $taxonomy ) );
-	}
-
-	public function backfill_job_id( string $type, string $kind = 'post' ): string {
-		return $this->coordination->job_id( $this->object_type( $kind, $type ) );
-	}
-
-	public function generation( string $type, string $kind = 'post' ): string {
-		return $this->coordination->generation( $this->object_type( $kind, $type ) );
-	}
-
-	public function synchronize_registration_opt_ins(): void {
-		$this->registration->synchronize();
-	}
-
-	public function transitioner(): Linked_Mode_Transitioner {
-		return $this->transitions;
-	}
-
-	public function coordination_repository(): Backfill_Coordination_Repository {
-		return $this->coordination;
-	}
-
-	public function backfill_coordinator(): Linked_Backfill_Coordinator {
-		return $this->backfills;
-	}
-
-	private function object_type( string $kind, string $type ): Linked_Object_Type {
-		return 'term' === $kind ? Linked_Object_Type::taxonomy( $type ) : Linked_Object_Type::post_type( $type );
-	}
-}
-
-/** Test-only bundle exposing the narrow language services from one shared repository. */
-final class Test_Language_Runtime {
-
-	public const OPTION = Settings_Repository::OPTION;
-
-	public const CACHE_GROUP = 'pwmlang_languages';
-
-	public function __construct(
-		public readonly Language_Catalog $catalog,
-		public readonly Language_Availability $availability,
-		public readonly Language_Commands $commands,
-		public readonly Language_Mutation_Commands $mutations,
-		public readonly Settings_Repository $settings
-	) {}
-
-	public function __call( string $method, array $arguments ): mixed {
-		$legacy = array(
-			'cancel_mutation'                => array( $this->mutations, 'cancel' ),
-			'rollback_planned_mutation'      => array( $this->mutations, 'rollback_planned' ),
-			'finalize_verified_cancellation' => array( $this->mutations, 'finalize_cancellation' ),
-			'finalize_verified_code_change'  => array( $this->mutations, 'finalize_code_change' ),
-			'finalize_verified_deletion'     => array( $this->mutations, 'finalize_deletion' ),
-		);
-		if ( isset( $legacy[ $method ] ) ) {
-			return $legacy[ $method ]( ...$arguments );
-		}
-		foreach ( array( $this->catalog, $this->availability, $this->commands, $this->mutations ) as $service ) {
-			if ( method_exists( $service, $method ) ) {
-				return $service->$method( ...$arguments );
-			}
-		}
-
-		throw new BadMethodCallException( 'Unknown test language service method.' );
-	}
-}
-
+/** Builds focused production service graphs for integration tests. */
 final class Test_Service_Factory {
 
 	public static function database(): wpdb {
@@ -211,21 +91,21 @@ final class Test_Service_Factory {
 		$database            ??= self::database();
 		$settings_repository ??= Explicit_Dependency_Test_Factory::settings( $database );
 		$modes               ??= self::modes( $database, $settings_repository );
-		$catalog = $languages instanceof Test_Language_Runtime ? $languages->catalog : $languages;
+		$catalog               = $languages instanceof Test_Language_Runtime ? $languages->catalog : $languages;
 
 		$coordination = new Backfill_Coordination_Repository(
 			$settings_repository,
 			$jobs,
 			new Multilingual_Settings_Validator()
 		);
-		$backfills = new Linked_Backfill_Coordinator(
+		$backfills    = new Linked_Backfill_Coordinator(
 			$modes,
 			$coordination,
 			$jobs,
 			static fn(): ?string => $catalog->default()?->code,
 			static fn(): array => array_keys( $catalog->all( true ) )
 		);
-		$transitions = new Linked_Mode_Transitioner(
+		$transitions  = new Linked_Mode_Transitioner(
 			$modes,
 			new Type_Registry(),
 			new Taxonomy_Registry(),
@@ -233,19 +113,11 @@ final class Test_Service_Factory {
 			$backfills,
 			$after_type_lock
 		);
-		$registration = new Registration_Opt_In_Activator(
-			$modes,
-			new Type_Registry(),
-			new Taxonomy_Registry(),
-			$transitions,
-			static fn(): bool => null !== $catalog->default()
-		);
 
 		return new Test_Linked_Mode_Runtime(
 			$transitions,
 			$coordination,
-			$backfills,
-			$registration
+			$backfills
 		);
 	}
 
@@ -281,8 +153,8 @@ final class Test_Service_Factory {
 		$database   ??= self::database();
 		$catalog      = $languages instanceof Test_Language_Runtime ? $languages->catalog : $languages;
 		$availability = $languages instanceof Test_Language_Runtime
-			? $languages->availability
-			: new Language_Availability( Explicit_Dependency_Test_Factory::settings( $database ) );
+		? $languages->availability
+		: new Language_Availability( Explicit_Dependency_Test_Factory::settings( $database ) );
 		$identities   = new Term_Identity_Reader( $database );
 		$visibility   = new Translation_Visibility_Policy(
 			$modes,
@@ -301,5 +173,4 @@ final class Test_Service_Factory {
 			new Cache_Versions()
 		);
 	}
-
 }

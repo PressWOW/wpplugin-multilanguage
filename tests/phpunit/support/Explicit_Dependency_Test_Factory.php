@@ -32,6 +32,7 @@ use PressWOW\MultiLanguage\Database\Transaction;
 use PressWOW\MultiLanguage\Database\Translation_Group_Read_Model;
 use PressWOW\MultiLanguage\Jobs\Attachment_Backfill_Handler;
 use PressWOW\MultiLanguage\Jobs\Attachment_Reference_Backfill_Handler;
+use PressWOW\MultiLanguage\Jobs\Job_Runner;
 use PressWOW\MultiLanguage\Jobs\Job_Store;
 use PressWOW\MultiLanguage\Jobs\Type_Backfill_Handler;
 use PressWOW\MultiLanguage\Languages\Language_Availability;
@@ -39,8 +40,6 @@ use PressWOW\MultiLanguage\Languages\Language_Catalog;
 use PressWOW\MultiLanguage\Languages\Language_Mutation_Barrier;
 use PressWOW\MultiLanguage\Media\Attachment_Deletion_Protector;
 use PressWOW\MultiLanguage\Media\Attachment_Edit_Coordinator;
-use PressWOW\MultiLanguage\Media\Attachment_Field_Registry;
-use PressWOW\MultiLanguage\Media\Attachment_Language_Store;
 use PressWOW\MultiLanguage\Media\Attachment_Metadata_Synchronizer;
 use PressWOW\MultiLanguage\Media\Attachment_Reference_Index;
 use PressWOW\MultiLanguage\Media\Attachment_Translator;
@@ -59,13 +58,14 @@ use PressWOW\MultiLanguage\Translations\Post_Translations;
 
 /** Keeps test conveniences outside production constructors. */
 final class Explicit_Dependency_Test_Factory {
+
 	/** @var WeakMap<Post_Language_Changer, Pending_Remapping_Runner>|null */
 	private static ?WeakMap $post_remapping_runners = null;
 
 	public static function settings(
 		?wpdb $database = null,
-		?\Closure $before_compare_and_swap = null,
-		?\Closure $control_query_executor = null
+		?Closure $before_compare_and_swap = null,
+		?Closure $control_query_executor = null
 	): Settings_Repository {
 		$database ??= Test_Service_Factory::database();
 
@@ -74,10 +74,10 @@ final class Explicit_Dependency_Test_Factory {
 
 	public static function posts(
 		?wpdb $database = null,
-		?\Closure $uuid_generator = null,
-		?\Closure $mutation_checkpoint = null,
-		?\Closure $transaction_support = null,
-		?\Closure $transaction_state = null,
+		?Closure $uuid_generator = null,
+		?Closure $mutation_checkpoint = null,
+		?Closure $transaction_support = null,
+		?Closure $transaction_state = null,
 		?Group_Lock $group_lock = null
 	): Post_Translation_Repository {
 		$database   ??= Test_Service_Factory::database();
@@ -96,10 +96,10 @@ final class Explicit_Dependency_Test_Factory {
 
 	public static function terms(
 		?wpdb $database = null,
-		?\Closure $uuid_generator = null,
-		?\Closure $mutation_checkpoint = null,
-		?\Closure $transaction_support = null,
-		?\Closure $transaction_state = null,
+		?Closure $uuid_generator = null,
+		?Closure $mutation_checkpoint = null,
+		?Closure $transaction_support = null,
+		?Closure $transaction_state = null,
 		?Group_Lock $group_lock = null
 	): Term_Translation_Repository {
 		$database   ??= Test_Service_Factory::database();
@@ -125,8 +125,8 @@ final class Explicit_Dependency_Test_Factory {
 		string $table,
 		string $object_column,
 		string $order_column,
-		?\Closure $uuid_generator = null,
-		?\Closure $mutation_checkpoint = null,
+		?Closure $uuid_generator = null,
+		?Closure $mutation_checkpoint = null,
 		?Group_Lock $group_lock = null,
 		?Cache_Versions $cache_versions = null,
 		string $write_conflict_message = 'The requested translation membership conflicts with existing data.'
@@ -146,8 +146,8 @@ final class Explicit_Dependency_Test_Factory {
 
 	public static function option_values(
 		?wpdb $database = null,
-		?\Closure $before_compare_and_swap = null,
-		?\Closure $query_executor = null,
+		?Closure $before_compare_and_swap = null,
+		?Closure $query_executor = null,
 		?Language_Mutation_Barrier $barrier = null,
 		?Language_Availability $languages = null
 	): Option_Value_Repository {
@@ -198,13 +198,18 @@ final class Explicit_Dependency_Test_Factory {
 
 	public static function attachment_metadata(
 		Post_Translations $translations,
-		Attachment_Field_Registry $fields,
-		?wpdb $database = null
+		?Sync_Plan $fields = null,
+		?wpdb $database = null,
+		?Content_Mode_Registry $modes = null
 	): Attachment_Metadata_Synchronizer {
+		$database ??= Test_Service_Factory::database();
+		$fields   ??= new Sync_Plan( self::fields(), self::settings( $database ) );
+
 		return new Attachment_Metadata_Synchronizer(
 			$translations,
 			$fields,
-			$database ?? Test_Service_Factory::database()
+			$database,
+			modes: $modes
 		);
 	}
 
@@ -217,15 +222,12 @@ final class Explicit_Dependency_Test_Factory {
 		Attachment_Metadata_Synchronizer $metadata,
 		?wpdb $database = null
 	): Attachment_Translator {
-		$database     ??= Test_Service_Factory::database();
-		$language_store = new Attachment_Language_Store(
-			$database,
-			$availability,
-			new Language_Mutation_Barrier( $database )
-		);
-		$references     = new Attachment_Reference_Index( $database, new Schema( $database ) );
-		$deletion       = new Attachment_Deletion_Protector( $database, $references );
-		$slugs          = new Attachment_Slug_Policy( $types, $availability, $language_store, $database );
+		$database  ??= Test_Service_Factory::database();
+		$barrier     = new Language_Mutation_Barrier( $database );
+		$post_reader = new Post_Language_Reader( $database );
+		$references  = new Attachment_Reference_Index( $database, new Schema( $database ), $types );
+		$deletion    = new Attachment_Deletion_Protector( $database, $references, $types );
+		$slugs       = new Attachment_Slug_Policy( $types, $availability, $post_reader, $database );
 
 		return new Attachment_Translator(
 			$types,
@@ -233,12 +235,13 @@ final class Explicit_Dependency_Test_Factory {
 			$availability,
 			$translations,
 			$lifecycle,
-			$language_store,
+			$barrier,
 			$metadata,
 			$references,
 			$deletion,
 			$slugs,
-			$database
+			$database,
+			post_languages: $post_reader
 		);
 	}
 
@@ -246,13 +249,15 @@ final class Explicit_Dependency_Test_Factory {
 		Post_Translations $translations,
 		Attachment_Metadata_Synchronizer $metadata,
 		mixed $normalizer = null,
-		?wpdb $database = null
+		?wpdb $database = null,
+		?Content_Mode_Registry $modes = null
 	): Attachment_Edit_Coordinator {
 		return new Attachment_Edit_Coordinator(
 			$translations,
 			$metadata,
 			$database ?? Test_Service_Factory::database(),
-			$normalizer
+			$normalizer,
+			$modes
 		);
 	}
 
@@ -260,18 +265,30 @@ final class Explicit_Dependency_Test_Factory {
 		Content_Mode_Registry $types,
 		Language_Catalog $languages,
 		Attachment_Translator $translator,
-		Job_Store $jobs,
 		?wpdb $database = null
 	): Attachment_Backfill_Handler {
-		return new Attachment_Backfill_Handler( $types, $languages, $translator, $jobs, $database ?? Test_Service_Factory::database() );
+		return new Attachment_Backfill_Handler(
+			$types,
+			$languages,
+			$translator,
+			$database ?? Test_Service_Factory::database()
+		);
 	}
 
 	public static function attachment_reference_backfill(
 		Attachment_Reference_Index $index,
 		Job_Store $jobs,
-		?wpdb $database = null
+		?wpdb $database = null,
+		?Content_Mode_Registry $modes = null,
+		?Job_Runner $runner = null
 	): Attachment_Reference_Backfill_Handler {
-		return new Attachment_Reference_Backfill_Handler( $index, $jobs, $database ?? Test_Service_Factory::database() );
+		return new Attachment_Reference_Backfill_Handler(
+			$index,
+			$jobs,
+			$database ?? Test_Service_Factory::database(),
+			$modes,
+			$runner
+		);
 	}
 
 	public static function post_changer(
@@ -296,7 +313,7 @@ final class Explicit_Dependency_Test_Factory {
 			new Post_Reference_Remapper( $translations, $database, $types )
 		);
 
-		$changer = new Post_Language_Changer(
+		$changer                                  = new Post_Language_Changer(
 			$translations,
 			$runner,
 			$types
@@ -393,9 +410,9 @@ final class Explicit_Dependency_Test_Factory {
 		Term_Translation_Creation_Service $creator,
 		?wpdb $database = null
 	): Term_List {
-		$database  ??= Test_Service_Factory::database();
-		$identities  = new Term_Identity_Reader( $database );
-		$groups      = new Translation_Group_Read_Model( $database, $availability, $identities );
+		$database ??= Test_Service_Factory::database();
+		$identities = new Term_Identity_Reader( $database );
+		$groups     = new Translation_Group_Read_Model( $database, $availability, $identities );
 
 		return new Term_List(
 			$languages,

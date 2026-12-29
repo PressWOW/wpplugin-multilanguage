@@ -1,139 +1,50 @@
 <?php
-/**
- * Attachment parent language-boundary integration tests.
- *
- * @package PressWOW\MultiLanguage\Tests
- */
-
 declare( strict_types=1 );
 
-use PressWOW\MultiLanguage\Database\Cache_Versions;
+final class Attachment_Parent_Language_Boundary_Integration_Test extends Integration_Test_Case {
 
-require_once dirname( __DIR__ ) . '/query/Query_Test_Case.php';
+	use After_Commit_Assertion_Trait;
 
-/** Verifies every core attachment write keeps the parent in the attachment language. */
-final class Attachment_Parent_Language_Boundary_Integration_Test extends PWMLANG_Query_Test_Case {
-
-	public function test_core_parent_writes_accept_same_language_and_map_translations(): void {
-		$this->set_language_settings( array( 'post', 'attachment' ), array() );
-		$parents    = $this->post_group();
-		$attachment = self::factory()->post->create( array( 'post_type' => 'attachment' ) );
-		$this->set_post_language( $attachment, 'de' );
-
-		wp_update_post(
-			array(
-				'ID'          => $attachment,
-				'post_parent' => $parents['de'],
-			)
-		);
-		self::assertSame( $parents['de'], get_post( $attachment )->post_parent );
-
-		wp_update_post(
-			array(
-				'ID'          => $attachment,
-				'post_parent' => $parents['en'],
-			)
-		);
-		self::assertSame( $parents['de'], get_post( $attachment )->post_parent );
-	}
-
-	public function test_core_parent_write_clears_a_wrong_language_parent_without_translation(): void {
-		$this->set_language_settings( array( 'post', 'attachment' ), array() );
-		$english    = self::factory()->post->create( array( 'post_type' => 'post' ) );
-		$attachment = self::factory()->post->create( array( 'post_type' => 'attachment' ) );
-		$this->set_post_language( $english, 'en' );
-		$this->set_post_language( $attachment, 'de' );
-
-		wp_update_post(
-			array(
-				'ID'          => $attachment,
-				'post_parent' => $english,
-			)
-		);
-
-		self::assertSame( 0, get_post( $attachment )->post_parent );
-	}
-
-	public function test_core_parent_write_clears_a_trashed_translation_target(): void {
-		$this->set_language_settings( array( 'post', 'attachment' ), array() );
-		$parents    = $this->post_group();
-		$attachment = self::factory()->post->create( array( 'post_type' => 'attachment' ) );
-		$this->set_post_language( $attachment, 'de' );
-		wp_trash_post( $parents['de'] );
-
-		wp_update_post(
-			array(
-				'ID'          => $attachment,
-				'post_parent' => $parents['en'],
-			)
-		);
-
-		self::assertSame( 0, get_post( $attachment )->post_parent );
-	}
-
-	public function test_rest_parent_write_maps_to_the_attachment_language(): void {
-		$this->set_language_settings( array( 'post', 'attachment' ), array() );
-		$parents    = $this->post_group();
-		$attachment = self::factory()->post->create( array( 'post_type' => 'attachment' ) );
-		$this->set_post_language( $attachment, 'de' );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-
-		$request = new WP_REST_Request( 'POST', '/wp/v2/media/' . $attachment );
-		$request->set_param( 'post', $parents['en'] );
-		$response = rest_do_request( $request );
-
-		self::assertSame( 200, $response->get_status() );
-		self::assertSame( $parents['de'], get_post( $attachment )->post_parent );
-	}
-
-	public function test_core_parent_write_retains_core_behavior_when_attachments_are_not_linked(): void {
-		$this->set_language_settings( array( 'post' ), array() );
-		$english    = self::factory()->post->create( array( 'post_type' => 'post' ) );
-		$attachment = self::factory()->post->create( array( 'post_type' => 'attachment' ) );
-		$this->set_post_language( $english, 'en' );
-		$this->set_post_language( $attachment, 'de' );
-
-		wp_update_post(
-			array(
-				'ID'          => $attachment,
-				'post_parent' => $english,
-			)
-		);
-
-		self::assertSame( $english, get_post( $attachment )->post_parent );
-	}
-
-	/** @return array{en:int,de:int} */
-	private function post_group(): array {
-		global $wpdb;
-
-		$english = self::factory()->post->create( array( 'post_type' => 'post' ) );
-		$german  = self::factory()->post->create( array( 'post_type' => 'post' ) );
-		$this->set_post_language( $english, 'en' );
-		$this->set_post_language( $german, 'de' );
-		$group_id = '12345678-1234-4123-8123-123456789abd';
-		$table    = $wpdb->prefix . 'pwmlang_post_translations';
-		foreach ( array(
-			'en' => $english,
-			'de' => $german,
-		) as $language => $post_id ) {
-			$wpdb->insert(
-				$table,
-				array(
-					'group_id'   => $group_id,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				),
-				array( '%s', '%d', '%s', '%s' )
-			);
+	/**
+	 * @dataProvider provide_parent_write_cases
+	 * @param array<int, string> $write_keys
+	 */
+	public function test_attachment_parent_writes_obey_language_boundary( bool $linked, bool $grouped, bool $trash_de, array $write_keys, string $expected_key, bool $via_rest ): void {
+		$this->seed_languages( array( 'en', 'de' ), 'en', $linked ? array_combine( array( 'post', 'attachment' ), array( 'linked', 'linked' ) ) : array( 'post' => 'linked' ) );
+		$parents = array( 'en' => self::factory()->post->create( array( 'post_type' => 'post' ) ) );
+		if ( $grouped ) {
+			$parents['de'] = self::factory()->post->create( array( 'post_type' => 'post' ) );
+			$this->seed_post_group( $parents );
+			if ( $trash_de ) {
+				wp_trash_post( $parents['de'] );
+			}
+		} else {
+			$this->set_post_language( $parents['en'], 'en' );
 		}
-		wp_cache_flush_group( 'pwmlang_database' );
-		( new Cache_Versions() )->bump( 'posts' );
 
+		$attachment = self::factory()->post->create( array( 'post_type' => 'attachment' ) );
+		$this->set_post_language( $attachment, 'de' );
+		$expected = 'zero' === $expected_key ? 0 : $parents[ $expected_key ];
+
+		foreach ( $write_keys as $key ) {
+			if ( $via_rest ) {
+				wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+				self::assertSame( 200, $this->rest_json( 'POST', '/wp/v2/media/' . $attachment, array( 'post' => $parents[ $key ] ) )->get_status() );
+			} else {
+				wp_update_post( array_combine( array( 'ID', 'post_parent' ), array( $attachment, $parents[ $key ] ) ) );
+			}
+			self::assertSame( $expected, get_post( $attachment )->post_parent );
+		}
+	}
+
+	/** @return array<string, array{0: bool, 1: bool, 2: bool, 3: array<int, string>, 4: string, 5: bool}> */
+	public static function provide_parent_write_cases(): array {
 		return array(
-			'en' => $english,
-			'de' => $german,
+			'core_same_language_and_mapped_translation' => array( true, true, false, array( 'de', 'en' ), 'de', false ),
+			'core_wrong_language_without_translation'   => array( true, false, false, array( 'en' ), 'zero', false ),
+			'core_trashed_translation_target'           => array( true, true, true, array( 'en' ), 'zero', false ),
+			'rest_mapped_translation'                   => array( true, true, false, array( 'en' ), 'de', true ),
+			'core_unlinked_retains_core_behavior'       => array( false, false, false, array( 'en' ), 'en', false ),
 		);
 	}
 }

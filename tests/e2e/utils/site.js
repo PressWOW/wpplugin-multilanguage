@@ -1,105 +1,156 @@
-/**
- * Hardened WordPress Playwright fixtures and URL helpers.
- *
- * @package
- */
+const wp = require( '@wordpress/e2e-test-utils-playwright' );
 
-const wordpress = require( '@wordpress/e2e-test-utils-playwright' );
-
-const defaultBaseURL =
+const baseURL =
 	process.env.WP_FRONTEND_BASE_URL ||
 	process.env.WP_BASE_URL ||
 	'http://localhost:8999';
+const ADMIN_ASSET =
+	/^\/wp-admin\/.*\.(?:css|js|svg|png|jpe?g|gif|webp|woff2?|ttf|ico)$/i;
+const MONITORED = [ '/wp-content/', '/wp-includes/', '/wp-json/pwmlang/' ];
+const TINYMCE_UNLOAD =
+	'Permissions policy violation: unload is not allowed in this document.';
 
-/**
- * Preserve the configured WordPress base pathname for every frontend route.
- *
- * @param {string} path    Site-relative path.
- * @param {string} baseURL Full WordPress home URL.
- * @return {string} Absolute URL.
- */
-function siteUrl( path = '/', baseURL = defaultBaseURL ) {
-	if ( /^https?:\/\//.test( String( path ) ) ) {
-		return String( path );
-	}
+const siteUrl = ( p = '/', base = baseURL ) =>
+	/^https?:\/\//.test( `${ p }` )
+		? `${ p }`
+		: new URL(
+				`${ p }`.replace( /^\/+/, '' ),
+				`${ base.replace( /\/+$/, '' ) }/`
+			).href;
+const gotoSite = ( page, p = '/' ) => page.goto( siteUrl( p ) );
+const visitOk = async ( page, p, status = 200 ) => {
+	const res = await gotoSite( page, p );
+	wp.expect( res.status(), `${ p }` ).toBe( status );
+	return res;
+};
+const isMon = ( p ) =>
+	MONITORED.some( ( x ) => p.startsWith( x ) ) ||
+	ADMIN_ASSET.test( p ) ||
+	p === '/wp-admin/admin-ajax.php';
 
-	const normalizedBase = `${ baseURL.replace( /\/+$/, '' ) }/`;
-	const normalizedPath = String( path ).replace( /^\/+/, '' );
-
-	return new URL( normalizedPath, normalizedBase ).href;
-}
-
-/**
- * Navigate without dropping a subdirectory installation's base pathname.
- *
- * @param {import('@playwright/test').Page} page Browser page.
- * @param {string}                          path Site-relative path.
- * @return {Promise<import('@playwright/test').Response|null>} Navigation response.
- */
-function gotoSite( page, path = '/' ) {
-	return page.goto( siteUrl( path ) );
-}
-
-/**
- * Whether a browser response belongs to the public production frontend.
- *
- * REST and admin responses have their own contract assertions and are excluded
- * from frontend routing diagnostics.
- *
- * @param {import('@playwright/test').Response} response Browser response.
- * @return {boolean} Whether the response is a frontend production response.
- */
-function isProductionResponse( response ) {
-	const responseURL = new URL( response.url() );
-	const baseURL = new URL( defaultBaseURL );
-	if ( responseURL.origin !== baseURL.origin ) {
+function isProdResponse( res ) {
+	const u = new URL( res.url() );
+	const b = new URL( baseURL );
+	if ( u.origin !== b.origin ) {
 		return false;
 	}
-	const basePath = baseURL.pathname.replace( /\/+$/, '' );
 	if (
-		basePath &&
-		responseURL.pathname !== basePath &&
-		! responseURL.pathname.startsWith( `${ basePath }/` )
+		isMon( u.pathname ) ||
+		( u.searchParams.get( 'rest_route' ) || '' ).startsWith( '/pwmlang/' )
 	) {
+		return true;
+	}
+	const bp = b.pathname.replace( /\/+$/, '' );
+	if ( bp && u.pathname !== bp && ! u.pathname.startsWith( `${ bp }/` ) ) {
 		return false;
 	}
-	const relativePath = responseURL.pathname.slice( basePath.length ) || '/';
-
+	const rel = u.pathname.slice( bp.length ) || '/';
 	return (
-		! relativePath.startsWith( '/wp-admin/' ) &&
-		! relativePath.startsWith( '/wp-json/' ) &&
-		! responseURL.searchParams.has( 'rest_route' )
+		isMon( rel ) ||
+		( ! rel.startsWith( '/wp-admin/' ) &&
+			! rel.startsWith( '/wp-json/' ) &&
+			! u.searchParams.has( 'rest_route' ) )
 	);
 }
 
-/**
- * Match one response against a scoped expected-response contract.
- *
- * @param {import('@playwright/test').Response}                                                response Response.
- * @param {{ status: number|number[], url?: string|RegExp|((...args: unknown[]) => unknown) }} expected Expected response.
- * @return {boolean} Whether it matches.
- */
-function matchesExpectedResponse( response, expected ) {
-	const statuses = Array.isArray( expected.status )
-		? expected.status
-		: [ expected.status ];
-	if ( ! statuses.includes( response.status() ) ) {
-		return false;
-	}
-	if ( expected.url === undefined ) {
+const isPat = ( v ) => typeof v === 'string' || v instanceof RegExp;
+const matchUrl = ( act, exp ) => {
+	if ( exp === undefined ) {
 		return true;
 	}
-	if ( expected.url instanceof RegExp ) {
-		return expected.url.test( response.url() );
+	if ( exp instanceof RegExp ) {
+		return exp.test( act );
 	}
-	if ( typeof expected.url === 'function' ) {
-		return expected.url( response.url() );
+	return typeof exp === 'function' ? exp( act ) : act === siteUrl( exp );
+};
+const matchCon = ( m, exp ) => {
+	const pat = isPat( exp ) ? exp : exp.text;
+	const ok =
+		pat instanceof RegExp
+			? pat.test( m.text )
+			: m.text.includes( `${ pat }` );
+	return ok && ( pat === exp || matchUrl( m.location, exp.url ) );
+};
+const ser = ( exp ) => {
+	if ( exp instanceof RegExp ) {
+		return exp.toString();
 	}
+	if ( ! exp || typeof exp !== 'object' ) {
+		return exp;
+	}
+	return Object.fromEntries(
+		Object.entries( exp ).map( ( [ k, v ] ) => [
+			k,
+			v instanceof RegExp ? v.toString() : v,
+		] )
+	);
+};
+const hasAny = ( o ) => Object.values( o ).some( ( l ) => l.length );
 
-	return response.url() === siteUrl( expected.url );
+function attachPage( p, diag, expRes, seen ) {
+	if ( ! p || seen.has( p ) ) {
+		return;
+	}
+	seen.add( p );
+	p.on( 'console', ( m ) => {
+		if ( m.type() === 'warning' || m.type() === 'error' ) {
+			diag.console.push( {
+				type: m.type(),
+				text: m.text(),
+				location: m.location()?.url || '',
+			} );
+		}
+	} );
+	p.on( 'pageerror', ( e ) => diag.pageErrors.push( e.message ) );
+	p.on( 'response', ( res ) => {
+		const status = res.status();
+		if ( status < 400 ) {
+			return;
+		}
+		const hit = expRes.find(
+			( c ) =>
+				! c.matched &&
+				[ c.expected.status ].flat().includes( status ) &&
+				matchUrl( res.url(), c.expected.url )
+		);
+		if ( hit ) {
+			hit.matched = true;
+			return;
+		}
+		const entry = { status, url: res.url() };
+		if ( status >= 500 ) {
+			diag.serverErrors.push( entry );
+		} else if ( isProdResponse( res ) ) {
+			diag.clientErrors.push( entry );
+		}
+	} );
+	p.on( 'requestfailed', ( req ) => {
+		const err = req.failure()?.errorText;
+		if ( err !== 'net::ERR_ABORTED' ) {
+			diag.requestFailures.push( {
+				error: err || 'unknown',
+				url: req.url(),
+			} );
+		}
+	} );
 }
 
-const test = wordpress.test.extend( {
+async function expectLoadedFlagImages(
+	page,
+	sel = 'img[src*="/assets/flags/"]'
+) {
+	const imgs = page.locator( sel ).locator( 'visible=true' );
+	await wp.expect
+		.poll( async () => {
+			const ok = await imgs.evaluateAll( ( ns ) =>
+				ns.map( ( i ) => i.complete && i.naturalWidth > 0 )
+			);
+			return ok.length > 0 && ok.every( Boolean );
+		} )
+		.toBe( true );
+}
+
+const test = wp.test.extend( {
 	pwmlangReset: [
 		async ( { requestUtils }, use ) => {
 			await requestUtils.rest( {
@@ -112,150 +163,94 @@ const test = wordpress.test.extend( {
 		{ auto: true },
 	],
 	pwmlangDiagnostics: [
-		async ( { page }, use, testInfo ) => {
-			const diagnostics = {
+		async ( { context, page }, use, testInfo ) => {
+			const diag = {
 				console: [],
 				pageErrors: [],
 				clientErrors: [],
 				serverErrors: [],
 				requestFailures: [],
 			};
-			const expectedResponses = [];
-			const api = {
-				...diagnostics,
+			const expRes = [];
+			const expCon = [];
+			const seen = new WeakSet();
+			const attach = ( t ) => attachPage( t, diag, expRes, seen );
+			attach( page );
+			context.on( 'page', attach );
+			await use( {
+				...diag,
+				attachDiagnostics: attach,
 				allowExpectedResponse: ( expected ) => {
 					if (
-						! expected ||
-						! [ expected.status ].flat().every( Number.isInteger )
+						! [ expected?.status ].flat().every( Number.isInteger )
 					) {
-						throw new TypeError(
-							'Expected responses require an integer status or status array.'
-						);
+						throw new TypeError( 'Expected integer status.' );
 					}
-					expectedResponses.push( { expected, matched: false } );
+					expRes.push( { expected, matched: false } );
 				},
-			};
-			page.on( 'console', ( message ) => {
-				if ( [ 'warning', 'error' ].includes( message.type() ) ) {
-					diagnostics.console.push( {
-						type: message.type(),
-						text: message.text(),
-						location: message.location()?.url || '',
-					} );
-				}
-			} );
-			page.on( 'pageerror', ( error ) => {
-				diagnostics.pageErrors.push( error.message );
-			} );
-			page.on( 'response', ( response ) => {
-				if (
-					response.status() >= 400 &&
-					response.status() < 500 &&
-					isProductionResponse( response )
-				) {
-					const allowance = expectedResponses.find(
-						( candidate ) =>
-							! candidate.matched &&
-							matchesExpectedResponse(
-								response,
-								candidate.expected
-							)
-					);
-					if ( allowance ) {
-						allowance.matched = true;
-					} else {
-						diagnostics.clientErrors.push( {
-							status: response.status(),
-							url: response.url(),
-						} );
+				allowExpectedConsole: ( expected ) => {
+					if ( ! isPat( expected ) && ! isPat( expected?.text ) ) {
+						throw new TypeError( 'Expected console pattern.' );
 					}
-				}
-				if ( response.status() >= 500 ) {
-					diagnostics.serverErrors.push( {
-						status: response.status(),
-						url: response.url(),
-					} );
-				}
+					expCon.push( { expected, matched: false } );
+				},
 			} );
-			page.on( 'requestfailed', ( request ) => {
-				const failure = request.failure();
-				if ( failure?.errorText === 'net::ERR_ABORTED' ) {
-					return;
-				}
-				diagnostics.requestFailures.push( {
-					error: failure ? failure.errorText : 'unknown',
-					url: request.url(),
-				} );
-			} );
-
-			await use( api );
-
-			const hasDiagnostics = Object.values( diagnostics ).some(
-				( entries ) => entries.length > 0
-			);
-			if ( hasDiagnostics ) {
+			if ( hasAny( diag ) ) {
 				await testInfo.attach( 'pwmlang-browser-diagnostics', {
-					body: Buffer.from( JSON.stringify( diagnostics, null, 2 ) ),
+					body: Buffer.from( JSON.stringify( diag, null, 2 ) ),
 					contentType: 'application/json',
 				} );
 			}
-
-			const annotations = new Set(
-				testInfo.annotations.map( ( annotation ) => annotation.type )
-			);
-			const unexpected = {
-				console: annotations.has( 'pwmlang-allow-console-errors' )
-					? []
-					: diagnostics.console.filter(
-							( message ) =>
-								message.type === 'error' &&
-								! (
-									message.text ===
-										'Permissions policy violation: unload is not allowed in this document.' &&
-									message.location.includes(
-										'/wp-includes/js/tinymce/'
-									)
-								)
-						),
-				pageErrors: diagnostics.pageErrors,
-				clientErrors: diagnostics.clientErrors,
-				serverErrors: annotations.has( 'pwmlang-allow-5xx' )
-					? []
-					: diagnostics.serverErrors,
-				requestFailures: annotations.has(
-					'pwmlang-allow-request-failures'
-				)
-					? []
-					: diagnostics.requestFailures,
-				unusedExpectedResponses: expectedResponses
-					.filter( ( allowance ) => ! allowance.matched )
-					.map( ( allowance ) => allowance.expected ),
+			const unexp = ( l ) =>
+				l
+					.filter( ( c ) => ! c.matched )
+					.map( ( c ) => ser( c.expected ) );
+			const bad = {
+				...diag,
+				console: diag.console.filter( ( m ) => {
+					if (
+						m.type !== 'error' ||
+						( m.text === TINYMCE_UNLOAD &&
+							m.location.includes( '/wp-includes/js/tinymce/' ) )
+					) {
+						return false;
+					}
+					const hit = expCon.find(
+						( c ) => ! c.matched && matchCon( m, c.expected )
+					);
+					if ( hit ) {
+						hit.matched = true;
+						return false;
+					}
+					return true;
+				} ),
+				unusedExpectedResponses: unexp( expRes ),
+				unusedExpectedConsoles: unexp( expCon ),
 			};
 			if (
 				testInfo.status === testInfo.expectedStatus &&
-				Object.values( unexpected ).some(
-					( entries ) => entries.length > 0
-				)
+				hasAny( bad )
 			) {
 				throw new Error(
-					`Unexpected browser diagnostics:\n${ JSON.stringify(
-						unexpected,
-						null,
-						2
-					) }`
+					`Unexpected browser diagnostics:\n${ JSON.stringify( bad, null, 2 ) }`
 				);
 			}
 		},
 		{ auto: true },
 	],
-	allowExpectedResponse: async ( { pwmlangDiagnostics }, provide ) => {
-		await provide( pwmlangDiagnostics.allowExpectedResponse );
-	},
+	attachDiagnostics: async ( { pwmlangDiagnostics: d }, provide ) =>
+		provide( d.attachDiagnostics ),
+	allowExpectedResponse: async ( { pwmlangDiagnostics: d }, provide ) =>
+		provide( d.allowExpectedResponse ),
+	allowExpectedConsole: async ( { pwmlangDiagnostics: d }, provide ) =>
+		provide( d.allowExpectedConsole ),
 } );
 
 module.exports = {
-	...wordpress,
+	...wp,
 	test,
 	siteUrl,
 	gotoSite,
+	visitOk,
+	expectLoadedFlagImages,
 };

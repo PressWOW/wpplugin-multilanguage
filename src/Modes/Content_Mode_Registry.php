@@ -1,33 +1,34 @@
 <?php
-/**
- * Authoritative content mode policy.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\Modes;
 
 use DomainException;
-use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
-use PressWOW\MultiLanguage\Options\Settings_Repository;
 use PressWOW\MultiLanguage\Modes\Configuration\Taxonomy_Registry;
+use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
+use PressWOW\MultiLanguage\Options\Option_CAS_Store;
+use PressWOW\MultiLanguage\Options\Settings_Repository;
 
 final class Content_Mode_Registry {
 
-	public function __construct(
-		private Type_Registry $post_types,
-		private Taxonomy_Registry $taxonomies,
-		private Settings_Repository $settings
-	) {}
+	private int $cached_generation = -1;
+	/** @var array<string, array<string, Content_Mode>> */
+	private array $mode_maps = array();
+	/** @var array<string, array<string, array<int, string>>> */
+	private array $mode_lists = array();
+
+	public function __construct( private Type_Registry $post_types, private Taxonomy_Registry $taxonomies, private Settings_Repository $settings ) {}
 
 	public function post_mode( string $post_type ): ?Content_Mode {
-		return $this->mode( 'post_type_modes', $post_type );
+		$this->sync_cache();
+		return $this->mode_maps['post_type_modes'][ $post_type ] ?? null;
 	}
 
 	public function taxonomy_mode( string $taxonomy ): ?Content_Mode {
-		return $this->mode( 'taxonomy_modes', $taxonomy );
+		$this->sync_cache();
+		return $this->mode_maps['taxonomy_modes'][ $taxonomy ] ?? null;
 	}
 
 	/** @return array<int, string> */
@@ -66,65 +67,57 @@ final class Content_Mode_Registry {
 		return Content_Mode::INTEGRATED === $this->taxonomy_mode( $taxonomy );
 	}
 
-	/**
-	 * Discard request-cached mode state at an external coordination boundary.
-	 */
 	public function refresh(): void {
-		wp_cache_delete( Settings_Repository::OPTION, 'options' );
-		wp_cache_delete( 'alloptions', 'options' );
-		wp_cache_delete( 'notoptions', 'options' );
+		Option_CAS_Store::delete_option_cache( Settings_Repository::OPTION );
+		$this->settings->handle_option_change( Settings_Repository::OPTION );
+		$this->cached_generation = -1;
 	}
 
 	public function set_post_mode( string $post_type, ?Content_Mode $mode ): void {
-		if ( ! $this->post_types->can_configure( $post_type ) ) {
-			throw new DomainException( 'The post type is not available for multilingual configuration.' );
-		}
-
-		$this->set_mode( 'post_type_modes', $post_type, $mode );
+		$this->set_mode( 'post_type_modes', $post_type, $mode, $this->post_types->can_configure( $post_type ), 'The post type is not available for multilingual configuration.' );
 	}
 
 	public function set_taxonomy_mode( string $taxonomy, ?Content_Mode $mode ): void {
-		if ( ! $this->taxonomies->can_configure( $taxonomy ) ) {
-			throw new DomainException( 'The taxonomy is not available for multilingual configuration.' );
-		}
-
-		$this->set_mode( 'taxonomy_modes', $taxonomy, $mode );
-	}
-
-	private function mode( string $key, string $type ): ?Content_Mode {
-		$settings = $this->settings->read();
-		$modes    = $settings[ $key ] ?? array();
-		$value    = is_array( $modes ) ? $modes[ $type ] ?? null : null;
-
-		return is_string( $value ) ? Content_Mode::tryFrom( $value ) : null;
+		$this->set_mode( 'taxonomy_modes', $taxonomy, $mode, $this->taxonomies->can_configure( $taxonomy ), 'The taxonomy is not available for multilingual configuration.' );
 	}
 
 	/** @return array<int, string> */
 	private function types_for_mode( string $key, Content_Mode $mode ): array {
-		$settings = $this->settings->read();
-		$stored   = $settings[ $key ] ?? array();
-		if ( ! is_array( $stored ) ) {
-			return array();
-		}
-
-		$types = array_keys(
-			array_filter(
-				$stored,
-				static fn( mixed $value ): bool => $mode->value === $value
-			)
-		);
-		$types = array_values( array_filter( $types, 'is_string' ) );
-		sort( $types );
-
-		return $types;
+		$this->sync_cache();
+		return $this->mode_lists[ $key ][ $mode->value ] ?? array();
 	}
 
-	private function set_mode( string $key, string $type, ?Content_Mode $mode ): void {
+	private function sync_cache(): void {
+		$settings   = $this->settings->read();
+		$generation = $this->settings->read_generation();
+		if ( $generation === $this->cached_generation ) {
+			return;
+		}
+		$this->mode_maps  = array();
+		$this->mode_lists = array();
+		foreach ( array( 'post_type_modes', 'taxonomy_modes' ) as $section ) {
+			foreach ( is_array( $settings[ $section ] ?? null ) ? $settings[ $section ] : array() as $type => $value ) {
+				$mode = is_string( $type ) && is_string( $value ) ? Content_Mode::tryFrom( $value ) : null;
+				if ( null !== $mode ) {
+					$this->mode_maps[ $section ][ $type ]           = $mode;
+					$this->mode_lists[ $section ][ $mode->value ][] = $type;
+				}
+			}
+			foreach ( array_keys( $this->mode_lists[ $section ] ?? array() ) as $mode_key ) {
+				sort( $this->mode_lists[ $section ][ $mode_key ] );
+			}
+		}
+		$this->cached_generation = $generation;
+	}
+
+	private function set_mode( string $key, string $type, ?Content_Mode $mode, bool $allowed, string $message ): void {
+		if ( ! $allowed ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal domain exception message.
+			throw new DomainException( $message );
+		}
 		$this->settings->mutate(
 			static function ( array $settings ) use ( $key, $type, $mode ): array {
-				$modes = isset( $settings[ $key ] ) && is_array( $settings[ $key ] )
-					? $settings[ $key ]
-					: array();
+				$modes = is_array( $settings[ $key ] ?? null ) ? $settings[ $key ] : array();
 				if ( null === $mode ) {
 					unset( $modes[ $type ] );
 				} else {
@@ -132,7 +125,6 @@ final class Content_Mode_Registry {
 				}
 				ksort( $modes );
 				$settings[ $key ] = $modes;
-
 				return array(
 					'settings' => $settings,
 					'result'   => null,

@@ -1,16 +1,21 @@
 <?php
-/** Exact request path tests. */
+/**
+ * Exact request path tests.
+ *
+ * @package PressWOW\MultiLanguage\Tests
+ */
+
 declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\Tests\Unit\Routing;
 
 use PHPUnit\Framework\TestCase;
-use PressWOW\MultiLanguage\Routing\Exact_Request_Path;
+use PressWOW\MultiLanguage\Routing\Request_Context;
 
 final class Exact_Request_Path_Test extends TestCase {
 	/** @dataProvider exact_path_provider */
 	public function test_it_recognizes_language_root_id_request_paths( string $request_uri, string $home_url, bool $expected ): void {
-		self::assertSame( $expected, ( new Exact_Request_Path() )->matches( $request_uri, $home_url ) );
+		self::assertSame( $expected, Request_Context::is_exact_id_path( $request_uri, $home_url ) );
 	}
 
 	/** @return array<string,array{string,string,bool}> */

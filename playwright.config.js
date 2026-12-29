@@ -39,7 +39,7 @@ module.exports = {
 		? undefined
 		: {
 				...baseConfig.webServer,
-				command: `npm run wp-env -- --config=${ active.config } start --update`,
+				command: `pnpm run wp-env --config=${ active.config } start --update`,
 				port: active.port,
 				reuseExistingServer: true,
 				timeout: 180000,
@@ -47,6 +47,9 @@ module.exports = {
 	projects: [
 		{
 			name: selectedProject,
+			...( selectedProject === 'subdirectory'
+				? { testMatch: /subdirectory\.spec\.js$/ }
+				: { testIgnore: /subdirectory\.spec\.js$/ } ),
 			use: {
 				...baseConfig.use,
 				baseURL: active.baseURL,

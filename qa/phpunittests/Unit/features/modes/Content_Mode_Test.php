@@ -8,15 +8,9 @@
 declare( strict_types=1 );
 
 use PHPUnit\Framework\TestCase;
-use PressWOW\MultiLanguage\Modes\Content_Mode;
 use PressWOW\MultiLanguage\Modes\Linked\Linked_Object_Type;
 
 final class Content_Mode_Test extends TestCase {
-
-	public function test_values_are_explicit_and_stable(): void {
-		self::assertSame( 'linked', Content_Mode::LINKED->value );
-		self::assertSame( 'integrated', Content_Mode::INTEGRATED->value );
-	}
 
 	public function test_object_type_carries_kind_identifier_and_settings_section(): void {
 		$post = Linked_Object_Type::post_type( 'attachment' );

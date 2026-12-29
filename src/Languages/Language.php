@@ -1,22 +1,10 @@
 <?php
-/**
- * Immutable language value.
- *
- * @package PressWOW\MultiLanguage
- */
-
 declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\Languages;
 
-/**
- * Carries one validated registry entry.
- */
 final readonly class Language {
 
-	/**
-	 * Constructor.
-	 */
 	public function __construct(
 		public string $code,
 		public string $locale,
@@ -28,11 +16,7 @@ final readonly class Language {
 		public string $flag
 	) {}
 
-	/**
-	 * Return the persistence representation.
-	 *
-	 * @return array{code: string, locale: string, name: string, native_name: string, direction: string, position: int, active: bool, flag: string}
-	 */
+	/** @return array{code: string, locale: string, name: string, native_name: string, direction: string, position: int, active: bool, flag: string} */
 	public function to_array(): array {
 		return array(
 			'code'        => $this->code,

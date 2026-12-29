@@ -9,129 +9,79 @@ declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\REST;
 
-use PressWOW\MultiLanguage\Contracts\Hookable;
-use PressWOW\MultiLanguage\Media\Attachment_Field_Registry;
 use PressWOW\MultiLanguage\Options\Option_Definition;
 use PressWOW\MultiLanguage\Options\Option_Registry;
 use PressWOW\MultiLanguage\Sync\Field_Definition;
 use PressWOW\MultiLanguage\Sync\Field_Registry;
 use WP_Error;
-use WP_REST_Controller;
 use WP_REST_Request;
 use WP_REST_Response;
 
-final class Fields_Controller extends WP_REST_Controller implements Hookable {
-
-	protected $namespace = 'pwmlang/v1';
+final class Fields_Controller extends REST_Controller {
 
 	protected $rest_base = 'fields';
 
-	public function __construct(
-		private Field_Registry $fields,
-		private Attachment_Field_Registry $attachments,
-		private Option_Registry $options
-	) {}
-
-	public function register_hooks(): void {
-		add_action( 'rest_api_init', array( $this, 'register_routes' ) );
-	}
+	public function __construct( private Field_Registry $fields, private Option_Registry $options ) {}
 
 	public function register_routes(): void {
-		register_rest_route(
-			$this->namespace,
-			'/' . $this->rest_base,
-			array(
-				'methods'             => 'GET',
-				'callback'            => array( $this, 'list_fields' ),
-				'permission_callback' => array( $this, 'permission' ),
-				'args'                => array(
-					'kind' => array(
-						'required'          => true,
-						'type'              => 'string',
-						'enum'              => array( 'post', 'term', 'attachment', 'option' ),
-						'sanitize_callback' => 'sanitize_key',
-						'validate_callback' => 'rest_validate_request_arg',
-					),
-					'type' => array(
-						'required'          => false,
-						'type'              => 'string',
-						'pattern'           => '^[a-z][a-z0-9_-]{0,31}$',
-						'sanitize_callback' => 'sanitize_key',
-						'validate_callback' => 'rest_validate_request_arg',
-					),
-				),
-				'schema'              => array( $this, 'get_public_item_schema' ),
-			)
-		);
+		$perm = fn(): true|WP_Error => $this->manage_options_permission( __( 'You are not allowed to inspect multilingual fields.', 'presswow-multilanguage' ) );
+		$this->route( '', $this->endpoint( 'GET', 'list_fields', $perm, REST_Schemas::arg_set( 'field_kind', 'field_type' ) ) );
 	}
 
 	public function list_fields( WP_REST_Request $request ): WP_REST_Response {
 		$kind = (string) $request['kind'];
 		if ( 'option' === $kind ) {
-			$items = array_map( array( $this, 'prepare_option' ), array_values( $this->options->all() ) );
-			return rest_ensure_response( $items );
+			return rest_ensure_response(
+				array_map(
+					static fn( Option_Definition $d ): array => array(
+						'key'         => $d->key(),
+						'option'      => $d->option(),
+						'path'        => $d->path(),
+						'type'        => $d->type(),
+						'object_kind' => 'option',
+					),
+					array_values( $this->options->all() )
+				)
+			);
 		}
-		if ( '' === (string) $request['type'] ) {
+		$type = (string) $request['type'];
+		if ( '' === $type ) {
 			return rest_ensure_response( array() );
 		}
-		if ( 'term' === $kind ) {
-			$definitions = $this->fields->term_fields( (string) $request['type'] );
-		} elseif ( 'attachment' === $kind ) {
-			$definitions = $this->attachments->available();
-		} else {
-			$definitions = $this->fields->post_fields( (string) $request['type'] );
-		}
-		$items = array_map( array( $this, 'prepare_definition' ), array_values( $definitions ) );
-
-		return rest_ensure_response( $items );
-	}
-
-	public function permission(): true|WP_Error {
-		return current_user_can( 'manage_options' )
-		? true
-		: new WP_Error( 'pwmlang_forbidden', __( 'You are not allowed to inspect multilingual fields.', 'presswow-multilanguage' ), array( 'status' => is_user_logged_in() ? 403 : 401 ) );
-	}
-
-	/** @return array<string, mixed> */
-	private function prepare_definition( Field_Definition $definition ): array {
-		return array(
-			'key'         => $definition->key(),
-			'label'       => $definition->label(),
-			'copy'        => $definition->copy_allowed(),
-			'link'        => $definition->link_allowed(),
-			'object_kind' => $definition->object_kind(),
-		);
-	}
-
-	/** @return array<string, mixed> */
-	private function prepare_option( Option_Definition $definition ): array {
-		return array(
-			'key'         => $definition->key(),
-			'option'      => $definition->option(),
-			'path'        => $definition->path(),
-			'type'        => $definition->type(),
-			'object_kind' => 'option',
+		$defs = match ( $kind ) {
+			'term'       => $this->fields->term_fields( $type ),
+			'attachment' => $this->fields->attachment_fields(),
+			default      => $this->fields->post_fields( $type ),
+		};
+		return rest_ensure_response(
+			array_map(
+				static fn( Field_Definition $d ): array => array(
+					'key'         => $d->key(),
+					'label'       => $d->label(),
+					'copy'        => $d->copy_allowed(),
+					'link'        => $d->link_allowed(),
+					'object_kind' => $d->object_kind(),
+				),
+				array_values( $defs )
+			)
 		);
 	}
 
 	/** @return array<string, mixed> */
 	public function get_item_schema(): array {
-		return array(
-			'$schema'              => 'http://json-schema.org/draft-04/schema#',
-			'title'                => 'pwmlang-field',
-			'type'                 => 'object',
-			'additionalProperties' => false,
-			'required'             => array( 'key', 'object_kind' ),
-			'properties'           => array(
-				'key'         => array( 'type' => 'string' ),
-				'label'       => array( 'type' => 'string' ),
-				'copy'        => array( 'type' => 'boolean' ),
-				'link'        => array( 'type' => 'boolean' ),
-				'object_kind' => array( 'type' => 'string' ),
-				'option'      => array( 'type' => 'string' ),
-				'path'        => array( 'type' => 'string' ),
-				'type'        => array( 'type' => 'string' ),
+		return REST_Schemas::obj(
+			array(
+				'key'         => 'str',
+				'label'       => 'str',
+				'copy'        => 'bool',
+				'link'        => 'bool',
+				'object_kind' => 'str',
+				'option'      => 'str',
+				'path'        => 'str',
+				'type'        => 'str',
 			),
+			array( 'key', 'object_kind' ),
+			title: 'pwmlang-field'
 		);
 	}
 }

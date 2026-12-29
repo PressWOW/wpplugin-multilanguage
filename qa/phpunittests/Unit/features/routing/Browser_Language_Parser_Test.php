@@ -12,59 +12,30 @@ use PressWOW\MultiLanguage\Languages\Language;
 use PressWOW\MultiLanguage\Routing\Browser_Language_Parser;
 
 final class Browser_Language_Parser_Test extends TestCase {
-
-	public function test_exact_locale_wins_before_base_code(): void {
-		$parser = new Browser_Language_Parser();
-
-		self::assertSame(
-			'en',
-			$parser->match(
-				'de-CH,de;q=0.9,en;q=0.8',
-				array(
-					$this->language( 'en', 'de_CH', 0 ),
-					$this->language( 'de', 'de_DE', 1 ),
-				)
-			)
-		);
-	}
-
-	public function test_quality_then_header_order_controls_selection(): void {
-		$parser = new Browser_Language_Parser();
-		$active = array(
-			$this->language( 'en', 'en_US', 0 ),
-			$this->language( 'de', 'de_DE', 1 ),
+	/**
+	 * @dataProvider match_cases
+	 *
+	 * @param array<int, array{string, string, int}> $languages
+	 */
+	public function test_accept_language_matching_contract( string $header, array $languages, ?string $expected ): void {
+		$active = array_map(
+			static fn( array $spec ): Language => new Language( $spec[0], $spec[1], $spec[0], $spec[0], 'ltr', $spec[2], true, '' ),
+			$languages
 		);
 
-		self::assertSame( 'de', $parser->match( 'en;q=0.4, de;q=0.9', $active ) );
-		self::assertSame( 'en', $parser->match( 'en;q=0.8, de;q=0.8', $active ) );
-		self::assertNull( $parser->match( 'fr;q=1, *;q=0.9, de;q=0, broken;q=nope', $active ) );
+		self::assertSame( $expected, ( new Browser_Language_Parser() )->match( $header, $active ) );
 	}
 
-	public function test_locale_matching_is_case_and_separator_insensitive(): void {
-		$parser = new Browser_Language_Parser();
-
-		self::assertSame(
-			'en',
-			$parser->match( 'EN-gb', array( $this->language( 'en', 'en_GB', 0 ) ) )
+	/** @return array<string, array{string, array<int, array{string, string, int}>, ?string}> */
+	public function match_cases(): array {
+		$en_de = array( array( 'en', 'en_US', 0 ), array( 'de', 'de_DE', 1 ) );
+		return array(
+			'exact locale beats base code'     => array( 'de-CH,de;q=0.9,en;q=0.8', array( array( 'en', 'de_CH', 0 ), array( 'de', 'de_DE', 1 ) ), 'en' ),
+			'higher quality wins'              => array( 'en;q=0.4, de;q=0.9', $en_de, 'de' ),
+			'equal quality keeps header order' => array( 'en;q=0.8, de;q=0.8', $en_de, 'en' ),
+			'unknown wildcard zero or broken'  => array( 'fr;q=1, *;q=0.9, de;q=0, broken;q=nope', $en_de, null ),
+			'case and separator insensitive'   => array( 'EN-gb', array( array( 'en', 'en_GB', 0 ) ), 'en' ),
+			'arbitrary params invalidate tag'  => array( 'de-DE;level=1,en-US;q=0.8', array( array( 'de', 'de_DE', 0 ), array( 'en', 'en_US', 1 ) ), 'en' ),
 		);
-	}
-
-	public function test_arbitrary_parameters_invalidate_the_language_entry(): void {
-		$parser = new Browser_Language_Parser();
-
-		self::assertSame(
-			'en',
-			$parser->match(
-				'de-DE;level=1,en-US;q=0.8',
-				array(
-					$this->language( 'de', 'de_DE', 0 ),
-					$this->language( 'en', 'en_US', 1 ),
-				)
-			)
-		);
-	}
-
-	private function language( string $code, string $locale, int $position ): Language {
-		return new Language( $code, $locale, $code, $code, 'ltr', $position, true, '' );
 	}
 }

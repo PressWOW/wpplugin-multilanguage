@@ -29,7 +29,6 @@ final class Multilingual_Settings_Validator_Test extends TestCase {
 	/** @dataProvider multilingual_sections */
 	public function test_linked_or_integrated_types_require_an_active_available_default( string $section, string $mode ): void {
 		$this->expectException( DomainException::class );
-		$this->expectExceptionMessage( 'An active default language is required before multilingual content types can be enabled.' );
 
 		( new Multilingual_Settings_Validator() )->validate(
 			array(

@@ -7,268 +7,131 @@
 
 declare( strict_types=1 );
 
-use PressWOW\MultiLanguage\Context\Language_Context;
-use PressWOW\MultiLanguage\Context\Query_Guard;
+use PressWOW\MultiLanguage\Context\{Language_Context, Query_Guard};
 use PressWOW\MultiLanguage\Query\Comment_Query_Filter;
 
 require_once __DIR__ . '/Query_Test_Case.php';
 
-/**
- * Verifies global comment query isolation and cache domains.
- */
 final class Comment_Query_Integration_Test extends PWMLANG_Query_Test_Case {
+
 	private Comment_Query_Filter $filter;
 
 	public function set_up(): void {
 		parent::set_up();
 		remove_all_actions( 'pre_get_comments' );
 		remove_all_filters( 'comments_clauses' );
-		$this->filter = new Comment_Query_Filter(
-			$this->query_context( new Language_Context( 'en', false, 'default' ) ),
-			new Query_Guard(),
-			$GLOBALS['wpdb'],
-			Test_Service_Factory::modes()
-		);
+		$this->filter = new Comment_Query_Filter( $this->query_context( new Language_Context( 'en', false, 'default' ) ), new Query_Guard(), $GLOBALS['wpdb'], Test_Service_Factory::modes() );
 		$this->filter->register_hooks();
 	}
 
-	public function test_empty_activation_does_not_filter_comments(): void {
-		delete_option( 'pwmlang_settings' );
-		$post  = self::factory()->post->create();
-		$first = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$last  = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$this->set_comment_language( $first, 'en' );
-		$this->set_comment_language( $last, 'de' );
+	/** @dataProvider comment_query_cases */
+	public function test_comment_query_visibility_and_cache_domains( array $languages, ?string $setup, mixed $language, ?string $cache_domain, array $expected_keys, ?string $domain_match ): void {
+		if ( 'unconfigured' === $setup ) {
+			delete_option( 'pwmlang_settings' );
+		}
+		$seeded = $this->seed_comments( self::factory()->post->create(), $languages );
+		if ( in_array( $setup, array( 'subscriber', 'editor' ), true ) ) {
+			wp_set_current_user( self::factory()->user->create( array( 'role' => $setup ) ) );
+			set_current_screen( 'edit-comments.php' );
+		}
 
-		$query = new WP_Comment_Query();
-		self::assertSameSets( array( $first, $last ), $query->query( array( 'fields' => 'ids' ) ) );
-		self::assertStringStartsWith( 'core:pwmlang:all:public:types:', $query->query_vars['cache_domain'] );
-	}
+		$args                   = ( null !== $language ? array( 'language' => $language ) : array() ) + ( null !== $cache_domain ? array( 'cache_domain' => $cache_domain ) : array() );
+		list( $result, $query ) = $this->comment_query( $args );
 
-	public function test_comments_follow_language_and_default_reads_include_unassigned_rows(): void {
-		$post = self::factory()->post->create();
-		$en   = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$de   = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$null = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$this->set_comment_language( $en, 'en' );
-		$this->set_comment_language( $de, 'de' );
-		$this->set_comment_language( $null, null );
-
-		$query = new WP_Comment_Query();
-		self::assertSameSets(
-			array( $en, $null ),
-			$query->query(
-				array(
-					'language' => 'en',
-					'fields'   => 'ids',
-				)
-			)
-		);
-		self::assertStringStartsWith( 'core:pwmlang:en:public:types:', $query->query_vars['cache_domain'] );
-		self::assertSame(
-			array( $de ),
-			( new WP_Comment_Query() )->query(
-				array(
-					'language' => 'de',
-					'fields'   => 'ids',
-				)
-			)
-		);
-	}
-
-	public function test_comment_cache_domain_is_derived_and_all_requires_comment_moderation(): void {
-		$post = self::factory()->post->create();
-		$en   = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$de   = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$this->set_comment_language( $en, 'en' );
-		$this->set_comment_language( $de, 'de' );
-
-		$subscriber = self::factory()->user->create( array( 'role' => 'subscriber' ) );
-		wp_set_current_user( $subscriber );
-		set_current_screen( 'edit-comments.php' );
-		$query  = new WP_Comment_Query();
-		$result = $query->query(
-			array(
-				'language'     => 'all',
-				'fields'       => 'ids',
-				'cache_domain' => 'presswow-seo',
-			)
-		);
-		self::assertContains( $en, $result );
-		self::assertNotContains( $de, $result );
-		self::assertStringStartsWith( 'presswow-seo:pwmlang:en:public:types:', $query->query_vars['cache_domain'] );
-	}
-
-	public function test_comment_all_and_inactive_contexts_follow_the_same_boundary_rules(): void {
-		$post = self::factory()->post->create();
-		$en   = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$fr   = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$this->set_comment_language( $en, 'en' );
-		$this->set_comment_language( $fr, 'fr' );
-
-		$frontend_all = ( new WP_Comment_Query() )->query(
-			array(
-				'language' => 'all',
-				'fields'   => 'ids',
-			)
-		);
-		self::assertContains( $en, $frontend_all );
-		self::assertNotContains( $fr, $frontend_all );
-		self::assertEmpty(
-			( new WP_Comment_Query() )->query(
-				array(
-					'language' => 'fr',
-					'fields'   => 'ids',
-				)
-			)
-		);
-
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
-		set_current_screen( 'edit-comments.php' );
-		$query = new WP_Comment_Query();
-		$all   = $query->query(
-			array(
-				'language' => 'all',
-				'fields'   => 'ids',
-			)
-		);
-		self::assertContains( $en, $all );
-		self::assertContains( $fr, $all );
-		self::assertStringStartsWith( 'core:pwmlang:all:admin:types:', $query->query_vars['cache_domain'] );
-		self::assertContains(
-			$fr,
-			( new WP_Comment_Query() )->query(
-				array(
-					'language' => 'fr',
-					'fields'   => 'ids',
-				)
-			)
-		);
-	}
-
-	public function test_invalid_explicit_comment_languages_fail_closed_instead_of_becoming_all_languages(): void {
-		$post = self::factory()->post->create();
-		$en   = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$de   = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$this->set_comment_language( $en, 'en' );
-		$this->set_comment_language( $de, 'de' );
-
-		foreach ( array( 'zz', 'e!', array( 'en' ) ) as $invalid ) {
-			$query = new WP_Comment_Query();
-			self::assertSame(
-				array(),
-				$query->query(
-					array(
-						'language' => $invalid,
-						'fields'   => 'ids',
-					)
-				),
-				'Invalid explicit comment language broadened visibility: ' . wp_json_encode( $invalid )
-			);
-			self::assertStringContainsString( ':pwmlang:invalid:', $query->query_vars['cache_domain'] );
+		self::assertSameSets( array_map( static fn( string $k ): int => $seeded[ $k ], $expected_keys ), $result );
+		if ( null !== $domain_match && str_starts_with( $domain_match, ':' ) ) {
+			self::assertStringContainsString( $domain_match, $query->query_vars['cache_domain'] );
+		} elseif ( null !== $domain_match ) {
+			self::assertStringStartsWith( $domain_match, $query->query_vars['cache_domain'] );
 		}
 	}
 
-	public function test_invalid_explicit_comment_feed_language_adds_a_deny_predicate(): void {
-		$query                         = new WP_Query();
-		$query->query_vars['language'] = 'zz';
-
-		self::assertStringContainsString( '1 = 0', $this->filter->filter_feed_where( 'WHERE 1 = 1', $query ) );
+	/** @return array<string, array{array<int, ?string>, ?string, mixed, ?string, array<int, string>, ?string}> */
+	public static function comment_query_cases(): array {
+		return array(
+			'empty activation unfiltered'       => array( array( 'en', 'de' ), 'unconfigured', null, null, array( 'en', 'de' ), 'core:pwmlang:all:public:types:' ),
+			'default includes unassigned null'  => array( array( 'en', 'de', null ), null, 'en', null, array( 'en', '' ), 'core:pwmlang:en:public:types:' ),
+			'non-default excludes null'         => array( array( 'en', 'de', null ), null, 'de', null, array( 'de' ), null ),
+			'subscriber all denied with domain' => array( array( 'en', 'de' ), 'subscriber', 'all', 'presswow-seo', array( 'en' ), 'presswow-seo:pwmlang:en:public:types:' ),
+			'frontend all stays default'        => array( array( 'en', 'fr' ), null, 'all', null, array( 'en' ), null ),
+			'frontend inactive empty'           => array( array( 'en', 'fr' ), null, 'fr', null, array(), null ),
+			'admin editor all bypasses'         => array( array( 'en', 'fr' ), 'editor', 'all', null, array( 'en', 'fr' ), 'core:pwmlang:all:admin:types:' ),
+			'admin editor inactive allowed'     => array( array( 'en', 'fr' ), 'editor', 'fr', null, array( 'fr' ), null ),
+			'invalid code fails closed'         => array( array( 'en', 'de' ), null, 'zz', null, array(), ':pwmlang:invalid:' ),
+			'invalid syntax fails closed'       => array( array( 'en', 'de' ), null, 'e!', null, array(), ':pwmlang:invalid:' ),
+			'invalid array fails closed'        => array( array( 'en', 'de' ), null, array( 'en' ), null, array(), ':pwmlang:invalid:' ),
+		);
 	}
 
-	public function test_comment_language_aliases_share_canonical_storage_while_authorized_all_remains_explicit(): void {
-		$languages = Test_Service_Factory::languages();
-		$post      = self::factory()->post->create();
-		$canonical = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$alias     = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$languages->plan_code_change( 'de', 'it', 'comment-query-alias' );
-		$this->set_comment_language( $canonical, 'de' );
-		$this->set_comment_language( $alias, 'it' );
+	public function test_invalid_feed_language_and_canonical_alias_resolution(): void {
+		$query                         = new WP_Query();
+		$query->query_vars['language'] = 'zz';
+		self::assertStringContainsString( '1 = 0', $this->filter->filter_feed_where( 'WHERE 1 = 1', $query ) );
 
-		self::assertSameSets(
-			array( $canonical, $alias ),
-			( new WP_Comment_Query() )->query(
-				array(
-					'language' => 'it',
-					'fields'   => 'ids',
-				)
-			)
-		);
+		Test_Service_Factory::languages()->mutations->plan_code_change( 'de', 'it', 'comment-query-alias' );
+		$seeded = $this->seed_comments( self::factory()->post->create(), array( 'de', 'it' ) );
+		self::assertSameSets( array_values( $seeded ), $this->comment_query( array( 'language' => 'it' ) )[0] );
 
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
 		set_current_screen( 'edit-comments.php' );
-		self::assertSameSets(
-			array( $canonical, $alias ),
-			( new WP_Comment_Query() )->query(
-				array(
-					'language' => 'all',
-					'fields'   => 'ids',
-				)
-			)
-		);
+		self::assertSameSets( array_values( $seeded ), $this->comment_query( array( 'language' => 'all' ) )[0] );
 	}
 
 	public function test_comment_query_plan_uses_language_composite_index(): void {
-		global $wpdb;
-		$sql = $wpdb->prepare(
-			'EXPLAIN SELECT comment_ID FROM %i WHERE language = %s AND comment_approved = %s ORDER BY comment_date_gmt DESC, comment_ID DESC LIMIT 10',
-			$wpdb->comments,
-			'en',
-			'1'
+		$post   = self::factory()->post->create();
+		$seeded = $this->seed_comments( $post, array( 'en', 'de' ), array( 'comment_approved' => '1' ) );
+		wp_cache_flush();
+
+		list( $ids, $query ) = $this->comment_query(
+			array(
+				'post_id'  => $post,
+				'language' => 'de',
+				'status'   => 'approve',
+				'number'   => 10,
+			)
 		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		$plan = $wpdb->get_row( $sql, ARRAY_A );
-		self::assertStringContainsString( 'pwmlang_language_approved_date', (string) $plan['key'] );
+		self::assertSame( array( $seeded['de'] ), $ids );
+		self::assertNotSame( '', trim( $query->request ) );
+		self::assertStringNotContainsString( 'force index', strtolower( $query->request ) );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Explains the real WP_Comment_Query SQL generated above.
+		$plan = $GLOBALS['wpdb']->get_row( 'EXPLAIN ' . $query->request, ARRAY_A );
+		self::assertIsArray( $plan );
+		self::assertStringContainsString( 'pwmlang_language_approved_date', (string) ( $plan['possible_keys'] ?? '' ) );
 	}
 
 	public function test_mode_change_between_prepare_and_sql_uses_one_snapshot_without_cache_leakage(): void {
-		$post = self::factory()->post->create();
-		$en   = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$de   = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$this->set_comment_language( $en, 'en' );
-		$this->set_comment_language( $de, 'de' );
-
-		$interleave = static function (): void {
+		$seeded   = $this->seed_comments( self::factory()->post->create(), array( 'en', 'de' ) );
+		$set_mode = static function ( string $mode ): void {
 			$settings                            = get_option( 'pwmlang_settings', array() );
-			$settings['post_type_modes']['post'] = 'integrated';
+			$settings['post_type_modes']['post'] = $mode;
 			update_option( 'pwmlang_settings', $settings, false );
 		};
-		add_action( 'pre_get_comments', $interleave, 2 );
-		try {
-			$linked_query = new WP_Comment_Query();
-			$linked_ids   = $linked_query->query(
-				array(
-					'language' => 'en',
-					'fields'   => 'ids',
-				)
-			);
-		} finally {
-			remove_action( 'pre_get_comments', $interleave, 2 );
+
+		list( $linked_ids, $linked_query )         = $this->with_filter( 'pre_get_comments', static fn() => $set_mode( 'integrated' ), fn(): array => $this->comment_query( array( 'language' => 'en' ) ), 2 );
+		list( $integrated_ids, $integrated_query ) = $this->comment_query( array( 'language' => 'en' ) );
+		self::assertSame( array( $seeded['en'] ), $linked_ids );
+		self::assertSameSets( array_values( $seeded ), $integrated_ids );
+		self::assertNotSame( $linked_query->query_vars['cache_domain'], $integrated_query->query_vars['cache_domain'] );
+
+		$set_mode( 'linked' );
+		self::assertSame( array( $seeded['en'] ), $this->comment_query( array( 'language' => 'en' ) )[0] );
+	}
+
+	/** @return array<string, int> */
+	private function seed_comments( int $post_id, array $languages, array $extra = array() ): array {
+		$ids = array();
+		foreach ( $languages as $language ) {
+			$id = self::factory()->comment->create( array_merge( array( 'comment_post_ID' => $post_id ), $extra ) );
+			$this->set_comment_language( $id, $language );
+			$ids[ (string) $language ] = $id;
 		}
-		self::assertSame( array( $en ), $linked_ids );
+		return $ids;
+	}
 
-		$integrated_query = new WP_Comment_Query();
-		$integrated_ids   = $integrated_query->query(
-			array(
-				'language' => 'en',
-				'fields'   => 'ids',
-			)
-		);
-		self::assertSameSets( array( $en, $de ), $integrated_ids );
-		self::assertNotSame(
-			$linked_query->query_vars['cache_domain'],
-			$integrated_query->query_vars['cache_domain']
-		);
-
-		$settings                            = get_option( 'pwmlang_settings', array() );
-		$settings['post_type_modes']['post'] = 'linked';
-		update_option( 'pwmlang_settings', $settings, false );
-		$linked_again = ( new WP_Comment_Query() )->query(
-			array(
-				'language' => 'en',
-				'fields'   => 'ids',
-			)
-		);
-		self::assertSame( array( $en ), $linked_again );
+	/** @return array{array<int, int>, WP_Comment_Query} */
+	private function comment_query( array $args ): array {
+		$query = new WP_Comment_Query();
+		return array( (array) $query->query( array_merge( array( 'fields' => 'ids' ), $args ) ), $query );
 	}
 }

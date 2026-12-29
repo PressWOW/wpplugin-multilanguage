@@ -1,9 +1,5 @@
 <?php
-/**
- * Translation resource projection from already-loaded maps.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
@@ -14,158 +10,118 @@ use PressWOW\MultiLanguage\Routing\Link_Resolver;
 use WP_Post;
 use WP_Term;
 
-/** Converts loaded translation maps to public or editor REST resources without loading memberships. */
 final class Translation_Resource_Projector {
 
-	public function __construct(
-		private Translation_Visibility_Policy $visibility,
-		private Link_Resolver $links,
-		private Term_Identity_Reader $term_identities
-	) {}
+	public function __construct( private Translation_Visibility_Policy $visibility, private Link_Resolver $links, private Term_Identity_Reader $term_identities ) {}
 
-	/**
-	 * @param array<string, int> $map Language-to-post-ID map.
-	 * @return array<int, array{language: string, id: int, url: string}>
-	 */
-	public function public_posts( array $map ): array {
-		$resources = array();
-		foreach ( $this->visibility->public_post_ids( $map ) as $language => $post_id ) {
-			$url = $this->links->exact_post_url( $post_id, $language );
+	/** @param array<string, int> $map
+	 * @return array<int, array<string, mixed>> */
+	public function public_posts( array $map, bool $include_edit = false ): array {
+		$out = array();
+		foreach ( $this->visibility->public_post_ids( $map ) as $language => $id ) {
+			$url = $this->links->exact_post_url( $id, $language );
 			if ( '' !== $url ) {
-				$resources[] = array(
-					'language' => $language,
-					'id'       => $post_id,
-					'url'      => $url,
-				);
+				$editable = $include_edit && current_user_can( 'edit_post', $id );
+				$out[]    = compact( 'language', 'id', 'url' ) + ( $include_edit ? $this->edit_fields( $editable, $editable ? get_edit_post_link( $id, 'raw' ) : false ) : array() );
 			}
 		}
-
-		return $resources;
+		return $out;
 	}
 
-	/**
-	 * @param array<string, int> $map Language-to-post-ID map.
-	 * @param array<int, array<string, mixed>>|null $members Preprojected editor members.
-	 * @return array<int, array{language: string, id: int, url: string}>
-	 */
-	public function editor_posts( int $post_id, array $map, ?array $members = null ): array {
-		$resources = array();
-		foreach ( $members ?? $this->editor_post_members( $post_id, $map ) as $member ) {
-			if ( ! Translation_Member_State::discloses_object( $member['state'] ) ) {
-				continue;
-			}
-			$resources[] = array(
-				'language' => $member['language'],
-				'id'       => $member['id'],
-				'url'      => $member['url'],
-			);
-		}
-
-		return $resources;
+	/** @param array<string, int> $map
+	 * @param array<int, array<string, mixed>>|null $members
+	 * @return array<int, array<string, mixed>> */
+	public function editor_posts( int $post_id, array $map, ?array $members = null, bool $include_edit = false ): array {
+		return array_values(
+			array_map(
+				static function ( array $m ) use ( $include_edit ): array {
+					$item = array(
+						'language' => $m['language'],
+						'id'       => $m['id'],
+						'url'      => $m['url'],
+					);
+					if ( $include_edit ) {
+						$item['editable'] = (bool) ( $m['editable'] ?? false );
+						$item['edit_url'] = $m['edit_url'] ?? null;
+					}
+					return $item;
+				},
+				array_filter( $members ?? $this->editor_post_members( $post_id, $map ), static fn( array $m ): bool => Translation_Member_State::discloses_object( (string) $m['state'] ) )
+			)
+		);
 	}
 
-	/**
-	 * @param array<string, int> $map Language-to-post-ID map.
-	 * @return array<int, array<string, mixed>>
-	 */
+	/** @param array<string, int> $map
+	 * @return array<int, array<string, mixed>> */
 	public function editor_post_members( int $post_id, array $map ): array {
 		if ( ! $this->visibility->post_is_editor_accessible( $post_id ) ) {
 			return array();
 		}
 		$current = $this->visibility->post_language( $post_id );
-		if ( '' !== $current && ! isset( $map[ $current ] ) ) {
-			$map = array( $current => $post_id ) + $map;
-		}
+		$map     = '' !== $current && ! isset( $map[ $current ] ) ? array( $current => $post_id ) + $map : $map;
 		_prime_post_caches( array_values( $map ), false, false );
 		$public  = $this->visibility->public_post_ids( $map );
 		$members = array();
-		foreach ( $map as $language => $member_id ) {
-			$post     = get_post( $member_id );
-			$exists   = $post instanceof WP_Post;
-			$editable = $exists && current_user_can( 'edit_post', $member_id );
-			$state    = Translation_Member_State::project(
-				$exists,
-				$exists && 'trash' === $post->post_status,
-				$editable,
-				isset( $public[ $language ] )
-			);
-			$member   = array(
+		foreach ( $map as $language => $id ) {
+			$post      = get_post( $id );
+			$editable  = $post instanceof WP_Post && current_user_can( 'edit_post', $id );
+			$state     = Translation_Member_State::project( $post instanceof WP_Post, $post instanceof WP_Post && 'trash' === $post->post_status, $editable, isset( $public[ $language ] ) );
+			$members[] = Translation_Member_State::discloses_object( $state )
+			? array_merge(
+				array(
+					'language' => $language,
+					'state'    => $state,
+					'id'       => $id,
+					'url'      => $this->links->exact_post_url( $id, $language ),
+				),
+				$this->edit_fields( $editable, $editable ? get_edit_post_link( $id, 'raw' ) : false )
+			)
+			: array(
 				'language' => $language,
 				'state'    => $state,
 			);
-			if ( Translation_Member_State::discloses_object( $state ) ) {
-				$url      = $this->links->exact_post_url( $member_id, $language );
-				$edit_url = $editable ? get_edit_post_link( $member_id, 'raw' ) : false;
-				$member  += array(
-					'id'       => $member_id,
-					'url'      => $url,
-					'editable' => $editable && is_string( $edit_url ) && '' !== $edit_url,
-					'edit_url' => is_string( $edit_url ) && '' !== $edit_url ? $edit_url : null,
-				);
-			}
-			$members[] = $member;
 		}
-
 		return $members;
 	}
 
 	public function post_member_state( int $post_id ): string {
 		$post = get_post( $post_id );
-
-		return Translation_Member_State::project(
-			$post instanceof WP_Post,
-			$post instanceof WP_Post && 'trash' === $post->post_status,
-			$post instanceof WP_Post && current_user_can( 'edit_post', $post_id ),
-			$post instanceof WP_Post && $this->visibility->post_is_public_resource( $post_id )
-		);
+		return Translation_Member_State::project( $post instanceof WP_Post, $post instanceof WP_Post && 'trash' === $post->post_status, $post instanceof WP_Post && current_user_can( 'edit_post', $post_id ), $post instanceof WP_Post && $this->visibility->post_is_public_resource( $post_id ) );
 	}
 
-	/**
-	 * @param array<string, int> $map Language-to-public-term-ID map.
-	 * @return array<int, array{language: string, id: int, url: string}>
-	 */
-	public function public_terms( array $map, string $taxonomy = '' ): array {
-		$resources = array();
-		foreach ( $this->visibility->public_term_ids( $map, $taxonomy ) as $language => $term_id ) {
-			$term = '' === $taxonomy ? get_term( $term_id ) : get_term( $term_id, $taxonomy );
-			if ( ! $term instanceof WP_Term ) {
-				continue;
-			}
-			$url = $this->links->exact_term_url( $term, '', $language );
-			if ( '' !== $url ) {
-				$resources[] = array(
-					'language' => $language,
-					'id'       => $term_id,
-					'url'      => $url,
-				);
+	/** @param array<string, int> $map
+	 * @return array<int, array<string, mixed>> */
+	public function public_terms( array $map, string $taxonomy = '', bool $include_edit = false ): array {
+		$out = array();
+		foreach ( $this->visibility->public_term_ids( $map, $taxonomy ) as $language => $id ) {
+			$term = '' === $taxonomy ? get_term( $id ) : get_term( $id, $taxonomy );
+			$url  = $term instanceof WP_Term ? $this->links->exact_term_url( $term, '', $language ) : '';
+			if ( $term instanceof WP_Term && '' !== $url ) {
+				$editable = $include_edit && current_user_can( 'edit_term', $id );
+				$out[]    = compact( 'language', 'id', 'url' ) + ( $include_edit ? $this->edit_fields( $editable, $editable ? get_edit_term_link( $id, '' === $taxonomy ? $term->taxonomy : $taxonomy ) : false ) : array() );
 			}
 		}
-
-		return $resources;
+		return $out;
 	}
 
-	/**
-	 * @param array<string, int> $map Language-to-term-taxonomy-ID map.
-	 * @return array<string, int>
-	 */
+	/** @param array<string, int> $map
+	 * @return array<string, int> */
 	public function public_term_ids_from_taxonomy_map( array $map ): array {
 		$map      = $this->visibility->public_term_taxonomy_ids( $map );
 		$term_ids = $this->term_identities->term_ids( array_values( $map ) );
-		$result   = array();
-		foreach ( $map as $language => $term_taxonomy_id ) {
-			if ( isset( $term_ids[ $term_taxonomy_id ] ) ) {
-				$result[ $language ] = $term_ids[ $term_taxonomy_id ];
-			}
-		}
-
-		return $result;
+		return array_filter( array_map( static fn( int $tt_id ): int => $term_ids[ $tt_id ] ?? 0, $map ) );
 	}
 
-	/**
-	 * @param array<string, int> $map Language-to-term-taxonomy-ID map.
-	 * @return array<int, array{language: string, id: int, url: string}>
-	 */
-	public function public_terms_from_taxonomy_map( array $map, string $taxonomy = '' ): array {
-		return $this->public_terms( $this->public_term_ids_from_taxonomy_map( $map ), $taxonomy );
+	/** @param array<string, int> $map
+	 * @return array<int, array<string, mixed>> */
+	public function public_terms_from_taxonomy_map( array $map, string $taxonomy = '', bool $include_edit = false ): array {
+		return $this->public_terms( $this->public_term_ids_from_taxonomy_map( $map ), $taxonomy, $include_edit );
+	}
+
+	/** @return array{editable: bool, edit_url: ?string} */
+	private function edit_fields( bool $editable, mixed $url ): array {
+		$edit_url = $editable && is_string( $url ) && '' !== $url ? $url : null;
+		$editable = null !== $edit_url;
+		return compact( 'editable', 'edit_url' );
 	}
 }

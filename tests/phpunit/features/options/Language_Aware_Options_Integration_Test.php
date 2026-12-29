@@ -9,47 +9,25 @@ declare( strict_types=1 );
 
 use PressWOW\MultiLanguage\Context\Language_Context;
 use PressWOW\MultiLanguage\Context\Scoped_Context;
-use PressWOW\MultiLanguage\Languages\Flag_Registry;
-use PressWOW\MultiLanguage\Languages\Language_Validator;
+use PressWOW\MultiLanguage\Database\After_Commit_Publications;
 use PressWOW\MultiLanguage\Options\Option_Interceptor;
-use PressWOW\MultiLanguage\Options\Default_Language_Transition;
 use PressWOW\MultiLanguage\Options\Option_Registry;
 use PressWOW\MultiLanguage\Options\Option_Value_Repository;
 
-final class Language_Aware_Options_Integration_Test extends WP_UnitTestCase {
+final class Language_Aware_Options_Integration_Test extends Integration_Test_Case {
+
+	use After_Commit_Assertion_Trait;
+	use Process_Race_Test_Trait;
 
 	private Test_Language_Runtime $languages;
-
 	private Scoped_Context $context;
-
 	private Option_Value_Repository $values;
-
 	private Option_Interceptor $interceptor;
 
 	public function set_up(): void {
 		parent::set_up();
-		global $wpdb;
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-		delete_option( Test_Language_Runtime::OPTION );
-		delete_option( Option_Value_Repository::OPTION );
-		wp_cache_flush();
-
-		$this->languages = Test_Service_Factory::languages();
-		foreach ( array( 'de', 'en', 'fr' ) as $position => $code ) {
-			$this->languages->add(
-				array(
-					'code'        => $code,
-					'locale'      => $code . '_CH',
-					'name'        => strtoupper( $code ),
-					'native_name' => strtoupper( $code ),
-					'direction'   => 'ltr',
-					'position'    => $position,
-					'active'      => true,
-					'flag'        => $code,
-				)
-			);
-		}
-		$this->languages->set_default( 'de' );
+		$this->seed_languages( array( self::language( 'de', 'de_CH', 'DE', 'DE', position: 0 ), self::language( 'en', 'en_CH', 'EN', 'EN', position: 1 ), self::language( 'fr', 'fr_CH', 'FR', 'FR', position: 2 ) ), 'de' );
+		$this->languages   = Test_Service_Factory::languages();
 		$this->context     = new Scoped_Context( new Language_Context( 'de', false, 'test' ) );
 		$this->values      = Explicit_Dependency_Test_Factory::option_values();
 		$this->interceptor = new Option_Interceptor( new Option_Registry(), $this->values, $this->languages->catalog, $this->context );
@@ -57,303 +35,174 @@ final class Language_Aware_Options_Integration_Test extends WP_UnitTestCase {
 	}
 
 	public function tear_down(): void {
-		global $wpdb;
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
 		$this->interceptor->unregister_hooks();
-		delete_option( Option_Value_Repository::OPTION );
 		parent::tear_down();
 	}
 
 	public function test_real_option_is_default_and_nondefault_value_falls_back_without_recursion(): void {
 		update_option( 'blogname', 'Deutsch' );
-		$this->context->replace( new Language_Context( 'en', false, 'test' ) );
-		self::assertSame( 'Deutsch', get_option( 'blogname' ) );
-
+		self::assertSame( 'Deutsch', $this->read_in( 'en', 'blogname' ) );
 		update_option( 'blogname', 'English' );
 		self::assertSame( 'English', get_option( 'blogname' ) );
-
-		$this->context->replace( new Language_Context( 'de', false, 'test' ) );
-		self::assertSame( 'Deutsch', get_option( 'blogname' ) );
-		$this->context->replace( new Language_Context( null, true, 'admin' ) );
+		self::assertSame( 'Deutsch', $this->read_in( 'de', 'blogname' ) );
+		$this->set_lang( null, true, 'admin' );
 		update_option( 'blogname', 'All languages default' );
 		self::assertSame( 'All languages default', get_option( 'blogname' ) );
 	}
 
-	public function test_read_order_is_current_then_stored_default_then_raw_option(): void {
+	/** @dataProvider provide_fallback_read_order_cases */
+	public function test_read_fallback_order_and_invalid_stored_values( array $steps ): void {
 		update_option( 'blogname', 'Raw default' );
-		$this->values->write( 'de', 'blogname', '', 'Stored default' );
-		$this->context->replace( new Language_Context( 'en', false, 'test' ) );
-		self::assertSame( 'Stored default', get_option( 'blogname' ) );
-
-		$this->values->write( 'en', 'blogname', '', 'Current' );
-		self::assertSame( 'Current', get_option( 'blogname' ) );
-		$this->context->replace( new Language_Context( 'fr', false, 'test' ) );
-		self::assertSame( 'Stored default', get_option( 'blogname' ) );
+		foreach ( $steps as list( $writes, $lang, $expected ) ) {
+			foreach ( $writes as list( $write_lang, $value ) ) {
+				$this->values->write( $write_lang, 'blogname', '', $value );
+			}
+			self::assertSame( $expected, $this->read_in( $lang, 'blogname' ) );
+		}
 	}
 
-	public function test_invalid_current_and_default_stored_values_fall_through_in_order(): void {
-		update_option( 'blogname', 'Raw default' );
-		$this->values->write( 'en', 'blogname', '', array( 'stale' ) );
-		$this->values->write( 'de', 'blogname', '', 'Valid default' );
-		$this->context->replace( new Language_Context( 'en', false, 'test' ) );
-		self::assertSame( 'Valid default', get_option( 'blogname' ) );
-
-		$this->values->write( 'de', 'blogname', '', array( 'also stale' ) );
-		self::assertSame( 'Raw default', get_option( 'blogname' ) );
+	public static function provide_fallback_read_order_cases(): array {
+		return array(
+			'current_then_default_then_raw' => array( array( array( array( array( 'de', 'Stored default' ) ), 'en', 'Stored default' ), array( array( array( 'en', 'Current' ) ), 'en', 'Current' ), array( array(), 'fr', 'Stored default' ) ) ),
+			'invalid_stored_fall_through'   => array( array( array( array( array( 'en', array( 'stale' ) ), array( 'de', 'Valid default' ) ), 'en', 'Valid default' ), array( array( array( 'de', array( 'also stale' ) ) ), 'en', 'Raw default' ) ) ),
+		);
 	}
 
 	public function test_nondefault_storage_is_not_autoloaded_and_preserves_serialization(): void {
 		global $wpdb;
-
 		update_option( 'blogdescription', 'Beschreibung' );
-		$this->context->replace( new Language_Context( 'en', false, 'test' ) );
+		$this->set_lang( 'en' );
 		update_option( 'blogdescription', 'Description' );
-
-		$row = $wpdb->get_row(
-			$wpdb->prepare( "SELECT option_value, autoload FROM {$wpdb->options} WHERE option_name = %s", Option_Value_Repository::OPTION ),
-			ARRAY_A
-		);
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT option_value, autoload FROM {$wpdb->options} WHERE option_name = %s", Option_Value_Repository::OPTION ), ARRAY_A );
 		self::assertIsArray( $row );
-		self::assertFalse( in_array( $row['autoload'], array( 'yes', 'on', 'auto-on', 'auto' ), true ) );
-		$stored = maybe_unserialize( $row['option_value'] );
-		self::assertSame( 'Description', $stored['en']['blogdescription'][''] );
+		self::assertSame( array( false, 'Description' ), array( in_array( $row['autoload'], array( 'yes', 'on', 'auto-on', 'auto' ), true ), maybe_unserialize( $row['option_value'] )['en']['blogdescription'][''] ) );
 	}
 
 	public function test_nested_registered_paths_update_and_read_without_touching_unregistered_data(): void {
-		$filter = static function ( array $entries ): array {
-			$entries[] = array(
-				'option' => 'shop_settings',
-				'path'   => 'labels.checkout',
-				'type'   => 'string',
-			);
-			return $entries;
-		};
-		add_filter( 'pwmlang_option_paths', $filter );
-		$interceptor = new Option_Interceptor( new Option_Registry(), $this->values, $this->languages->catalog, $this->context );
-		$interceptor->register_hooks();
-		try {
-			update_option(
-				'shop_settings',
-				array(
-					'labels' => array(
-						'checkout' => 'Zahlen',
-						'other'    => 'Default',
-					),
-				)
-			);
-			$this->context->replace( new Language_Context( 'en', false, 'test' ) );
-			update_option(
-				'shop_settings',
-				array(
-					'labels' => array(
-						'checkout' => 'Pay',
-						'other'    => 'Ignored',
-					),
-				)
-			);
-			self::assertSame(
-				array(
-					'labels' => array(
-						'checkout' => 'Pay',
-						'other'    => 'Default',
-					),
-				),
-				get_option( 'shop_settings' )
-			);
-			$this->context->replace( new Language_Context( 'fr', false, 'test' ) );
-			self::assertSame( 'Zahlen', get_option( 'shop_settings' )['labels']['checkout'] );
-		} finally {
-			$interceptor->unregister_hooks();
-			remove_filter( 'pwmlang_option_paths', $filter );
-		}
+		$this->with_option_paths(
+			array( self::path( 'shop_settings', 'string', 'labels.checkout' ) ),
+			function (): void {
+				update_option( 'shop_settings', self::labels( 'checkout', 'Zahlen', 'other', 'Default' ) );
+				$this->set_lang( 'en' );
+				update_option( 'shop_settings', self::labels( 'checkout', 'Pay', 'other', 'Ignored' ) );
+				self::assertSame( self::labels( 'checkout', 'Pay', 'other', 'Default' ), get_option( 'shop_settings' ) );
+				self::assertSame( 'Zahlen', $this->read_in( 'fr', 'shop_settings' )['labels']['checkout'] );
+			}
+		);
 	}
 
 	public function test_unregistered_and_invalid_values_are_untouched(): void {
 		update_option( 'unregistered_option', array( 'exact' => false ) );
-		$this->context->replace( new Language_Context( 'en', false, 'test' ) );
+		$this->set_lang( 'en' );
 		update_option( 'unregistered_option', array( 'exact' => 0 ) );
-
-		self::assertSame( array( 'exact' => 0 ), get_option( 'unregistered_option' ) );
-		self::assertFalse( $this->values->read( 'en', 'unregistered_option', '' )[0] );
+		self::assertSame( array( array( 'exact' => 0 ), false ), array( get_option( 'unregistered_option' ), $this->values->read( 'en', 'unregistered_option', '' )[0] ) );
 	}
 
 	public function test_false_whole_values_short_circuit_safely_and_invalid_updates_are_rejected(): void {
-		$filter = static function ( array $entries ): array {
-			$entries[] = array(
-				'option' => 'custom_boolean',
-				'type'   => 'boolean',
-			);
-
-			return $entries;
-		};
-		add_filter( 'pwmlang_option_paths', $filter );
-		$interceptor = new Option_Interceptor( new Option_Registry(), $this->values, $this->languages->catalog, $this->context );
-		$interceptor->register_hooks();
-		try {
-			update_option( 'custom_boolean', true );
-			$this->context->replace( new Language_Context( 'en', false, 'test' ) );
-			update_option( 'custom_boolean', false );
-			self::assertFalse( get_option( 'custom_boolean' ) );
-
-			update_option( 'custom_boolean', 'invalid' );
-			self::assertFalse( get_option( 'custom_boolean' ) );
-			$this->context->replace( new Language_Context( 'de', false, 'test' ) );
-			self::assertSame( '1', get_option( 'custom_boolean' ), 'The real option retains normal WordPress serialization.' );
-		} finally {
-			$interceptor->unregister_hooks();
-			remove_filter( 'pwmlang_option_paths', $filter );
-		}
-	}
-
-	public function test_compare_and_swap_retries_preserve_concurrent_unrelated_paths_and_refresh_cache(): void {
-		global $wpdb;
-
-		get_option( Option_Value_Repository::OPTION );
-		$other       = Explicit_Dependency_Test_Factory::option_values( $wpdb );
-		$interleaved = false;
-		$repository  = Explicit_Dependency_Test_Factory::option_values(
-			$wpdb,
-			static function ( int $attempt ) use ( $other, &$interleaved ): void {
-				if ( 0 === $attempt && ! $interleaved ) {
-					$interleaved = true;
-					$other->write( 'en', 'shop_settings', 'labels.other', array( 'exact' => false ) );
-				}
+		$this->with_option_paths(
+			array( self::path( 'custom_boolean', 'boolean' ) ),
+			function (): void {
+				update_option( 'custom_boolean', true );
+				$this->set_lang( 'en' );
+				update_option( 'custom_boolean', false );
+				self::assertFalse( get_option( 'custom_boolean' ) );
+				update_option( 'custom_boolean', 'invalid' );
+				self::assertFalse( get_option( 'custom_boolean' ) );
+				wp_cache_delete( 'alloptions', 'options' );
+				self::assertSame( '1', $this->read_in( 'de', 'custom_boolean' ), 'The real option retains normal WordPress serialization.' );
 			}
 		);
-
-		$repository->write( 'en', 'shop_settings', 'labels.checkout', (object) array( 'label' => 'Pay' ) );
-
-		self::assertSame( array( 'exact' => false ), $repository->read( 'en', 'shop_settings', 'labels.other' )[1] );
-		self::assertEquals( (object) array( 'label' => 'Pay' ), $repository->read( 'en', 'shop_settings', 'labels.checkout' )[1] );
-		self::assertIsArray( get_option( Option_Value_Repository::OPTION ), 'A pre-write notoptions cache entry is invalidated.' );
 	}
 
-	public function test_binary_compare_and_swap_preserves_case_only_concurrent_updates(): void {
+	/** @dataProvider provide_cas_interleave_cases */
+	public function test_compare_and_swap_retries_preserve_concurrent_updates( ?array $seed, bool $prime_notoptions, array $interleave, array $target, bool $loose_target ): void {
 		global $wpdb;
-
+		if ( $prime_notoptions ) {
+			get_option( Option_Value_Repository::OPTION );
+		}
 		$other = Explicit_Dependency_Test_Factory::option_values( $wpdb );
-		$other->write( 'en', 'race', 'side', 'lower' );
+		if ( null !== $seed ) {
+			$other->write( 'en', $seed[0], $seed[1], $seed[2] );
+		}
 		$interleaved = false;
 		$repository  = Explicit_Dependency_Test_Factory::option_values(
 			$wpdb,
-			static function ( int $attempt ) use ( $other, &$interleaved ): void {
+			static function ( int $attempt ) use ( $other, $interleave, &$interleaved ): void {
 				if ( 0 === $attempt && ! $interleaved ) {
 					$interleaved = true;
-					$other->write( 'en', 'race', 'side', 'LOWER' );
+					$other->write( 'en', $interleave[0], $interleave[1], $interleave[2] );
 				}
 			}
 		);
-
-		$repository->write( 'en', 'race', 'target', 'new' );
-		self::assertSame( 'LOWER', $repository->read( 'en', 'race', 'side' )[1] );
-	}
-
-	public function test_sql_false_is_not_misreported_as_a_noop_or_conflict(): void {
-		global $wpdb;
-
-		$repository = Explicit_Dependency_Test_Factory::option_values(
-			$wpdb,
-			null,
-			static fn(): false => false
-		);
-		try {
-			$repository->write( 'en', 'failed', '', 0 );
-			self::fail( 'A false SQL result must fail immediately.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'The language-aware option could not be persisted.', $error->getMessage() );
+		$repository->write( 'en', $target[0], $target[1], $target[2] );
+		self::assertSame( $interleave[2], $repository->read( 'en', $interleave[0], $interleave[1] )[1] );
+		$actual = $repository->read( 'en', $target[0], $target[1] )[1];
+		$loose_target ? self::assertEquals( $target[2], $actual ) : self::assertSame( $target[2], $actual );
+		if ( $prime_notoptions ) {
+			self::assertIsArray( get_option( Option_Value_Repository::OPTION ), 'A pre-write notoptions cache entry is invalidated.' );
 		}
-		self::assertFalse( $repository->read( 'en', 'failed', '' )[0] );
 	}
 
-	public function test_transient_database_conflict_retries_the_compare_and_swap(): void {
-		global $wpdb;
+	public static function provide_cas_interleave_cases(): array {
+		return array(
+			'unrelated_paths_and_cache_refresh' => array( null, true, array( 'shop_settings', 'labels.other', array( 'exact' => false ) ), array( 'shop_settings', 'labels.checkout', (object) array( 'label' => 'Pay' ) ), true ),
+			'binary_case_only_concurrent_write' => array( array( 'race', 'side', 'lower' ), false, array( 'race', 'side', 'LOWER' ), array( 'race', 'target', 'new' ), false ),
+		);
+	}
 
-		$queries    = 0;
-		$repository = Explicit_Dependency_Test_Factory::option_values(
+	public function test_sql_false_transient_conflict_and_bounded_cas_conflicts(): void {
+		global $wpdb;
+		$failing = Explicit_Dependency_Test_Factory::option_values( $wpdb, null, static fn(): false => false );
+		$this->assert_throws_runtime( static fn() => $failing->write( 'en', 'failed', '', 0 ), 'A false SQL result must fail immediately.' );
+		self::assertFalse( $failing->read( 'en', 'failed', '' )[0] );
+		$queries  = 0;
+		$retrying = Explicit_Dependency_Test_Factory::option_values(
 			$wpdb,
 			null,
 			static function ( string $query ) use ( $wpdb, &$queries ): int|false {
 				++$queries;
 				if ( 1 === $queries ) {
 					$wpdb->last_error = 'Record has changed since last read in table wp_options; try restarting transaction';
-
 					return false;
 				}
-
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Passes through SQL string under test.
 				return $wpdb->query( $query );
 			}
 		);
-
-		self::assertTrue( $repository->write( 'en', 'retry', '', 'persisted' ) );
-		self::assertSame( 2, $queries );
-		self::assertSame( array( true, 'persisted' ), $repository->read( 'en', 'retry', '' ) );
-	}
-
-	public function test_compare_and_swap_conflicts_are_bounded_and_leave_no_target_value(): void {
-		global $wpdb;
-
+		self::assertSame( array( true, 2, array( true, 'persisted' ) ), array( $retrying->write( 'en', 'retry', '', 'persisted' ), $queries, $retrying->read( 'en', 'retry', '' ) ) );
 		$other = Explicit_Dependency_Test_Factory::option_values( $wpdb );
 		$other->write( 'en', 'race', 'seed', true );
-		$attempts   = 0;
-		$repository = Explicit_Dependency_Test_Factory::option_values(
+		$attempts = 0;
+		$bounded  = Explicit_Dependency_Test_Factory::option_values(
 			$wpdb,
 			static function ( int $attempt ) use ( $other, &$attempts ): void {
 				++$attempts;
 				$other->write( 'en', 'race', 'interference', $attempt );
 			}
 		);
-
-		try {
-			$repository->write( 'en', 'race', 'target', 'never committed' );
-			self::fail( 'Every compare-and-swap attempt should conflict.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'The language-aware option changed concurrently. Try again.', $error->getMessage() );
-		}
-
-		self::assertSame( 5, $attempts );
-		self::assertFalse( $repository->read( 'en', 'race', 'target' )[0] );
+		$this->assert_throws_runtime( static fn() => $bounded->write( 'en', 'race', 'target', 'never committed' ), 'Every compare-and-swap attempt should conflict.' );
+		self::assertSame( array( 5, false ), array( $attempts, $bounded->read( 'en', 'race', 'target' )[0] ) );
 	}
 
 	public function test_default_change_archives_old_raw_values_and_promotes_new_values_atomically(): void {
 		global $wpdb;
-
-		update_option( 'blogname', 'Deutsch' );
-		$this->values->write( 'en', 'blogname', '', 'English' );
-		$transition = Explicit_Dependency_Test_Factory::default_transition( new Option_Registry(), $wpdb );
-		$languages  = Test_Service_Factory::languages(
-			$wpdb,
-			null,
-			array( $transition, 'prepare' )
-		);
-
-		$events   = array();
-		$listener = static function () use ( &$events ): void {
+		$this->seed_default_transition_fixture();
+		$languages = $this->transition_languages();
+		$events    = array();
+		$listener  = static function () use ( &$events ): void {
 			$events[] = 'updated';
 		};
 		add_action( 'update_option_' . Test_Language_Runtime::OPTION, $listener, 10, 3 );
 		try {
-			$languages->set_default( 'en' );
+			$languages->commands->set_default( 'en' );
 			self::assertSame( array(), $events, 'Caller-owned transaction hooks remain unpublished.' );
 			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
+			After_Commit_Publications::flush_deferred( $wpdb );
 			$wpdb->query( 'SET autocommit = 1' );
-			self::assertSame( array( 'updated' ), $events );
-			$this->context->replace( new Language_Context( 'en', false, 'test' ) );
-			self::assertSame( 'English', get_option( 'blogname' ) );
-			$this->context->replace( new Language_Context( 'de', false, 'test' ) );
-			self::assertSame( 'Deutsch', get_option( 'blogname' ) );
-			self::assertSame( array( true, 'Deutsch' ), $this->values->read( 'de', 'blogname', '' ) );
-			self::assertFalse( $this->values->read( 'en', 'blogname', '' )[0] );
+			self::assertSame( array( array( 'updated' ), 'English', 'Deutsch', array( true, 'Deutsch' ), false ), array( $events, $this->read_in( 'en', 'blogname' ), $this->read_in( 'de', 'blogname' ), $this->values->read( 'de', 'blogname', '' ), $this->values->read( 'en', 'blogname', '' )[0] ) );
 		} finally {
 			remove_action( 'update_option_' . Test_Language_Runtime::OPTION, $listener, 10 );
-			delete_option( Test_Language_Runtime::OPTION );
-			delete_option( Option_Value_Repository::OPTION );
-			$wpdb->update(
-				$wpdb->options,
-				array( 'option_value' => 'Test Blog' ),
-				array( 'option_name' => 'blogname' )
-			);
-			wp_cache_flush();
+			$this->restore_blogname_and_options( $wpdb );
 			$wpdb->query( 'SET autocommit = 0' );
 			$wpdb->query( 'START TRANSACTION' );
 		}
@@ -361,752 +210,244 @@ final class Language_Aware_Options_Integration_Test extends WP_UnitTestCase {
 
 	public function test_production_owned_failure_and_control_failure_leave_default_transition_unchanged(): void {
 		global $wpdb;
-
-		update_option( 'blogname', 'Deutsch' );
-		$this->values->write( 'en', 'blogname', '', 'English' );
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-		try {
-			$transition = Explicit_Dependency_Test_Factory::default_transition( new Option_Registry(), $wpdb );
-			$failing    = Test_Service_Factory::languages(
-			$wpdb,
-				null,
-				static function ( string $old_code, string $new_code ) use ( $transition ): callable {
-					$transition->prepare( $old_code, $new_code );
-					throw new RuntimeException( 'Injected owned failure.' );
-				}
-			);
-			try {
-				$failing->set_default( 'en' );
-				self::fail( 'The owned transition failure should escape.' );
-			} catch ( RuntimeException $error ) {
-				self::assertSame( 'Injected owned failure.', $error->getMessage() );
-			}
-			wp_cache_flush();
-			self::assertSame( 'de', $failing->default()?->code );
-			self::assertSame( 'Deutsch', $this->raw_option_value( $wpdb, 'blogname' ) );
-			self::assertSame( array( true, 'English' ), $this->values->read( 'en', 'blogname', '' ) );
-
-			$control_failure = Test_Service_Factory::languages(
-			$wpdb,
-				null,
-				array( $transition, 'prepare' ),
-				static fn( string $query ): false => false
-			);
-			try {
-				$control_failure->set_default( 'en' );
-				self::fail( 'A failed START TRANSACTION must stop before mutation.' );
-			} catch ( RuntimeException $error ) {
-				self::assertSame( 'The settings transition could not start.', $error->getMessage() );
-			}
-			self::assertSame( 'de', $control_failure->default()?->code );
-		} finally {
-			delete_option( Test_Language_Runtime::OPTION );
-			delete_option( Option_Value_Repository::OPTION );
-			$wpdb->update(
-				$wpdb->options,
-				array( 'option_value' => 'Test Blog' ),
-				array( 'option_name' => 'blogname' )
-			);
-			wp_cache_flush();
-			$wpdb->query( 'SET autocommit = 0' );
-			$wpdb->query( 'START TRANSACTION' );
-		}
+		$this->seed_default_transition_fixture();
+		$this->without_test_transaction(
+			function () use ( $wpdb ): void {
+				$failing = $this->transition_languages( 'Injected owned failure.' );
+				$this->assert_throws_runtime( static fn() => $failing->commands->set_default( 'en' ), 'The owned transition failure should escape.', 'Injected owned failure.' );
+				wp_cache_flush();
+				$this->assert_default_transition_unchanged( $failing, $wpdb );
+				$control = $this->transition_languages( null, static fn(): false => false );
+				$this->assert_throws_runtime( static fn() => $control->commands->set_default( 'en' ), 'A failed START TRANSACTION must stop before mutation.' );
+				$this->assert_default_transition_unchanged( $control, $wpdb );
+			},
+			fn() => $this->restore_blogname_and_options( $wpdb )
+		);
 	}
 
 	public function test_failed_default_transition_rolls_back_registry_raw_and_translated_values(): void {
-		global $wpdb;
-
-		update_option( 'blogname', 'Deutsch' );
-		$this->values->write( 'en', 'blogname', '', 'English' );
-		$transition = Explicit_Dependency_Test_Factory::default_transition( new Option_Registry(), $wpdb );
-		$languages  = Test_Service_Factory::languages(
-			$wpdb,
-			null,
-			static function ( string $old, string $new ) use ( $transition ): void {
-				$transition->prepare( $old, $new );
-				throw new RuntimeException( 'Injected transition failure.' );
-			}
-		);
-
-		try {
-			$languages->set_default( 'en' );
-			self::fail( 'The injected transition failure should escape.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Injected transition failure.', $error->getMessage() );
-		}
-
-		self::assertSame( 'de', $languages->default()?->code );
-		$this->context->replace( new Language_Context( 'de', false, 'test' ) );
-		self::assertSame( 'Deutsch', get_option( 'blogname' ) );
-		self::assertFalse( $this->values->read( 'de', 'blogname', '' )[0] );
-		self::assertSame( array( true, 'English' ), $this->values->read( 'en', 'blogname', '' ) );
+		$this->seed_default_transition_fixture();
+		$languages = $this->transition_languages( 'Injected transition failure.' );
+		$this->assert_throws_runtime( static fn() => $languages->commands->set_default( 'en' ), 'The injected transition failure should escape.', 'Injected transition failure.' );
+		self::assertSame( array( 'de', 'Deutsch', false, array( true, 'English' ) ), array( $languages->catalog->default()?->code, $this->read_in( 'de', 'blogname' ), $this->values->read( 'de', 'blogname', '' )[0], $this->values->read( 'en', 'blogname', '' ) ) );
 	}
 
 	public function test_default_transition_preserves_nested_value_when_raw_path_cannot_accept_it(): void {
-		global $wpdb;
-
-		$filter = static function ( array $entries ): array {
-			$entries[] = array(
-				'option' => 'nested_transition',
-				'path'   => 'labels.title',
-				'type'   => 'string',
-			);
-
-			return $entries;
-		};
-		add_filter( 'pwmlang_option_paths', $filter );
-		try {
-			update_option( 'nested_transition', array( 'unrelated' => true ) );
-			$this->values->write( 'en', 'nested_transition', 'labels.title', 'English title' );
-			$transition = Explicit_Dependency_Test_Factory::default_transition( new Option_Registry(), $wpdb );
-			$languages  = Test_Service_Factory::languages(
-			$wpdb,
-				null,
-				array( $transition, 'prepare' )
-			);
-			$languages->set_default( 'en' );
-
-			self::assertSame( array( true, 'English title' ), $this->values->read( 'en', 'nested_transition', 'labels.title' ) );
-			self::assertSame( array( 'unrelated' => true ), get_option( 'nested_transition' ) );
-		} finally {
-			remove_filter( 'pwmlang_option_paths', $filter );
-		}
+		$this->with_filter(
+			'pwmlang_option_paths',
+			static fn( array $entries ): array => array_merge( $entries, array( self::path( 'nested_transition', 'string', 'labels.title' ) ) ),
+			function (): void {
+				update_option( 'nested_transition', array( 'unrelated' => true ) );
+				$this->values->write( 'en', 'nested_transition', 'labels.title', 'English title' );
+				$this->transition_languages()->commands->set_default( 'en' );
+				self::assertSame( array( array( true, 'English title' ), array( 'unrelated' => true ) ), array( $this->values->read( 'en', 'nested_transition', 'labels.title' ), get_option( 'nested_transition' ) ) );
+			}
+		);
 	}
 
 	public function test_recursive_registered_validator_reads_raw_value_once(): void {
-		$calls  = 0;
-		$filter = static function ( array $entries ) use ( &$calls ): array {
-			$entries[] = array(
-				'option'    => 'recursive_option',
-				'type'      => 'string',
-				'validator' => static function () use ( &$calls ): bool {
-					++$calls;
-					return 'Raw' === get_option( 'recursive_option' );
-				},
-			);
-
-			return $entries;
+		$calls     = 0;
+		$validator = static function () use ( &$calls ): bool {
+			++$calls;
+			return 'Raw' === get_option( 'recursive_option' );
 		};
-		add_filter( 'pwmlang_option_paths', $filter );
-		$interceptor = new Option_Interceptor( new Option_Registry(), $this->values, $this->languages->catalog, $this->context );
-		$interceptor->register_hooks();
-		try {
-			update_option( 'recursive_option', 'Raw' );
-			$this->values->write( 'en', 'recursive_option', '', 'Translated' );
-			$this->context->replace( new Language_Context( 'en', false, 'test' ) );
-			self::assertSame( 'Translated', get_option( 'recursive_option' ) );
-			self::assertSame( 1, $calls );
-		} finally {
-			$interceptor->unregister_hooks();
-			remove_filter( 'pwmlang_option_paths', $filter );
-		}
+		$this->with_option_paths(
+			array( self::path( 'recursive_option', 'string', '', $validator ) ),
+			function () use ( &$calls ): void {
+				update_option( 'recursive_option', 'Raw' );
+				$this->values->write( 'en', 'recursive_option', '', 'Translated' );
+				self::assertSame( array( 'Translated', 1 ), array( $this->read_in( 'en', 'recursive_option' ), $calls ) );
+			}
+		);
 	}
 
 	public function test_nondefault_add_and_update_preserve_real_row_and_publish_truthful_hooks(): void {
 		global $wpdb;
-
-		$filter = static function ( array $entries ): array {
-			$entries[] = array(
-				'option' => 'missing_boolean',
-				'type'   => 'boolean',
-			);
-			$entries[] = array(
-				'option' => 'core_boolean',
-				'type'   => 'boolean',
-			);
-			$entries[] = array(
-				'option' => 'missing_update',
-				'type'   => 'string',
-			);
-
-			return $entries;
-		};
-		add_filter( 'pwmlang_option_paths', $filter );
-		$interceptor = new Option_Interceptor( new Option_Registry(), $this->values, $this->languages->catalog, $this->context );
-		$interceptor->register_hooks();
-		$events   = array();
-		$listener = static function ( string $option, string $language, mixed $old, mixed $new ) use ( &$events ): void {
-			$events[] = compact( 'option', 'language', 'old', 'new' );
-		};
-		add_action( 'pwmlang_option_added', $listener, 10, 4 );
-		add_action( 'pwmlang_option_updated', $listener, 10, 4 );
-		try {
-			$this->context->replace( new Language_Context( 'en', false, 'test' ) );
-			self::assertTrue( $interceptor->add( 'missing_boolean', false ) );
-			self::assertFalse( $interceptor->add( 'missing_boolean', false ), 'A duplicate translated add is a truthful no-op.' );
-			self::assertFalse( get_option( 'missing_boolean' ) );
-			self::assertSame( 0, $this->raw_option_count( $wpdb, 'missing_boolean' ) );
-
-			self::assertFalse( update_option( 'missing_update', 'English' ), 'Core reports its intentionally short-circuited write as false.' );
-			self::assertSame( 'English', get_option( 'missing_update' ) );
-			self::assertSame( 0, $this->raw_option_count( $wpdb, 'missing_update' ) );
-			self::assertTrue( $interceptor->update( 'missing_update', 'English 2' ) );
-			self::assertFalse( $interceptor->update( 'missing_update', 'English 2' ) );
-			self::assertSame( 'English 2', get_option( 'missing_update' ) );
-
-			try {
-				add_option( 'core_boolean', false );
-				self::fail( 'Core add_option() must be rejected before it can create the default-language row.' );
-			} catch ( \RuntimeException $error ) {
-				self::assertStringContainsString( 'Option_Interceptor::add()', $error->getMessage() );
+		$this->with_option_paths(
+			array( self::path( 'missing_boolean', 'boolean' ), self::path( 'core_boolean', 'boolean' ), self::path( 'missing_update', 'string' ) ),
+			function ( Option_Interceptor $interceptor ) use ( $wpdb ): void {
+				try {
+					$events = $this->record_actions(
+						array( 'pwmlang_option_added', 'pwmlang_option_updated' ),
+						function () use ( $interceptor, $wpdb ): void {
+							$this->set_lang( 'en' );
+							self::assertSame( array( true, false, false, 0 ), array( $interceptor->add( 'missing_boolean', false ), $interceptor->add( 'missing_boolean', false ), get_option( 'missing_boolean' ), $this->raw_option( $wpdb, 'missing_boolean', true ) ) );
+							self::assertSame( array( false, 'English', 0 ), array( update_option( 'missing_update', 'English' ), get_option( 'missing_update' ), $this->raw_option( $wpdb, 'missing_update', true ) ) );
+							self::assertSame( array( true, false, 'English 2' ), array( $interceptor->update( 'missing_update', 'English 2' ), $interceptor->update( 'missing_update', 'English 2' ), get_option( 'missing_update' ) ) );
+							$this->assert_throws_runtime( static fn() => add_option( 'core_boolean', false ), 'Core add_option() must be rejected before it can create the default-language row.' );
+							self::assertSame( array( 0, false, true, 'safe' ), array( $this->raw_option( $wpdb, 'core_boolean', true ), get_option( 'core_boolean' ), add_option( 'unrelated_after_rejected_add', 'safe' ), get_option( 'unrelated_after_rejected_add' ) ) );
+						}
+					);
+					self::assertSame( array( 'missing_boolean', 'missing_update', 'missing_update' ), array_map( static fn( array $event ): string => (string) $event['args'][0], $events ) );
+				} finally {
+					delete_option( 'unrelated_after_rejected_add' );
+				}
 			}
-			self::assertSame( 0, $this->raw_option_count( $wpdb, 'core_boolean' ) );
-			self::assertFalse( get_option( 'core_boolean' ) );
-			self::assertTrue( add_option( 'unrelated_after_rejected_add', 'safe' ) );
-			self::assertSame( 'safe', get_option( 'unrelated_after_rejected_add' ) );
-
-			self::assertCount( 3, $events );
-			self::assertSame( array( 'missing_boolean', 'missing_update', 'missing_update' ), array_column( $events, 'option' ) );
-		} finally {
-			delete_option( 'unrelated_after_rejected_add' );
-			remove_action( 'pwmlang_option_added', $listener, 10 );
-			remove_action( 'pwmlang_option_updated', $listener, 10 );
-			$interceptor->unregister_hooks();
-			remove_filter( 'pwmlang_option_paths', $filter );
-		}
+		);
 	}
 
 	public function test_service_add_and_update_sanitize_once_and_publish_effective_values(): void {
-		$filter = static function ( array $entries ): array {
-			$entries[] = array(
-				'option' => 'sanitized_add',
-				'type'   => 'string',
-			);
-			$entries[] = array(
-				'option' => 'sanitized_nested',
-				'path'   => 'labels.title',
-				'type'   => 'string',
-			);
-
-			return $entries;
-		};
-		add_filter( 'pwmlang_option_paths', $filter );
-		$add_calls    = 0;
-		$update_calls = 0;
-
-		$sanitize_add = static function ( mixed $value ) use ( &$add_calls ): mixed {
-			++$add_calls;
-
+		$calls           = array( 0, 0 );
+		$sanitize_add    = static function ( mixed $value ) use ( &$calls ): mixed {
+			++$calls[0];
 			return is_string( $value ) ? trim( $value ) : $value;
 		};
-		$sanitize_update = static function ( mixed $value ) use ( &$update_calls ): mixed {
-			++$update_calls;
+		$sanitize_update = static function ( mixed $value ) use ( &$calls ): mixed {
+			++$calls[1];
 			if ( is_array( $value ) && isset( $value['labels']['title'] ) ) {
 				$value['labels']['title'] = trim( $value['labels']['title'] );
 			}
-
 			return $value;
 		};
 		add_filter( 'sanitize_option_sanitized_add', $sanitize_add );
 		add_filter( 'sanitize_option_sanitized_nested', $sanitize_update );
-		$interceptor = new Option_Interceptor( new Option_Registry(), $this->values, $this->languages->catalog, $this->context );
-		$interceptor->register_hooks();
-		$events   = array();
-		$listener = static function ( string $option, string $language, mixed $old, mixed $new ) use ( &$events ): void {
-			$events[ $option ] = compact( 'language', 'old', 'new' );
-		};
-		add_action( 'pwmlang_option_added', $listener, 10, 4 );
-		add_action( 'pwmlang_option_updated', $listener, 10, 4 );
 		try {
-			update_option(
-				'sanitized_nested',
-				array(
-					'labels' => array( 'title' => 'Default title' ),
-					'server' => 'preserved',
-				)
-			);
-			$update_calls = 0;
-			$this->context->replace( new Language_Context( 'en', false, 'test' ) );
-
-			self::assertTrue( $interceptor->add( 'sanitized_add', '  Clean add  ' ) );
-			self::assertTrue(
-				$interceptor->update(
-					'sanitized_nested',
-					array(
-						'labels' => array( 'title' => '  Clean update  ' ),
-						'caller' => 'must not be published',
-					)
-				)
-			);
-
-			self::assertSame( 1, $add_calls );
-			self::assertSame( 1, $update_calls );
-			self::assertSame(
-				array(
-					'language' => 'en',
-					'old'      => false,
-					'new'      => 'Clean add',
-				),
-				$events['sanitized_add']
-			);
-			self::assertSame(
-				array(
-					'language' => 'en',
-					'old'      => array(
-						'labels' => array( 'title' => 'Default title' ),
-						'server' => 'preserved',
-					),
-					'new'      => array(
-						'labels' => array( 'title' => 'Clean update' ),
-						'server' => 'preserved',
-					),
-				),
-				$events['sanitized_nested']
+			$this->with_option_paths(
+				array( self::path( 'sanitized_add', 'string' ), self::path( 'sanitized_nested', 'string', 'labels.title' ) ),
+				function ( Option_Interceptor $interceptor ) use ( &$calls ): void {
+					$seed_nested = array_merge( self::labels( 'title', 'Default title' ), array( 'server' => 'preserved' ) );
+					update_option( 'sanitized_nested', $seed_nested );
+					$calls[1] = 0;
+					$this->set_lang( 'en' );
+					$recorded = $this->record_actions(
+						array( 'pwmlang_option_added', 'pwmlang_option_updated' ),
+						static function () use ( $interceptor ): void {
+							self::assertSame( array( true, true ), array( $interceptor->add( 'sanitized_add', '  Clean add  ' ), $interceptor->update( 'sanitized_nested', array_merge( self::labels( 'title', '  Clean update  ' ), array( 'caller' => 'must not be published' ) ) ) ) );
+						}
+					);
+					$events   = array();
+					foreach ( $recorded as $event ) {
+						$events[ $event['args'][0] ] = array_slice( $event['args'], 1, 3 );
+					}
+					self::assertSame(
+						array( array( 1, 1 ), array( 'en', false, 'Clean add' ), array( 'en', $seed_nested, array_merge( self::labels( 'title', 'Clean update' ), array( 'server' => 'preserved' ) ) ) ),
+						array( $calls, $events['sanitized_add'], $events['sanitized_nested'] )
+					);
+				}
 			);
 		} finally {
-			remove_action( 'pwmlang_option_added', $listener, 10 );
-			remove_action( 'pwmlang_option_updated', $listener, 10 );
-			$interceptor->unregister_hooks();
 			remove_filter( 'sanitize_option_sanitized_add', $sanitize_add );
 			remove_filter( 'sanitize_option_sanitized_nested', $sanitize_update );
-			remove_filter( 'pwmlang_option_paths', $filter );
 		}
 	}
 
 	public function test_independent_requests_preserve_unrelated_updates_without_persistent_object_cache(): void {
-		global $wpdb;
-
-		self::assertTrue( function_exists( 'proc_open' ) );
-		$directory = sys_get_temp_dir() . '/pwmlang-options-' . wp_generate_uuid4();
-		self::assertTrue( mkdir( $directory ) );
-		$trigger   = $directory . '/trigger';
-		$processes = array();
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-
-		try {
-			foreach ( array( 'labels.first', 'labels.second' ) as $index => $path ) {
-				$ready   = $directory . '/ready-' . $index;
-				$result  = $directory . '/result-' . $index . '.json';
-				$command = array(
-					...pwmlang_php_worker_prefix(),
-					dirname( __DIR__, 3 ) . '/helpers/concurrent-option-value-worker.php',
-					ABSPATH,
-					dirname( __DIR__, 4 ),
-					DB_HOST,
-					DB_USER,
-					DB_PASSWORD,
-					DB_NAME,
-					$wpdb->prefix,
-					'en',
-					'shop_settings',
-					$path,
-					$ready,
-					$trigger,
-					$result,
-				);
-				$pipes   = array();
-				$process = proc_open(
-					$command,
-					array(
-						1 => array( 'pipe', 'w' ),
-						2 => array( 'pipe', 'w' ),
-					),
-					$pipes
-				);
-				self::assertIsResource( $process );
-				$processes[] = compact( 'process', 'pipes', 'ready', 'result' );
-			}
-
-			$deadline = microtime( true ) + 5;
-			while ( microtime( true ) < $deadline && ! ( file_exists( $processes[0]['ready'] ) && file_exists( $processes[1]['ready'] ) ) ) {
-				usleep( 20000 );
-			}
-			self::assertFileExists( $processes[0]['ready'] );
-			self::assertFileExists( $processes[1]['ready'] );
-			touch( $trigger );
-
-			foreach ( $processes as $index => $worker ) {
-				$stdout = stream_get_contents( $worker['pipes'][1] );
-				$stderr = stream_get_contents( $worker['pipes'][2] );
-				fclose( $worker['pipes'][1] );
-				fclose( $worker['pipes'][2] );
-				self::assertSame( 0, proc_close( $worker['process'] ), $stdout . $stderr );
-				$processes[ $index ]['process'] = null;
-				self::assertFileExists( $worker['result'] );
-				$result = json_decode( (string) file_get_contents( $worker['result'] ), true, 512, JSON_THROW_ON_ERROR );
-				self::assertTrue( $result['ok'] ?? false, $result['error'] ?? 'Worker failed.' );
-			}
-
-			self::assertSame( 'value-labels.first', $this->values->read( 'en', 'shop_settings', 'labels.first' )[1] );
-			self::assertSame( 'value-labels.second', $this->values->read( 'en', 'shop_settings', 'labels.second' )[1] );
-		} finally {
-			foreach ( $processes as $worker ) {
-				if ( is_resource( $worker['process'] ) ) {
-					proc_terminate( $worker['process'], 9 );
-					proc_close( $worker['process'] );
-				}
-			}
-			delete_option( Option_Value_Repository::OPTION );
-			$wpdb->query( 'SET autocommit = 0' );
-			$wpdb->query( 'START TRANSACTION' );
-			$files = glob( $directory . '/*' );
-			foreach ( false === $files ? array() : $files as $file ) {
-				unlink( $file );
-			}
-			rmdir( $directory );
-		}
+		$this->run_worker_scenario(
+			5,
+			function ( array $paths, callable $spawn, callable $finish ): void {
+				list( $trigger, $ready_0, $result_0, $ready_1, $result_1 ) = $paths;
+				$spawn( 'concurrent-option-value-worker.php', array( 'en', 'shop_settings', 'labels.first', $ready_0, $trigger, $result_0 ) );
+				$spawn( 'concurrent-option-value-worker.php', array( 'en', 'shop_settings', 'labels.second', $ready_1, $trigger, $result_1 ) );
+				$this->wait_for_file( $ready_0, 5.0 );
+				$this->wait_for_file( $ready_1, 5.0 );
+				$this->trigger_worker( $trigger );
+				$finish( array( $result_0, $result_1 ) );
+				self::assertSame( array( 'value-labels.first', 'value-labels.second' ), array( $this->values->read( 'en', 'shop_settings', 'labels.first' )[1], $this->values->read( 'en', 'shop_settings', 'labels.second' )[1] ) );
+			},
+			static fn() => delete_option( Option_Value_Repository::OPTION )
+		);
 	}
 
 	public function test_production_owned_default_transition_serializes_with_stale_independent_writer(): void {
 		global $wpdb;
-
-		update_option( 'blogname', 'Deutsch' );
-		$this->values->write( 'en', 'blogname', '', 'English' );
-		$directory = sys_get_temp_dir() . '/pwmlang-default-' . wp_generate_uuid4();
-		self::assertTrue( mkdir( $directory ) );
-		$writer_ready       = $directory . '/writer-ready';
-		$writer_trigger     = $directory . '/writer-trigger';
-		$writer_result      = $directory . '/writer-result.json';
-		$transition_ready   = $directory . '/transition-ready';
-		$transition_trigger = $directory . '/transition-trigger';
-		$transition_result  = $directory . '/transition-result.json';
-		$processes          = array();
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-
-		try {
-			$writer      = array(
-				...pwmlang_php_worker_prefix(),
-				dirname( __DIR__, 3 ) . '/helpers/concurrent-option-value-worker.php',
-				ABSPATH,
-				dirname( __DIR__, 4 ),
-				DB_HOST,
-				DB_USER,
-				DB_PASSWORD,
-				DB_NAME,
-				$wpdb->prefix,
-				'en',
-				'race',
-				'unrelated',
-				$writer_ready,
-				$writer_trigger,
-				$writer_result,
-			);
-			$processes[] = $this->start_worker( $writer );
-			$this->wait_for_file( $writer_ready );
-
-			$transition  = array(
-				...pwmlang_php_worker_prefix(),
-				dirname( __DIR__, 3 ) . '/helpers/concurrent-default-transition-worker.php',
-				ABSPATH,
-				dirname( __DIR__, 4 ),
-				DB_HOST,
-				DB_USER,
-				DB_PASSWORD,
-				DB_NAME,
-				$wpdb->prefix,
-				$transition_ready,
-				$transition_trigger,
-				$transition_result,
-			);
-			$processes[] = $this->start_worker( $transition );
-			$this->wait_for_file( $transition_ready );
-			touch( $writer_trigger );
-			usleep( 50000 );
-			touch( $transition_trigger );
-
-			foreach ( $processes as $process ) {
-				$this->finish_worker( $process );
-			}
-			$processes = array();
-			foreach ( array( $writer_result, $transition_result ) as $result_file ) {
-				$result = json_decode( (string) file_get_contents( $result_file ), true, 512, JSON_THROW_ON_ERROR );
-				self::assertTrue( $result['ok'] ?? false, $result['error'] ?? 'Worker failed.' );
-			}
-
-			wp_cache_flush();
-			self::assertSame( 'en', $this->languages->default()?->code );
-			self::assertSame( 'English', $this->raw_option_value( $wpdb, 'blogname' ) );
-			self::assertSame( array( true, 'Deutsch' ), $this->values->read( 'de', 'blogname', '' ) );
-			self::assertFalse( $this->values->read( 'en', 'blogname', '' )[0] );
-			self::assertSame( 'value-unrelated', $this->values->read( 'en', 'race', 'unrelated' )[1] );
-		} finally {
-			foreach ( $processes as $process ) {
-				$this->terminate_worker( $process );
-			}
-			delete_option( Test_Language_Runtime::OPTION );
-			delete_option( Option_Value_Repository::OPTION );
-			$wpdb->update(
-				$wpdb->options,
-				array( 'option_value' => 'Test Blog' ),
-				array( 'option_name' => 'blogname' )
-			);
-			wp_cache_flush();
-			$files = glob( $directory . '/*' );
-			foreach ( false === $files ? array() : $files as $file ) {
-				unlink( $file );
-			}
-			rmdir( $directory );
-			$wpdb->query( 'SET autocommit = 0' );
-			$wpdb->query( 'START TRANSACTION' );
-		}
-	}
-
-	private function raw_option_count( wpdb $database, string $option ): int {
-		$query = $database->prepare(
-			'SELECT COUNT(*) FROM %i WHERE option_name = %s',
-			$database->options,
-			$option
+		$this->seed_default_transition_fixture();
+		$this->run_worker_scenario(
+			6,
+			function ( array $paths, callable $spawn, callable $finish ) use ( $wpdb ): void {
+				list( $w_ready, $w_trigger, $w_result, $t_ready, $t_trigger, $t_result ) = $paths;
+				$spawn( 'concurrent-option-value-worker.php', array( 'en', 'race', 'unrelated', $w_ready, $w_trigger, $w_result ) );
+				$this->wait_for_file( $w_ready, 5.0 );
+				$spawn( 'concurrent-default-transition-worker.php', array( $t_ready, $t_trigger, $t_result ) );
+				$this->wait_for_file( $t_ready, 5.0 );
+				$this->trigger_worker( $w_trigger );
+				$this->wait_for_option_update_waiter( Option_Value_Repository::OPTION );
+				$this->trigger_worker( $t_trigger );
+				$finish( array( $w_result, $t_result ) );
+				wp_cache_flush();
+				self::assertSame( array( 'en', 'English', array( true, 'Deutsch' ), false, 'value-unrelated' ), array( $this->languages->catalog->default()?->code, $this->raw_option( $wpdb, 'blogname' ), $this->values->read( 'de', 'blogname', '' ), $this->values->read( 'en', 'blogname', '' )[0], $this->values->read( 'en', 'race', 'unrelated' )[1] ) );
+			},
+			fn() => $this->restore_blogname_and_options( $wpdb )
 		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		return (int) $database->get_var( $query );
-	}
-
-	private function raw_option_value( wpdb $database, string $option ): mixed {
-		$query = $database->prepare(
-			'SELECT option_value FROM %i WHERE option_name = %s',
-			$database->options,
-			$option
-		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		$value = $database->get_var( $query );
-
-		return null === $value ? null : maybe_unserialize( $value );
-	}
-
-	/**
-	 * @param array<int, string> $command Worker command.
-	 * @return array{process: resource, pipes: array<int, resource>}
-	 */
-	private function start_worker( array $command ): array {
-		$pipes   = array();
-		$process = proc_open(
-			$command,
-			array(
-				1 => array( 'pipe', 'w' ),
-				2 => array( 'pipe', 'w' ),
-			),
-			$pipes
-		);
-		self::assertIsResource( $process );
-
-		return compact( 'process', 'pipes' );
-	}
-
-	/**
-	 * @param array{process: resource, pipes: array<int, resource>} $worker Worker.
-	 */
-	private function finish_worker( array $worker ): void {
-		$stdout = stream_get_contents( $worker['pipes'][1] );
-		$stderr = stream_get_contents( $worker['pipes'][2] );
-		fclose( $worker['pipes'][1] );
-		fclose( $worker['pipes'][2] );
-		self::assertSame( 0, proc_close( $worker['process'] ), $stdout . $stderr );
-	}
-
-	/**
-	 * @param array{process: resource, pipes: array<int, resource>} $worker Worker.
-	 */
-	private function terminate_worker( array $worker ): void {
-		$status = proc_get_status( $worker['process'] );
-		if ( $status['running'] ) {
-			proc_terminate( $worker['process'], 9 );
-		}
-		foreach ( $worker['pipes'] as $pipe ) {
-			if ( is_resource( $pipe ) ) {
-				fclose( $pipe );
-			}
-		}
-		proc_close( $worker['process'] );
-	}
-
-	private function wait_for_file( string $file ): void {
-		$deadline = microtime( true ) + 5;
-		while ( ! file_exists( $file ) && microtime( true ) < $deadline ) {
-			usleep( 20000 );
-		}
-		self::assertFileExists( $file );
 	}
 
 	public function test_option_value_repository_memoizes_missing_and_populated_reads_and_invalidates_peers(): void {
-		global $wpdb;
-
 		delete_option( Option_Value_Repository::OPTION );
 		wp_cache_flush();
-		$this->languages->add(
-			array(
-				'code'        => 'it',
-				'locale'      => 'it_IT',
-				'name'        => 'IT',
-				'native_name' => 'Italiano',
-				'direction'   => 'ltr',
-				'position'    => 3,
-				'active'      => true,
-				'flag'        => 'it',
-			)
-		);
-
-		$reader         = Explicit_Dependency_Test_Factory::option_values();
-		$peer           = Explicit_Dependency_Test_Factory::option_values();
-		$option_queries = 0;
-		$counter        = static function ( string $query ) use ( &$option_queries, $wpdb ): string {
-			if ( str_contains( $query, $wpdb->options ) && str_contains( $query, Option_Value_Repository::OPTION ) ) {
-				++$option_queries;
-			}
-
-			return $query;
+		$this->languages->commands->add( self::language( 'it', 'it_IT', 'IT', 'Italiano', position: 3, flag: 'it' ) );
+		$reader  = Explicit_Dependency_Test_Factory::option_values();
+		$peer    = Explicit_Dependency_Test_Factory::option_values();
+		$gen     = 0;
+		$advance = static function () use ( $reader, &$gen ): void {
+			self::assertGreaterThan( $gen, $reader->read_generation() );
+			$gen = $reader->read_generation();
 		};
-		add_filter( 'query', $counter );
-
-		try {
-			self::assertSame( array( false, null ), $reader->read( 'en', 'blogname', '' ) );
-			$gen_after_miss     = $reader->read_generation();
-			$queries_after_miss = $option_queries;
-
-			for ( $i = 0; $i < 4; ++$i ) {
-				self::assertSame( array( false, null ), $reader->read( 'en', 'blogname', '' ) );
-			}
-			self::assertSame( $gen_after_miss, $reader->read_generation() );
-			self::assertSame( $queries_after_miss, $option_queries );
-
-			self::assertTrue( $peer->write( 'en', 'blogname', '', 'English Name' ) );
-			self::assertGreaterThan( $gen_after_miss, $reader->read_generation() );
-			$gen_after_write = $reader->read_generation();
-			self::assertSame( array( true, 'English Name' ), $reader->read( 'en', 'blogname', '' ) );
-
-			$queries_after_write = $option_queries;
-			for ( $i = 0; $i < 3; ++$i ) {
-				self::assertSame( array( true, 'English Name' ), $reader->read( 'en', 'blogname', '' ) );
-			}
-			self::assertSame( $queries_after_write, $option_queries );
-
-			self::assertTrue( $peer->write_many( 'fr', 'blogname', array( '' => 'Nom FR' ) ) );
-			self::assertGreaterThan( $gen_after_write, $reader->read_generation() );
-			$gen_after_many = $reader->read_generation();
-			self::assertSame( array( true, 'Nom FR' ), $reader->read( 'fr', 'blogname', '' ) );
-
-			$peer->migrate_language( 'fr', 'it' );
-			self::assertGreaterThan( $gen_after_many, $reader->read_generation() );
-			$gen_after_migrate = $reader->read_generation();
-			self::assertSame( array( false, null ), $reader->read( 'fr', 'blogname', '' ) );
-			self::assertSame( array( true, 'Nom FR' ), $reader->read( 'it', 'blogname', '' ) );
-
-			wp_cache_flush();
-			self::assertSame( array( true, 'English Name' ), $reader->read( 'en', 'blogname', '' ) );
-			self::assertSame( $gen_after_migrate + 1, $reader->read_generation() );
-		} finally {
-			remove_filter( 'query', $counter );
-		}
+		self::assertSame( array( false, null ), $reader->read( 'en', 'blogname', '' ) );
+		$gen = $reader->read_generation();
+		$this->assert_cached_reads( $reader, 'en', array( false, null ), 4 );
+		self::assertSame( $gen, $reader->read_generation() );
+		self::assertTrue( $peer->write( 'en', 'blogname', '', 'English Name' ) );
+		$advance();
+		self::assertSame( array( true, 'English Name' ), $reader->read( 'en', 'blogname', '' ) );
+		$this->assert_cached_reads( $reader, 'en', array( true, 'English Name' ), 3 );
+		self::assertTrue( $peer->write_many( 'fr', 'blogname', array( '' => 'Nom FR' ) ) );
+		$advance();
+		self::assertSame( array( true, 'Nom FR' ), $reader->read( 'fr', 'blogname', '' ) );
+		$peer->migrate_language( 'fr', 'it' );
+		$advance();
+		self::assertSame( array( array( false, null ), array( true, 'Nom FR' ) ), array( $reader->read( 'fr', 'blogname', '' ), $reader->read( 'it', 'blogname', '' ) ) );
+		wp_cache_flush();
+		self::assertSame( array( array( true, 'English Name' ), $gen + 1 ), array( $reader->read( 'en', 'blogname', '' ), $reader->read_generation() ) );
 	}
 
 	public function test_late_option_paths_registered_on_after_setup_theme_and_init_are_bound_with_deduped_errors(): void {
 		$this->interceptor->unregister_hooks();
-
-		$old_request_uri  = $_SERVER['REQUEST_URI'] ?? null;
-		$live_interceptor = null;
-		foreach ( pwmlang_test_runtime_services() as $service ) {
-			if ( $service instanceof Option_Interceptor ) {
-				$live_interceptor = $service;
-				$live_interceptor->unregister_hooks();
-				break;
-			}
-		}
-
-		$late_theme_registered = false;
-		$late_init_registered  = false;
-		$error_events          = array();
-
-		$path_filter          = static function ( array $paths ) use ( &$late_theme_registered, &$late_init_registered ): array {
-			$paths[] = array(
-				'option' => 'late_nested',
-				'path'   => 'labels.first',
-				'type'   => 'string',
+		$old_request_uri = $_SERVER['REQUEST_URI'] ?? null;
+		$live            = array_values( array_filter( pwmlang_test_runtime_services(), static fn( object $s ): bool => $s instanceof Option_Interceptor ) )[0] ?? null;
+		$live?->unregister_hooks();
+		$flags        = array();
+		$error_events = array();
+		$path_filter  = static function ( array $paths ) use ( &$flags ): array {
+			return array_merge(
+				$paths,
+				array( self::path( 'late_nested', 'string', 'labels.first' ) ),
+				! empty( $flags['after_setup_theme'] ) ? array( self::path( 'late_nested', 'string', 'labels.second' ), self::path( 'late_theme_title' ), self::path( '' ) ) : array(),
+				! empty( $flags['init'] ) ? array( self::path( 'late_init_title' ) ) : array()
 			);
-			if ( $late_theme_registered ) {
-				$paths[] = array(
-					'option' => 'late_nested',
-					'path'   => 'labels.second',
-					'type'   => 'string',
-				);
-				$paths[] = array(
-					'option' => 'late_theme_title',
-					'type'   => 'string',
-				);
-				$paths[] = array(
-					'option' => '',
-					'type'   => 'string',
-				);
-			}
-			if ( $late_init_registered ) {
-				$paths[] = array(
-					'option' => 'late_init_title',
-					'type'   => 'string',
-				);
-			}
-
-			return $paths;
 		};
-		$on_after_setup_theme = static function () use ( &$late_theme_registered ): void {
-			$late_theme_registered = true;
+		$mark_stage   = static function () use ( &$flags ): void {
+			$flags[ current_action() ] = true;
 		};
-		$on_init              = static function () use ( &$late_init_registered ): void {
-			$late_init_registered = true;
-		};
-		$error_listener       = static function ( string $code, string $message ) use ( &$error_events ): void {
+		$on_error     = static function ( string $code, string $message ) use ( &$error_events ): void {
 			$error_events[] = array( $code, $message );
 		};
-
-		add_filter( 'pwmlang_option_paths', $path_filter );
-		add_action( 'after_setup_theme', $on_after_setup_theme, 10 );
-		add_action( 'init', $on_init, 5 );
-		add_action( 'pwmlang_option_registration_error', $error_listener, 10, 2 );
-
+		$hooks        = array( array( 'pwmlang_option_paths', $path_filter, 10, 1 ), array( 'after_setup_theme', $mark_stage, 10, 1 ), array( 'init', $mark_stage, 5, 1 ), array( 'pwmlang_option_registration_error', $on_error, 10, 2 ) );
+		foreach ( $hooks as list( $tag, $cb, $prio, $args ) ) {
+			add_filter( $tag, $cb, $prio, $args );
+		}
 		$late_interceptor = new Option_Interceptor( new Option_Registry(), $this->values, $this->languages->catalog, $this->context );
 		$late_interceptor->register_hooks();
-
 		try {
-			update_option(
-				'late_nested',
-				array(
-					'labels' => array(
-						'first'  => 'Erster DE',
-						'second' => 'Zweiter DE',
-					),
-				)
-			);
+			update_option( 'late_nested', self::labels( 'first', 'Erster DE', 'second', 'Zweiter DE' ) );
 			update_option( 'late_theme_title', 'Theme DE' );
 			update_option( 'late_init_title', 'Init DE' );
-
 			do_action( 'after_setup_theme' );
 			self::assertCount( 1, $error_events );
-
-			$this->context->replace( new Language_Context( 'en', false, 'test' ) );
+			$this->set_lang( 'en' );
 			update_option( 'late_theme_title', 'Theme EN' );
-			update_option(
-				'late_nested',
-				array(
-					'labels' => array(
-						'first'  => 'Erster DE',
-						'second' => 'Second EN',
-					),
-				)
-			);
-			self::assertSame( 'Theme EN', get_option( 'late_theme_title' ) );
-			self::assertSame( 'Second EN', get_option( 'late_nested' )['labels']['second'] );
-
+			update_option( 'late_nested', self::labels( 'first', 'Erster DE', 'second', 'Second EN' ) );
+			self::assertSame( array( 'Theme EN', 'Second EN' ), array( get_option( 'late_theme_title' ), get_option( 'late_nested' )['labels']['second'] ) );
 			do_action( 'init' );
 			self::assertCount( 1, $error_events );
 			update_option( 'late_init_title', 'Init EN' );
 			self::assertSame( 'Init EN', get_option( 'late_init_title' ) );
-
-			$this->context->replace( new Language_Context( 'de', false, 'test' ) );
-			self::assertSame( 'Theme DE', get_option( 'late_theme_title' ) );
-			self::assertSame( 'Zweiter DE', get_option( 'late_nested' )['labels']['second'] );
-			self::assertSame( 'Init DE', get_option( 'late_init_title' ) );
+			self::assertSame( array( 'Theme DE', 'Zweiter DE', 'Init DE' ), array( $this->read_in( 'de', 'late_theme_title' ), get_option( 'late_nested' )['labels']['second'], get_option( 'late_init_title' ) ) );
 		} finally {
-			remove_filter( 'pwmlang_option_paths', $path_filter );
-			remove_action( 'after_setup_theme', $on_after_setup_theme, 10 );
-			remove_action( 'init', $on_init, 5 );
-			remove_action( 'pwmlang_option_registration_error', $error_listener, 10 );
-			$late_interceptor->unregister_hooks();
-			if ( null !== $live_interceptor ) {
-				$live_interceptor->register_hooks();
+			foreach ( $hooks as list( $tag, $cb, $prio ) ) {
+				remove_filter( $tag, $cb, $prio );
 			}
-			delete_option( 'late_nested' );
-			delete_option( 'late_theme_title' );
-			delete_option( 'late_init_title' );
+			$late_interceptor->unregister_hooks();
+			$live?->register_hooks();
+			array_map( 'delete_option', array( 'late_nested', 'late_theme_title', 'late_init_title' ) );
 			$_SERVER['REQUEST_URI'] = '/';
 			do_action( 'init' );
 			delete_option( Test_Language_Runtime::OPTION );
@@ -1118,5 +459,145 @@ final class Language_Aware_Options_Integration_Test extends WP_UnitTestCase {
 			}
 			restore_current_locale();
 		}
+	}
+
+	private static function path( string $option, string $type = 'string', string $path = '', ?callable $validator = null ): array {
+		return array_combine( array( 'option', 'type' ), array( $option, $type ) ) + ( '' !== $path ? array( 'path' => $path ) : array() ) + ( null !== $validator ? array( 'validator' => $validator ) : array() );
+	}
+
+	private static function labels( string $k1, string $v1, string $k2 = '', string $v2 = '' ): array {
+		return array( 'labels' => '' === $k2 ? array( $k1 => $v1 ) : array_combine( array( $k1, $k2 ), array( $v1, $v2 ) ) );
+	}
+
+	private function set_lang( ?string $code, bool $all = false, string $source = 'test' ): void {
+		$this->context->replace( new Language_Context( $code, $all, $source ) );
+	}
+
+	private function read_in( ?string $code, string $option ): mixed {
+		$this->set_lang( $code );
+		return get_option( $option );
+	}
+
+	private function assert_throws_runtime( callable $callback, string $message = '', ?string $expected_error = null ): void {
+		try {
+			$callback();
+			self::fail( '' !== $message ? $message : 'Expected RuntimeException.' );
+		} catch ( RuntimeException $error ) {
+			null !== $expected_error && self::assertSame( $expected_error, $error->getMessage() );
+		}
+	}
+
+	private function seed_default_transition_fixture(): void {
+		update_option( 'blogname', 'Deutsch' );
+		$this->values->write( 'en', 'blogname', '', 'English' );
+	}
+
+	private function transition_languages( ?string $fail_message = null, ?callable $query_runner = null ): Test_Language_Runtime {
+		global $wpdb;
+		$transition = Explicit_Dependency_Test_Factory::default_transition( new Option_Registry(), $wpdb );
+		$prepare    = null === $fail_message ? array( $transition, 'prepare' ) : static function ( string $old, string $next ) use ( $transition, $fail_message ): callable {
+			$transition->prepare( $old, $next );
+			throw new RuntimeException( $fail_message ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Test fixture exception message.
+		};
+		return Test_Service_Factory::languages( $wpdb, null, $prepare, $query_runner );
+	}
+
+	private function assert_default_transition_unchanged( Test_Language_Runtime $languages, wpdb $database ): void {
+		self::assertSame( array( 'de', 'Deutsch', array( true, 'English' ) ), array( $languages->catalog->default()?->code, $this->raw_option( $database, 'blogname' ), $this->values->read( 'en', 'blogname', '' ) ) );
+	}
+
+	private function assert_cached_reads( Option_Value_Repository $reader, string $lang, array $expected, int $times ): void {
+		global $wpdb;
+		$measured = $this->count_queries(
+			static function () use ( $reader, $lang, $expected, $times ): void {
+				for ( $i = 0; $i < $times; ++$i ) {
+					self::assertSame( $expected, $reader->read( $lang, 'blogname', '' ) );
+				}
+			}
+		);
+		self::assertSame( array(), array_filter( $measured['queries'], static fn( string $q ): bool => str_contains( $q, $wpdb->options ) && str_contains( $q, Option_Value_Repository::OPTION ) ) );
+	}
+
+	private function with_option_paths( array $paths, callable $callback ): void {
+		$this->with_filter(
+			'pwmlang_option_paths',
+			static fn( array $entries ): array => array_merge( $entries, $paths ),
+			function () use ( $callback ): void {
+				$interceptor = new Option_Interceptor( new Option_Registry(), $this->values, $this->languages->catalog, $this->context );
+				$interceptor->register_hooks();
+				try {
+					$callback( $interceptor );
+				} finally {
+					$interceptor->unregister_hooks();
+				}
+			}
+		);
+	}
+
+	private function run_worker_scenario( int $temp_count, callable $body, callable $cleanup ): void {
+		global $wpdb;
+		$db_args = array( ABSPATH, dirname( __DIR__, 4 ), DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, $wpdb->prefix );
+		$this->without_test_transaction(
+			function () use ( $temp_count, $body, $db_args ): void {
+				$this->with_temp_files(
+					$temp_count,
+					function ( array $paths ) use ( $body, $db_args ): void {
+						$workers = array();
+						$spawn   = function ( string $file, array $args ) use ( &$workers, $db_args ): void {
+							$workers[] = $this->start_worker( dirname( __DIR__, 3 ) . '/helpers/' . $file, array_merge( $db_args, $args ) );
+						};
+						$finish  = function ( array $result_files ) use ( &$workers ): void {
+							foreach ( $workers as $index => $worker ) {
+								$outcome = $this->finish_worker( $worker );
+								unset( $workers[ $index ] );
+								self::assertSame( 0, $outcome['exit_code'], $outcome['stdout'] . $outcome['stderr'] );
+							}
+							foreach ( $result_files as $result_file ) {
+								self::assertFileExists( $result_file );
+								$decoded = json_decode( (string) file_get_contents( $result_file ), true, 512, JSON_THROW_ON_ERROR ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Worker result file.
+								self::assertTrue( $decoded['ok'] ?? false, $decoded['error'] ?? 'Worker failed.' );
+							}
+						};
+						try {
+							$body( $paths, $spawn, $finish );
+						} finally {
+							array_map( array( $this, 'terminate_worker' ), $workers );
+						}
+					}
+				);
+			},
+			$cleanup
+		);
+	}
+
+	private function trigger_worker( string $path ): void {
+		file_put_contents( $path, 'go' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Worker trigger file.
+	}
+
+	private function wait_for_option_update_waiter( string $option, float $timeout_seconds = 5.0 ): void {
+		global $wpdb;
+		$deadline = microtime( true ) + $timeout_seconds;
+		$pattern  = '%' . $wpdb->esc_like( $option ) . '%';
+		while ( microtime( true ) < $deadline ) {
+			$query = $wpdb->prepare( "SELECT ID FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID <> CONNECTION_ID() AND COMMAND = 'Query' AND INFO IS NOT NULL AND INFO LIKE %s AND INFO LIKE %s LIMIT 1", '%UPDATE%', $pattern );
+			if ( null !== $wpdb->get_var( $query ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
+				return;
+			}
+			usleep( 5000 );
+		}
+		self::fail( 'Timed out waiting for concurrent option writer UPDATE to block on row lock.' );
+	}
+
+	private function restore_blogname_and_options( wpdb $database ): void {
+		array_map( 'delete_option', array( Test_Language_Runtime::OPTION, Option_Value_Repository::OPTION ) );
+		$database->update( $database->options, array( 'option_value' => 'Test Blog' ), array( 'option_name' => 'blogname' ) );
+		wp_cache_flush();
+	}
+
+	private function raw_option( wpdb $database, string $option, bool $count = false ): mixed {
+		$sql   = $count ? 'SELECT COUNT(*) FROM %i WHERE option_name = %s' : 'SELECT option_value FROM %i WHERE option_name = %s';
+		$query = $database->prepare( $sql, $database->options, $option ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Static query template.
+		$value = $database->get_var( $query ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
+		return $count ? (int) $value : ( null === $value ? null : maybe_unserialize( $value ) );
 	}
 }

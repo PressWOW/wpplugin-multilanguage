@@ -8,494 +8,295 @@
 declare( strict_types=1 );
 
 use PressWOW\MultiLanguage\Content\Pending_Remapping_Migrator;
+use PressWOW\MultiLanguage\Database\After_Commit_Publications;
 use PressWOW\MultiLanguage\Database\Cache_Versions;
-use PressWOW\MultiLanguage\Database\Post_Translation_Repository;
-use PressWOW\MultiLanguage\Languages\Flag_Registry;
-use PressWOW\MultiLanguage\Languages\Language_Validator;
 use PressWOW\MultiLanguage\Jobs\Job_Store;
-use PressWOW\MultiLanguage\Plugin;
-use PressWOW\MultiLanguage\Translations\Post_Translations;
 
-/**
- * Verifies read and mutation permission boundaries.
- */
-final class Rest_Permissions_Integration_Test extends WP_UnitTestCase {
+/** Verifies read and mutation permission boundaries. */
+final class Rest_Permissions_Integration_Test extends Integration_Test_Case {
+
+	use After_Commit_Assertion_Trait;
+	use Process_Race_Test_Trait;
 
 	public function set_up(): void {
-		global $wp_rest_server;
-
 		parent::set_up();
-		delete_option( Test_Language_Runtime::OPTION );
-		pwmlang_activate();
-		$languages = Test_Service_Factory::languages();
-		foreach ( array( 'de', 'en' ) as $position => $code ) {
-			$languages->add(
-				array(
-					'code'        => $code,
-					'locale'      => $code . '_' . strtoupper( $code ),
-					'name'        => strtoupper( $code ),
-					'native_name' => strtoupper( $code ),
-					'direction'   => 'ltr',
-					'position'    => $position,
-					'active'      => true,
-					'flag'        => $code,
-				)
-			);
-		}
-		$settings                    = get_option( Test_Language_Runtime::OPTION );
-		$settings['post_type_modes'] = array( 'post' => 'linked' );
-		$settings['taxonomy_modes']  = array( 'category' => 'linked' );
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
+		$this->seed_languages( array( 'de', 'en' ), 'de', array( 'post' => 'linked' ), array( 'category' => 'linked' ) );
+		$this->ensure_rest_server();
 	}
 
 	public function tear_down(): void {
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::finish_request();
+		After_Commit_Publications::finish_request();
 		parent::tear_down();
 	}
 
-	public function test_public_reads_are_available_but_privileged_collections_are_not(): void {
-		wp_set_current_user( 0 );
-		self::assertSame( 200, rest_do_request( new WP_REST_Request( 'GET', '/pwmlang/v1/languages' ) )->get_status() );
-		self::assertSame( 200, rest_do_request( new WP_REST_Request( 'GET', '/pwmlang/v1/context' ) )->get_status() );
-		self::assertSame( 401, rest_do_request( new WP_REST_Request( 'GET', '/pwmlang/v1/settings' ) )->get_status() );
-		$fields = new WP_REST_Request( 'GET', '/pwmlang/v1/fields' );
-		$fields->set_query_params(
-			array(
-				'kind' => 'post',
-				'type' => 'post',
-			)
+	/**
+	 * @dataProvider public_read_and_jobs_auth_provider
+	 * @param array<string, mixed> $params Query params.
+	 */
+	public function test_public_reads_and_jobs_auth_boundaries( string $role, string $method, string $route, array $params, int $status, string $code ): void {
+		$with_nonce = '' !== $role;
+		wp_set_current_user( $with_nonce ? $this->seed_user_role( $role, false ) : 0 );
+		$this->assert_rest_error( $this->rest_json( $method, $route, $params, $with_nonce ), $status, $code );
+	}
+
+	/** @return array<string, array{string, string, string, array<string, mixed>, int, string}> */
+	public function public_read_and_jobs_auth_provider(): array {
+		return array(
+			'public languages'      => array( '', 'GET', '/pwmlang/v1/languages', array(), 200, '' ),
+			'public context'        => array( '', 'GET', '/pwmlang/v1/context', array(), 200, '' ),
+			'anon settings'         => array( '', 'GET', '/pwmlang/v1/settings', array(), 401, '' ),
+			'anon fields'           => array( '', 'GET', '/pwmlang/v1/fields', array_combine( array( 'kind', 'type' ), array( 'post', 'post' ) ), 401, '' ),
+			'anon jobs list'        => array( '', 'GET', '/pwmlang/v1/jobs', array(), 401, 'pwmlang_forbidden' ),
+			'anon jobs run'         => array( '', 'POST', '/pwmlang/v1/jobs/sample-job/run', array(), 401, 'pwmlang_forbidden' ),
+			'anon jobs retry'       => array( '', 'POST', '/pwmlang/v1/jobs/sample-job/retry', array(), 401, 'pwmlang_forbidden' ),
+			'subscriber jobs list'  => array( 'subscriber', 'GET', '/pwmlang/v1/jobs', array(), 403, 'pwmlang_forbidden' ),
+			'subscriber jobs run'   => array( 'subscriber', 'POST', '/pwmlang/v1/jobs/sample-job/run', array(), 403, 'pwmlang_forbidden' ),
+			'subscriber jobs retry' => array( 'subscriber', 'POST', '/pwmlang/v1/jobs/sample-job/retry', array(), 403, 'pwmlang_forbidden' ),
 		);
-		self::assertSame( 401, rest_do_request( $fields )->get_status() );
+	}
+
+	/** @dataProvider hostile_job_id_provider */
+	public function test_jobs_routes_reject_nonexistent_and_hostile_job_ids( string $route, int $status, string $code ): void {
+		$this->seed_user_role( 'administrator' );
+		$this->assert_rest_error( $this->rest_json( 'POST', $route ), $status, $code );
+	}
+
+	/** @return array<string, array{string, int, string}> */
+	public function hostile_job_id_provider(): array {
+		return array(
+			'missing retry'   => array( '/pwmlang/v1/jobs/missing-job/retry', 404, 'pwmlang_job_failed' ),
+			'missing run'     => array( '/pwmlang/v1/jobs/missing-job/run', 409, 'pwmlang_job_locked' ),
+			'traversal run'   => array( '/pwmlang/v1/jobs/..%2Fsecret/run', 404, '' ),
+			'traversal retry' => array( '/pwmlang/v1/jobs/..%2Fsecret/retry', 404, '' ),
+			'oversized run'   => array( '/pwmlang/v1/jobs/' . str_repeat( 'a', 129 ) . '/run', 400, 'rest_invalid_param' ),
+			'oversized retry' => array( '/pwmlang/v1/jobs/' . str_repeat( 'a', 129 ) . '/retry', 400, 'rest_invalid_param' ),
+		);
 	}
 
 	public function test_authenticated_settings_mutation_does_not_require_a_second_nonce_check(): void {
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/settings' );
-		$request->set_body_params(
-			array(
-				'action' => 'set_default',
-				'code'   => 'de',
-			)
-		);
-		$response = rest_do_request( $request );
-
+		$this->seed_user_role( 'administrator' );
+		$response = $this->rest_json( 'POST', '/pwmlang/v1/settings', array_combine( array( 'action', 'code' ), array( 'set_default', 'de' ) ), false );
 		self::assertSame( 200, $response->get_status() );
 		self::assertSame( 'de', $response->get_data()['default_language'] );
 	}
 
-	public function test_post_link_candidates_search_all_languages_and_unassigned_posts_without_disclosing_exclusions(): void {
-		global $wpdb;
+	public function test_application_password_basic_auth_mutates_without_nonce_and_enforces_capabilities(): void {
+		global $wp_rest_auth_cookie, $wp_rest_application_password_status, $wp_rest_application_password_uuid;
 
-		$administrator = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		$source        = self::factory()->post->create( array( 'post_title' => 'Source article', 'post_author' => $administrator ) );
-		$english       = self::factory()->post->create( array( 'post_title' => 'Candidate English', 'post_author' => $administrator ) );
-		$german        = self::factory()->post->create( array( 'post_title' => 'Candidate German', 'post_author' => $administrator ) );
-		$unassigned    = self::factory()->post->create( array( 'post_title' => 'Candidate Unassigned', 'post_author' => $administrator ) );
-		$trash         = self::factory()->post->create( array( 'post_title' => 'Candidate Trash', 'post_status' => 'trash', 'post_author' => $administrator ) );
-		$page          = self::factory()->post->create( array( 'post_title' => 'Candidate Page', 'post_type' => 'page', 'post_author' => $administrator ) );
-		$group         = wp_generate_uuid4();
-		foreach ( array( $source => 'en', $english => 'en', $german => 'de', $trash => 'de', $page => 'de' ) as $post_id => $language ) {
-			$wpdb->update( $wpdb->posts, array( 'language' => $language ), array( 'ID' => $post_id ) );
-			clean_post_cache( $post_id );
+		$admin_id      = $this->seed_user_role( 'administrator', false );
+		$subscriber_id = $this->seed_user_role( 'subscriber', false );
+		$admin         = get_user_by( 'id', $admin_id );
+		$subscriber    = get_user_by( 'id', $subscriber_id );
+		self::assertInstanceOf( WP_User::class, $admin );
+		self::assertInstanceOf( WP_User::class, $subscriber );
+
+		$admin_created      = WP_Application_Passwords::create_new_application_password( $admin_id, array( 'name' => 'pwmlang-rest-admin' ) );
+		$subscriber_created = WP_Application_Passwords::create_new_application_password( $subscriber_id, array( 'name' => 'pwmlang-rest-subscriber' ) );
+		self::assertIsArray( $admin_created );
+		self::assertIsArray( $subscriber_created );
+
+		$prev_user   = $_SERVER['PHP_AUTH_USER'] ?? null;
+		$prev_pw     = $_SERVER['PHP_AUTH_PW'] ?? null;
+		$prev_https  = $_SERVER['HTTPS'] ?? null;
+		$prev_cookie = $wp_rest_auth_cookie;
+		$prev_status = $wp_rest_application_password_status;
+		$prev_uuid   = $wp_rest_application_password_uuid;
+
+		$authenticate = static function ( string $login, string $password ) use ( &$wp_rest_auth_cookie, &$wp_rest_application_password_status, &$wp_rest_application_password_uuid ): mixed {
+			wp_set_current_user( 0 );
+			$wp_rest_auth_cookie                 = null;
+			$wp_rest_application_password_status = null;
+			$wp_rest_application_password_uuid   = null;
+			$_SERVER['PHP_AUTH_USER']            = $login;
+			$_SERVER['PHP_AUTH_PW']              = $password;
+			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core WordPress authentication hook.
+			$resolved = apply_filters( 'determine_current_user', false );
+			wp_set_current_user( is_int( $resolved ) ? $resolved : 0 );
+			return $resolved;
+		};
+
+		$_SERVER['HTTPS'] = 'on';
+		try {
+			$this->with_filter(
+				'application_password_is_api_request',
+				'__return_true',
+				function () use ( $authenticate, $admin_id, $admin, $admin_created, $subscriber_id, $subscriber, $subscriber_created ): void {
+					self::assertSame( $admin_id, $authenticate( $admin->user_login, $admin_created[0] ) );
+					// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core WordPress REST auth hook.
+					self::assertTrue( apply_filters( 'rest_authentication_errors', null ) );
+					$response = $this->rest_json( 'POST', '/pwmlang/v1/settings', array_combine( array( 'action', 'code' ), array( 'set_default', 'en' ) ), false );
+					self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
+					self::assertSame( 'en', $response->get_data()['default_language'] );
+
+					self::assertSame( $subscriber_id, $authenticate( $subscriber->user_login, $subscriber_created[0] ) );
+					// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core WordPress REST auth hook.
+					self::assertTrue( apply_filters( 'rest_authentication_errors', null ) );
+					$denied = $this->rest_json( 'POST', '/pwmlang/v1/settings', array_combine( array( 'action', 'code' ), array( 'set_default', 'de' ) ), false );
+					$this->assert_rest_error( $denied, 403, 'pwmlang_forbidden' );
+					self::assertSame( 'en', pwmlang_get_default_language() );
+				}
+			);
+		} finally {
+			foreach (
+				array(
+					'PHP_AUTH_USER' => $prev_user,
+					'PHP_AUTH_PW'   => $prev_pw,
+					'HTTPS'         => $prev_https,
+				) as $key => $value
+			) {
+				if ( null === $value ) {
+					unset( $_SERVER[ $key ] );
+				} else {
+					$_SERVER[ $key ] = $value;
+				}
+			}
+			$wp_rest_auth_cookie                 = $prev_cookie;
+			$wp_rest_application_password_status = $prev_status;
+			$wp_rest_application_password_uuid   = $prev_uuid;
+			WP_Application_Passwords::delete_application_password( $admin_id, $admin_created[1]['uuid'] );
+			WP_Application_Passwords::delete_application_password( $subscriber_id, $subscriber_created[1]['uuid'] );
+			wp_set_current_user( 0 );
 		}
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => $group,
-				'post_id'    => $source,
-				'language'   => 'en',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
-		( new Cache_Versions() )->bump( 'posts' );
+	}
 
-		wp_set_current_user( $administrator );
-		$request = new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $source . '/candidates' );
-		$request->set_query_params( array( 'search' => 'Candidate' ) );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$response = rest_do_request( $request );
+	public function test_post_link_candidates_search_all_languages_and_unassigned_posts_without_disclosing_exclusions(): void {
+		$admin      = $this->seed_user_role( 'administrator' );
+		$source     = $this->seed_post( 'publish', $admin, 'Source article' );
+		$english    = $this->seed_post( 'publish', $admin, 'Candidate English' );
+		$german     = $this->seed_post( 'publish', $admin, 'Candidate German' );
+		$unassigned = $this->seed_post( 'publish', $admin, 'Candidate Unassigned' );
+		$trash      = $this->seed_post( 'trash', $admin, 'Candidate Trash' );
+		$page       = $this->seed_post( 'publish', $admin, 'Candidate Page', 'page' );
+
+		$this->seed_post_group( array( 'en' => $source ) );
+		foreach ( array_combine( array( $english, $german, $unassigned, $trash, $page ), array( 'en', 'de', null, 'de', 'de' ) ) as $post_id => $language ) {
+			$this->set_post_language( (int) $post_id, $language );
+		}
+
+		$route    = '/pwmlang/v1/translations/post/' . $source . '/candidates';
+		$response = $this->rest_json( 'GET', $route, array( 'search' => 'Candidate' ) );
 		$data     = $response->get_data();
-
 		self::assertSame( 200, $response->get_status(), wp_json_encode( $data ) );
 		self::assertSame( array( $english, $german, $unassigned ), wp_list_pluck( $data, 'id' ) );
 		self::assertSame( array( 'en', 'de', '' ), wp_list_pluck( $data, 'language' ) );
-		self::assertSame( array( 'EN', 'DE', '' ), wp_list_pluck( $data, 'language_name' ) );
+		self::assertSame( array( 'English', 'Deutsch', '' ), wp_list_pluck( $data, 'language_name' ) );
 		self::assertSame( array( false, false, false ), wp_list_pluck( $data, 'in_other_group' ) );
-
-		$id_request = new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $source . '/candidates' );
-		$id_request->set_query_params( array( 'search' => (string) $german ) );
-		$id_request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		self::assertSame( array( $german ), wp_list_pluck( rest_do_request( $id_request )->get_data(), 'id' ) );
-
-		$without_nonce = new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $source . '/candidates' );
-		$without_nonce->set_query_params( array( 'search' => 'Candidate' ) );
-		self::assertSame( 200, rest_do_request( $without_nonce )->get_status() );
+		self::assertSame( array( $german ), wp_list_pluck( $this->rest_json( 'GET', $route, array( 'search' => (string) $german ) )->get_data(), 'id' ) );
+		self::assertSame( 200, $this->rest_json( 'GET', $route, array( 'search' => 'Candidate' ), false )->get_status() );
 	}
 
 	public function test_post_link_candidates_scan_past_inaccessible_matches_limit_results_and_project_other_groups(): void {
-		global $wpdb;
+		$author       = $this->seed_user_role( 'author' );
+		$other_author = $this->seed_user_role( 'administrator', false );
+		$source       = $this->seed_post( 'draft', $author, 'Source' );
+		$same_group   = $this->seed_post( 'draft', $author, 'Candidate 000 same group' );
+		$this->seed_post_group( array_combine( array( 'de', 'en' ), array( $source, $same_group ) ) );
+		for ( $i = 1; $i <= 55; ++$i ) {
+			$this->seed_post( 'draft', $other_author, sprintf( 'Candidate %03d inaccessible', $i ) );
+		}
+		$eligible               = array_map( fn( int $i ): int => $this->seed_post( 'draft', $author, sprintf( 'Candidate %03d eligible', $i ) ), range( 100, 124 ) );
+		$inaccessible_candidate = $eligible[1];
+		$this->seed_post_group( array( 'en' => $eligible[0] ) );
+		$this->seed_post_group( array_combine( array( 'de', 'en' ), array( $inaccessible_candidate, $this->seed_post( 'draft', $other_author, 'Unrelated inaccessible group member' ) ) ) );
 
-		$author        = self::factory()->user->create( array( 'role' => 'author' ) );
-		$other_author  = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		$source        = self::factory()->post->create( array( 'post_title' => 'Source', 'post_status' => 'draft', 'post_author' => $author ) );
-		$same_group    = self::factory()->post->create( array( 'post_title' => 'Candidate 000 same group', 'post_status' => 'draft', 'post_author' => $author ) );
-		$group         = wp_generate_uuid4();
-		foreach ( array( $source => 'de', $same_group => 'en' ) as $post_id => $language ) {
-			$wpdb->update( $wpdb->posts, array( 'language' => $language ), array( 'ID' => $post_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
-		( new Cache_Versions() )->bump( 'posts' );
-		for ( $index = 1; $index <= 55; ++$index ) {
-			self::factory()->post->create(
-				array(
-					'post_title'  => sprintf( 'Candidate %03d inaccessible', $index ),
-					'post_status' => 'draft',
-					'post_author' => $other_author,
-				)
-			);
-		}
-		$eligible = array();
-		for ( $index = 100; $index < 125; ++$index ) {
-			$eligible[] = self::factory()->post->create(
-				array(
-					'post_title'  => sprintf( 'Candidate %03d eligible', $index ),
-					'post_status' => 'draft',
-					'post_author' => $author,
-				)
-			);
-		}
-		$other_group_candidate = $eligible[0];
-		$other_group           = wp_generate_uuid4();
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => $other_group,
-				'post_id'    => $other_group_candidate,
-				'language'   => 'en',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
-		$inaccessible_group_candidate = $eligible[1];
-		$inaccessible_group_member    = self::factory()->post->create(
-			array(
-				'post_title'  => 'Unrelated inaccessible group member',
-				'post_status' => 'draft',
-				'post_author' => $other_author,
-			)
-		);
-		$inaccessible_group = wp_generate_uuid4();
-		foreach ( array( $inaccessible_group_candidate => 'de', $inaccessible_group_member => 'en' ) as $post_id => $language ) {
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $inaccessible_group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
-		( new Cache_Versions() )->bump( 'posts' );
-
-		wp_set_current_user( $author );
-		$request = new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $source . '/candidates' );
-		$request->set_query_params( array( 'search' => 'Candidate' ) );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$response = rest_do_request( $request );
+		$response = $this->rest_json( 'GET', '/pwmlang/v1/translations/post/' . $source . '/candidates', array( 'search' => 'Candidate' ) );
 		$data     = $response->get_data();
 
 		self::assertSame( 200, $response->get_status(), wp_json_encode( $data ) );
 		self::assertCount( 20, $data );
-		$expected = array_values( array_slice( array_diff( $eligible, array( $inaccessible_group_candidate ) ), 0, 20 ) );
-		self::assertSame( $expected, wp_list_pluck( $data, 'id' ) );
+		self::assertSame( array_values( array_slice( array_diff( $eligible, array( $inaccessible_candidate ) ), 0, 20 ) ), wp_list_pluck( $data, 'id' ) );
 		self::assertTrue( $data[0]['in_other_group'] );
 		self::assertNotContains( $same_group, wp_list_pluck( $data, 'id' ) );
 	}
 
 	public function test_translation_lookup_does_not_disclose_unreadable_draft_siblings(): void {
-		global $wpdb;
-
-		$public  = self::factory()->post->create( array( 'post_status' => 'publish' ) );
-		$draft   = self::factory()->post->create( array( 'post_status' => 'draft' ) );
-		$private = self::factory()->post->create( array( 'post_status' => 'private' ) );
-		$trash   = self::factory()->post->create( array( 'post_status' => 'trash' ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $public ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $draft ) );
-		$group = wp_generate_uuid4();
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => $group,
-				'post_id'    => $public,
-				'language'   => 'de',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => $group,
-				'post_id'    => $draft,
-				'language'   => 'en',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
-		( new Cache_Versions() )->bump( 'posts' );
+		$public  = $this->seed_post( 'publish' );
+		$draft   = $this->seed_post( 'draft' );
+		$private = $this->seed_post( 'private' );
+		$trash   = $this->seed_post( 'trash' );
+		$this->seed_post_group( array_combine( array( 'de', 'en' ), array( $public, $draft ) ) );
 		wp_set_current_user( 0 );
 
-		$response = rest_do_request( new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $public ) );
+		$response = $this->rest_json( 'GET', '/pwmlang/v1/translations/post/' . $public, array(), false );
 		self::assertSame( 200, $response->get_status() );
 		self::assertNotContains( $draft, wp_list_pluck( $response->get_data()['translations'], 'id' ) );
 		self::assertFalse( $response->get_data()['translations'][0]['editable'] );
 		self::assertNull( $response->get_data()['translations'][0]['edit_url'] );
-		self::assertSame( 404, rest_do_request( new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $private ) )->get_status() );
-		self::assertSame( 404, rest_do_request( new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $trash ) )->get_status() );
+		self::assertSame( 404, $this->rest_json( 'GET', '/pwmlang/v1/translations/post/' . $private, array(), false )->get_status() );
+		self::assertSame( 404, $this->rest_json( 'GET', '/pwmlang/v1/translations/post/' . $trash, array(), false )->get_status() );
 	}
 
 	public function test_editor_context_reads_an_exact_editable_inactive_post_without_public_disclosure(): void {
-		global $wpdb;
-
 		$languages = Test_Service_Factory::languages();
-		$languages->set_default( 'de' );
-		$this->enable_post_translations();
-		$source   = self::factory()->post->create( array( 'post_status' => 'publish' ) );
-		$inactive = self::factory()->post->create( array( 'post_status' => 'publish' ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $source ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $inactive ) );
-		clean_post_cache( $source );
-		clean_post_cache( $inactive );
-		$group = wp_generate_uuid4();
-		foreach ( array(
-			'de' => $source,
-			'en' => $inactive,
-		) as $language => $post_id ) {
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
-		( new Cache_Versions() )->bump( 'posts' );
-		$languages->activate( 'en', false );
+		$languages->commands->set_default( 'de' );
+		list( $source, $inactive ) = $this->seed_post_pair();
+		$this->seed_post_group( array_combine( array( 'de', 'en' ), array( $source, $inactive ) ) );
+		$languages->commands->activate( 'en', false );
 
 		wp_set_current_user( 0 );
-		self::assertSame( 404, rest_do_request( new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $inactive ) )->get_status() );
-		$public = rest_do_request( new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $source ) );
-		self::assertSame( array( $source ), wp_list_pluck( $public->get_data()['translations'], 'id' ) );
+		self::assertSame( 404, $this->rest_json( 'GET', '/pwmlang/v1/translations/post/' . $inactive, array(), false )->get_status() );
+		self::assertSame( array( $source ), wp_list_pluck( $this->rest_json( 'GET', '/pwmlang/v1/translations/post/' . $source, array(), false )->get_data()['translations'], 'id' ) );
 
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		$editor = new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $inactive );
-		$editor->set_query_params( array( 'context' => 'edit' ) );
-		$editor->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$response = rest_do_request( $editor );
-
+		$this->seed_user_role( 'administrator' );
+		$response = $this->rest_json( 'GET', '/pwmlang/v1/translations/post/' . $inactive, array( 'context' => 'edit' ) );
 		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
 		self::assertSame( 'en', $response->get_data()['language'] );
 		self::assertEqualsCanonicalizing( array( $source, $inactive ), wp_list_pluck( $response->get_data()['translations'], 'id' ) );
 		self::assertNotEmpty( wp_list_pluck( $response->get_data()['translations'], 'edit_url' ) );
 	}
 
-	public function test_editor_context_reserves_a_trashed_member_language_without_disclosing_its_post_id(): void {
+	/** @dataProvider editor_hidden_member_state_provider */
+	public function test_editor_context_reserves_trashed_or_stale_members_without_disclosing_id( bool $delete_from_db, string $expected_state ): void {
 		global $wpdb;
 
-		$administrator = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		$source        = self::factory()->post->create(
-			array(
-				'post_author' => $administrator,
-				'post_status' => 'draft',
-			)
-		);
-		$trashed       = self::factory()->post->create(
-			array(
-				'post_author' => $administrator,
-				'post_status' => 'trash',
-			)
-		);
-		$group         = wp_generate_uuid4();
-		foreach (
-			array(
-				'de' => $source,
-				'en' => $trashed,
-			) as $language => $post_id
-		) {
-			$wpdb->update( $wpdb->posts, array( 'language' => $language ), array( 'ID' => $post_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-			clean_post_cache( $post_id );
+		$admin  = $this->seed_user_role( 'administrator' );
+		$source = $this->seed_post( 'draft', $admin );
+		$other  = $this->seed_post( $delete_from_db ? 'publish' : 'trash', $admin );
+		$this->seed_post_group( array_combine( array( 'de', 'en' ), array( $source, $other ) ) );
+		if ( $delete_from_db ) {
+			$wpdb->delete( $wpdb->posts, array( 'ID' => $other ) );
+			clean_post_cache( $other );
+			( new Cache_Versions() )->bump( 'posts' );
 		}
-		( new Cache_Versions() )->bump( 'posts' );
 
-		wp_set_current_user( $administrator );
-		$request = new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $source );
-		$request->set_query_params( array( 'context' => 'edit' ) );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$response = rest_do_request( $request );
+		$response = $this->rest_json( 'GET', '/pwmlang/v1/translations/post/' . $source, array( 'context' => 'edit' ) );
 		$data     = $response->get_data();
-
 		self::assertSame( 200, $response->get_status(), wp_json_encode( $data ) );
 		self::assertSame( array( 'de', 'en' ), wp_list_pluck( $data['members'], 'language' ) );
-		self::assertSame( array( 'active_editable', 'trashed' ), wp_list_pluck( $data['members'], 'state' ) );
+		self::assertSame( array( 'active_editable', $expected_state ), wp_list_pluck( $data['members'], 'state' ) );
 		self::assertArrayNotHasKey( 'id', $data['members'][1] );
 		self::assertSame( array( $source ), wp_list_pluck( $data['translations'], 'id' ) );
 	}
 
-	public function test_editor_context_reports_stale_members_without_disclosing_the_missing_id(): void {
-		global $wpdb;
-
-		$administrator = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		$source        = self::factory()->post->create( array( 'post_author' => $administrator ) );
-		$stale         = self::factory()->post->create( array( 'post_author' => $administrator ) );
-		$group         = wp_generate_uuid4();
-		foreach (
-			array(
-				'de' => $source,
-				'en' => $stale,
-			) as $language => $post_id
-		) {
-			$wpdb->update( $wpdb->posts, array( 'language' => $language ), array( 'ID' => $post_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
-		$wpdb->delete( $wpdb->posts, array( 'ID' => $stale ) );
-		clean_post_cache( $stale );
-		( new Cache_Versions() )->bump( 'posts' );
-
-		wp_set_current_user( $administrator );
-		$request = new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $source );
-		$request->set_query_params( array( 'context' => 'edit' ) );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$data = rest_do_request( $request )->get_data();
-
-		self::assertSame( 'stale_missing_object', $data['members'][1]['state'] );
-		self::assertArrayNotHasKey( 'id', $data['members'][1] );
+	/** @return array<string, array{bool, string}> */
+	public function editor_hidden_member_state_provider(): array {
+		return array(
+			'trashed member'       => array( false, 'trashed' ),
+			'stale missing member' => array( true, 'stale_missing_object' ),
+		);
 	}
 
 	public function test_trashed_post_cannot_create_or_mutate_translations_until_restored(): void {
-		global $wpdb;
+		$admin  = $this->seed_user_role( 'administrator' );
+		$source = $this->seed_post( 'trash', $admin );
+		$this->set_post_language( $source, 'de' );
 
-		$administrator = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		$source        = self::factory()->post->create(
-			array(
-				'post_author' => $administrator,
-				'post_status' => 'trash',
-			)
-		);
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $source ) );
-		clean_post_cache( $source );
-		wp_set_current_user( $administrator );
-
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/posts/' . $source . '/create' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params( array( 'language' => 'en' ) );
-		self::assertSame( 404, rest_do_request( $request )->get_status() );
-		$language_request = new WP_REST_Request( 'POST', '/pwmlang/v1/objects/post/' . $source . '/language' );
-		$language_request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$language_request->set_body_params( array( 'language' => 'en' ) );
-		self::assertSame( 404, rest_do_request( $language_request )->get_status() );
+		self::assertSame( 404, $this->rest_json( 'POST', '/pwmlang/v1/translations/posts/' . $source . '/create', array( 'language' => 'en' ) )->get_status() );
+		self::assertSame( 404, $this->rest_json( 'POST', '/pwmlang/v1/objects/post/' . $source . '/language', array( 'language' => 'en' ) )->get_status() );
 
 		wp_untrash_post( $source );
 		clean_post_cache( $source );
-		self::assertSame( 201, rest_do_request( $request )->get_status() );
+		self::assertSame( 201, $this->rest_json( 'POST', '/pwmlang/v1/translations/posts/' . $source . '/create', array( 'language' => 'en' ) )->get_status() );
 	}
 
 	public function test_editor_context_includes_visible_noneditable_siblings_without_disclosing_private_or_inactive_members(): void {
-		global $wpdb;
+		$this->seed_languages( array( self::language( 'de', position: 1 ), self::language( 'en', position: 2 ), self::language( 'fr', position: 3 ), self::language( 'it', position: 4, active: false ) ), 'de', array( 'post' => 'linked' ) );
+		$author = $this->seed_user_role( 'author' );
+		$other  = $this->seed_user_role( 'author', false );
+		$posts  = array_combine( array( 'de', 'en', 'fr', 'it' ), array( $this->seed_post( 'draft', $author ), $this->seed_post( 'publish', $other ), $this->seed_post( 'private', $other ), $this->seed_post( 'publish', $other ) ) );
+		$this->seed_post_group( $posts );
 
-		$languages = Test_Service_Factory::languages();
-		$languages->set_default( 'de' );
-		foreach ( array( 'fr', 'it' ) as $position => $code ) {
-			$languages->add(
-				array(
-					'code'        => $code,
-					'locale'      => $code . '_' . strtoupper( $code ),
-					'name'        => strtoupper( $code ),
-					'native_name' => strtoupper( $code ),
-					'direction'   => 'ltr',
-					'position'    => $position + 2,
-					'active'      => true,
-					'flag'        => $code,
-				)
-			);
-		}
-		$this->enable_post_translations();
-		$languages->activate( 'it', false );
-		$author = self::factory()->user->create( array( 'role' => 'author' ) );
-		$other  = self::factory()->user->create( array( 'role' => 'author' ) );
-		$posts  = array(
-			'de' => self::factory()->post->create(
-				array(
-					'post_author' => $author,
-					'post_status' => 'draft',
-				)
-			),
-			'en' => self::factory()->post->create(
-				array(
-					'post_author' => $other,
-					'post_status' => 'publish',
-				)
-			),
-			'fr' => self::factory()->post->create(
-				array(
-					'post_author' => $other,
-					'post_status' => 'private',
-				)
-			),
-			'it' => self::factory()->post->create(
-				array(
-					'post_author' => $other,
-					'post_status' => 'publish',
-				)
-			),
-		);
-		$group  = wp_generate_uuid4();
-		foreach ( $posts as $language => $post_id ) {
-			$wpdb->update( $wpdb->posts, array( 'language' => $language ), array( 'ID' => $post_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-			clean_post_cache( $post_id );
-		}
-		( new Cache_Versions() )->bump( 'posts' );
-
-		wp_set_current_user( $author );
-		$request = new WP_REST_Request( 'GET', '/pwmlang/v1/translations/post/' . $posts['de'] );
-		$request->set_query_params( array( 'context' => 'edit' ) );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$response  = rest_do_request( $request );
+		$response  = $this->rest_json( 'GET', '/pwmlang/v1/translations/post/' . $posts['de'], array( 'context' => 'edit' ) );
 		$resources = $response->get_data()['translations'];
 		$members   = $response->get_data()['members'];
 		$ids       = wp_list_pluck( $resources, 'id' );
@@ -505,15 +306,7 @@ final class Rest_Permissions_Integration_Test extends WP_UnitTestCase {
 		self::assertContains( $posts['en'], $ids );
 		self::assertNotContains( $posts['fr'], $ids );
 		self::assertNotContains( $posts['it'], $ids );
-		self::assertSame(
-			array(
-				'de' => 'active_editable',
-				'en' => 'active_viewable',
-				'fr' => 'occupied_hidden',
-				'it' => 'occupied_hidden',
-			),
-			array_column( $members, 'state', 'language' )
-		);
+		self::assertSame( array_combine( array( 'de', 'en', 'fr', 'it' ), array( 'active_editable', 'active_viewable', 'occupied_hidden', 'occupied_hidden' ) ), array_column( $members, 'state', 'language' ) );
 		self::assertArrayNotHasKey( 'id', $members[2] );
 		self::assertArrayNotHasKey( 'id', $members[3] );
 		$public = current( array_filter( $resources, static fn( array $item ): bool => $posts['en'] === $item['id'] ) );
@@ -526,481 +319,303 @@ final class Rest_Permissions_Integration_Test extends WP_UnitTestCase {
 	public function test_group_mutation_requires_edit_capability_for_every_existing_member(): void {
 		global $wpdb;
 
-		$author       = self::factory()->user->create( array( 'role' => 'author' ) );
-		$other_author = self::factory()->user->create( array( 'role' => 'author' ) );
-		$source       = self::factory()->post->create(
-			array(
-				'post_author' => $author,
-				'post_status' => 'draft',
-			)
-		);
-		$sibling      = self::factory()->post->create(
-			array(
-				'post_author' => $other_author,
-				'post_status' => 'draft',
-			)
-		);
-		$group        = wp_generate_uuid4();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $source ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $sibling ) );
-		foreach ( array(
-			'de' => $source,
-			'en' => $sibling,
-		) as $language => $post_id ) {
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
-		( new Cache_Versions() )->bump( 'posts' );
-		wp_set_current_user( $author );
-		$request = new WP_REST_Request( 'DELETE', '/pwmlang/v1/translations/post/' . $source . '/link' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$response = rest_do_request( $request );
+		$author = $this->seed_user_role( 'author' );
+		$other  = $this->seed_user_role( 'author', false );
+		$source = $this->seed_post( 'draft', $author );
+		$group  = $this->seed_post_group( array_combine( array( 'de', 'en' ), array( $source, $this->seed_post( 'draft', $other ) ) ) );
 
-		self::assertSame( 403, $response->get_status() );
-		self::assertSame( 'pwmlang_forbidden', $response->get_data()['code'] );
+		$this->assert_rest_error( $this->rest_json( 'DELETE', '/pwmlang/v1/translations/post/' . $source . '/link' ), 403, 'pwmlang_forbidden' );
 		self::assertSame( 2, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE group_id = %s', $wpdb->prefix . 'pwmlang_post_translations', $group ) ) );
 	}
 
-	public function test_term_creation_requires_mapped_manage_and_edit_term_capabilities(): void {
+	public function test_term_unlink_happy_path_cleans_group_and_enforces_per_member_edit_capability(): void {
 		global $wpdb;
-		$term = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$wpdb->update( $wpdb->terms, array( 'language' => 'de' ), array( 'term_id' => $term ) );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'subscriber' ) ) );
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/terms/' . $term . '/create' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'language' => 'en',
-				'taxonomy' => 'category',
-			)
-		);
-		$response = rest_do_request( $request );
 
-		self::assertSame( 404, $response->get_status() );
-		self::assertSame( 'pwmlang_forbidden', $response->get_data()['code'] );
+		$de    = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
+		$en    = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
+		$group = $this->seed_term_group( 'category', array_combine( array( 'de', 'en' ), array( $de, $en ) ) );
+		$table = $wpdb->prefix . 'pwmlang_term_translations';
+		$count = static fn(): int => (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE group_id = %s', $table, $group ) );
+
+		$this->seed_user_role( 'subscriber' );
+		$this->assert_rest_error( $this->rest_json( 'DELETE', '/pwmlang/v1/translations/term/' . $de . '/link', array( 'taxonomy' => 'category' ) ), 404, 'pwmlang_forbidden' );
+		self::assertSame( 2, $count() );
+
+		$this->seed_user_role( 'administrator' );
+		$denied = $this->with_filter( 'map_meta_cap', static fn( array $caps, string $cap, int $user_id, array $args ): array => ( 'edit_term' === $cap && (int) ( $args[0] ?? 0 ) === $en ) ? array( 'do_not_allow' ) : $caps, fn(): WP_REST_Response => $this->rest_json( 'DELETE', '/pwmlang/v1/translations/term/' . $de . '/link', array( 'taxonomy' => 'category' ) ), 10, 4 );
+		$this->assert_rest_error( $denied, 403, 'pwmlang_forbidden' );
+		self::assertSame( 2, $count() );
+
+		$first = $this->rest_json( 'DELETE', '/pwmlang/v1/translations/term/' . $de . '/link', array( 'taxonomy' => 'category' ) );
+		self::assertSame( 200, $first->get_status(), wp_json_encode( $first->get_data() ) );
+		self::assertIsObject( $first->get_data()['translations'] );
+		self::assertSame( array(), get_object_vars( $first->get_data()['translations'] ) );
+		self::assertSame( array(), pwmlang_get_term_translations( $de, 'category' ) );
+		self::assertSame( array( 'en' => $en ), pwmlang_get_term_translations( $en, 'category' ) );
+		self::assertInstanceOf( WP_Term::class, get_term( $de, 'category' ) );
+		self::assertInstanceOf( WP_Term::class, get_term( $en, 'category' ) );
+
+		$second = $this->rest_json( 'DELETE', '/pwmlang/v1/translations/term/' . $en . '/link', array( 'taxonomy' => 'category' ) );
+		self::assertSame( 200, $second->get_status(), wp_json_encode( $second->get_data() ) );
+		self::assertSame( 0, $count() );
+		self::assertSame( array(), pwmlang_get_term_translations( $en, 'category' ) );
 	}
 
-	public function test_translation_create_routes_hide_inaccessible_and_nonexistent_sources_identically(): void {
-		$owner = self::factory()->user->create( array( 'role' => 'author' ) );
-		$user  = self::factory()->user->create( array( 'role' => 'author' ) );
-		$post  = self::factory()->post->create( array( 'post_author' => $owner ) );
-		$term  = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		wp_set_current_user( $user );
+	/** @dataProvider term_mutation_error_provider */
+	public function test_term_mutations_enforce_capabilities_and_language_validation( string $role, string $prefix, string $suffix, string $language, int $status, string $code ): void {
+		$term = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
+		$this->set_term_language( $term, 'category', 'de' );
+		$this->seed_user_role( $role );
+		$this->assert_rest_error( $this->rest_json( 'POST', $prefix . $term . $suffix, array_combine( array( 'language', 'taxonomy' ), array( $language, 'category' ) ) ), $status, $code );
+	}
 
-		foreach (
-			array(
-				'post' => array( $post, 99999991 ),
-				'term' => array( $term, 99999992 ),
-			) as $kind => $ids
-		) {
-			$responses = array();
-			foreach ( $ids as $id ) {
-				$route   = 'post' === $kind ? '/translations/posts/' : '/translations/terms/';
-				$request = new WP_REST_Request( 'POST', '/pwmlang/v1' . $route . $id . '/create' );
-				$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-				$params = array( 'language' => 'en' );
-				if ( 'term' === $kind ) {
-					$params['taxonomy'] = 'category';
-				}
-				$request->set_body_params( $params );
-				$responses[] = rest_do_request( $request );
-			}
-			self::assertSame( 404, $responses[0]->get_status() );
-			self::assertSame( 404, $responses[1]->get_status() );
-			self::assertSame( $responses[0]->get_data(), $responses[1]->get_data() );
-		}
+	/** @return array<string, array{string, string, string, string, int, string}> */
+	public function term_mutation_error_provider(): array {
+		return array(
+			'subscriber term create'      => array( 'subscriber', '/pwmlang/v1/translations/terms/', '/create', 'en', 404, 'pwmlang_forbidden' ),
+			'subscriber term language'    => array( 'subscriber', '/pwmlang/v1/objects/term/', '/language', 'en', 404, 'pwmlang_forbidden' ),
+			'admin invalid term language' => array( 'administrator', '/pwmlang/v1/objects/term/', '/language', 'fr', 400, 'pwmlang_invalid_language' ),
+		);
+	}
+
+	/**
+	 * @dataProvider hidden_404_probe_provider
+	 * @param array<string, mixed> $params Request body.
+	 */
+	public function test_mutation_routes_hide_inaccessible_and_nonexistent_objects_identically( string $kind, string $prefix, string $suffix, int $missing_id, array $params ): void {
+		$owner = $this->seed_user_role( 'author', false );
+		$this->seed_user_role( 'author' );
+		$object_id = 'post' === $kind ? $this->seed_post( 'publish', $owner ) : self::factory()->term->create( array( 'taxonomy' => 'category' ) );
+
+		$first  = $this->rest_json( 'POST', $prefix . $object_id . $suffix, $params );
+		$second = $this->rest_json( 'POST', $prefix . $missing_id . $suffix, $params );
+		self::assertSame( 404, $first->get_status() );
+		self::assertSame( 404, $second->get_status() );
+		self::assertSame( $first->get_data(), $second->get_data() );
+	}
+
+	/** @return array<string, array{string, string, string, int, array<string, mixed>}> */
+	public function hidden_404_probe_provider(): array {
+		return array(
+			'post create'   => array( 'post', '/pwmlang/v1/translations/posts/', '/create', 99999991, array( 'language' => 'en' ) ),
+			'term create'   => array( 'term', '/pwmlang/v1/translations/terms/', '/create', 99999992, array_combine( array( 'language', 'taxonomy' ), array( 'en', 'category' ) ) ),
+			'post language' => array( 'post', '/pwmlang/v1/objects/post/', '/language', 99999999, array( 'language' => 'en' ) ),
+		);
 	}
 
 	public function test_post_creation_requires_the_target_types_mapped_create_capability(): void {
-		register_post_type(
-			'pwmlang_book',
-			array(
-				'public'          => true,
-				'show_in_rest'    => true,
-				'show_ui'         => true,
-				'supports'        => array( 'editor' ),
-				'capability_type' => array( 'pwmlang_book', 'pwmlang_books' ),
-				'map_meta_cap'    => true,
-				'capabilities'    => array( 'create_posts' => 'create_pwmlang_books' ),
-			)
-		);
+		register_post_type( 'pwmlang_book', array_combine( array( 'public', 'show_in_rest', 'show_ui', 'supports', 'capability_type', 'map_meta_cap', 'capabilities' ), array( true, true, true, array( 'editor' ), array( 'pwmlang_book', 'pwmlang_books' ), true, array( 'create_posts' => 'create_pwmlang_books' ) ) ) );
 		$settings                                    = get_option( Test_Language_Runtime::OPTION );
 		$settings['post_type_modes']['pwmlang_book'] = 'linked';
 		update_option( Test_Language_Runtime::OPTION, $settings, false );
-		$user        = self::factory()->user->create( array( 'role' => 'author' ) );
-		$user_object = get_user_by( 'id', $user );
-		$user_object->add_cap( 'edit_pwmlang_books' );
-		$user_object->add_cap( 'edit_published_pwmlang_books' );
-		$source = self::factory()->post->create(
-			array(
-				'post_type'   => 'pwmlang_book',
-				'post_status' => 'draft',
-				'post_author' => $user,
-			)
-		);
-		global $wpdb;
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $source ) );
-		wp_set_current_user( $user );
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/posts/' . $source . '/create' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params( array( 'language' => 'en' ) );
-		$response = rest_do_request( $request );
-
-		self::assertSame( 403, $response->get_status() );
-		self::assertSame( 'pwmlang_forbidden', $response->get_data()['code'] );
-		unregister_post_type( 'pwmlang_book' );
-	}
-
-	public function test_post_creation_does_not_disclose_an_existing_unreadable_translation(): void {
-		global $wpdb;
-
-		$this->enable_post_translations();
-		$user   = self::factory()->user->create( array( 'role' => 'author' ) );
-		$other  = self::factory()->user->create( array( 'role' => 'author' ) );
-		$source = self::factory()->post->create( array( 'post_author' => $user ) );
-		$target = self::factory()->post->create(
-			array(
-				'post_author' => $other,
-				'post_status' => 'draft',
-			)
-		);
-		$group  = wp_generate_uuid4();
-		foreach ( array(
-			'de' => $source,
-			'en' => $target,
-		) as $language => $post_id ) {
-			$wpdb->update( $wpdb->posts, array( 'language' => $language ), array( 'ID' => $post_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
-		( new Cache_Versions() )->bump( 'posts' );
+		$user = $this->seed_user_role( 'author', false );
+		get_user_by( 'id', $user )->add_cap( 'edit_pwmlang_books' );
+		get_user_by( 'id', $user )->add_cap( 'edit_published_pwmlang_books' );
+		$source = $this->seed_post( 'draft', $user, '', 'pwmlang_book' );
+		$this->set_post_language( $source, 'de' );
 		wp_set_current_user( $user );
 
-		$response = $this->create_post_translation_request( $source );
-
-		self::assertSame( 404, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'pwmlang_forbidden', $response->get_data()['code'] );
-		self::assertArrayNotHasKey( 'id', $response->get_data() );
-	}
-
-	public function test_post_creation_race_does_not_disclose_an_unreadable_winner(): void {
-		global $wpdb;
-
-		$this->enable_post_translations();
-		$user   = self::factory()->user->create( array( 'role' => 'author' ) );
-		$other  = self::factory()->user->create( array( 'role' => 'author' ) );
-		$source = self::factory()->post->create( array( 'post_author' => $user ) );
-		$winner = self::factory()->post->create(
-			array(
-				'post_author' => $other,
-				'post_status' => 'draft',
-			)
-		);
-		$group  = wp_generate_uuid4();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $source ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $winner ) );
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => $group,
-				'post_id'    => $source,
-				'language'   => 'de',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
-		( new Cache_Versions() )->bump( 'posts' );
-		$joined = false;
-		$race   = static function ( int $post_id ) use ( $wpdb, $winner, $group, &$joined ): void {
-			if ( $joined || $post_id === $winner ) {
-				return;
-			}
-			$joined = true;
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $winner,
-					'language'   => 'en',
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-			( new Cache_Versions() )->bump( 'posts' );
-		};
-		add_action( 'wp_insert_post', $race, 1, 1 );
-		wp_set_current_user( $user );
 		try {
-			$response = $this->create_post_translation_request( $source );
+			$this->assert_rest_error( $this->rest_json( 'POST', '/pwmlang/v1/translations/posts/' . $source . '/create', array( 'language' => 'en' ) ), 403, 'pwmlang_forbidden' );
 		} finally {
-			remove_action( 'wp_insert_post', $race, 1 );
+			unregister_post_type( 'pwmlang_book' );
+		}
+	}
+
+	/** @dataProvider unreadable_creation_collision_provider */
+	public function test_post_creation_does_not_disclose_unreadable_existing_or_raced_winner( bool $via_race ): void {
+		global $wpdb;
+
+		$user   = $this->seed_user_role( 'author' );
+		$other  = $this->seed_user_role( 'author', false );
+		$source = $this->seed_post( 'publish', $user );
+		$target = $this->seed_post( 'draft', $other );
+		$joined = false;
+		$race   = null;
+
+		if ( $via_race ) {
+			$group = $this->seed_post_group( array( 'de' => $source ) );
+			$this->set_post_language( $target, 'en' );
+			$race = static function ( int $post_id ) use ( $wpdb, $target, $group, &$joined ): void {
+				if ( $joined || $post_id === $target ) {
+					return;
+				}
+				$joined = true;
+				$wpdb->insert( $wpdb->prefix . 'pwmlang_post_translations', array_combine( array( 'group_id', 'post_id', 'language', 'created_at' ), array( $group, $target, 'en', current_time( 'mysql', true ) ) ) );
+				( new Cache_Versions() )->bump( 'posts' );
+			};
+			add_action( 'wp_insert_post', $race, 1, 1 );
+		} else {
+			$this->seed_post_group( array_combine( array( 'de', 'en' ), array( $source, $target ) ) );
 		}
 
-		self::assertTrue( $joined );
-		self::assertSame( 404, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'pwmlang_forbidden', $response->get_data()['code'] );
+		try {
+			$response = $this->rest_json( 'POST', '/pwmlang/v1/translations/posts/' . $source . '/create', array( 'language' => 'en' ) );
+		} finally {
+			if ( null !== $race ) {
+				remove_action( 'wp_insert_post', $race, 1 );
+			}
+		}
+
+		if ( $via_race ) {
+			self::assertTrue( $joined );
+		}
+		$this->assert_rest_error( $response, 404, 'pwmlang_forbidden' );
 		self::assertArrayNotHasKey( 'id', $response->get_data() );
 	}
 
-	public function test_all_language_context_accepts_an_applicable_page_edit_capability_without_edit_posts(): void {
-		$settings                    = get_option( Test_Language_Runtime::OPTION );
-		$settings['post_type_modes'] = array( 'page' => 'linked' );
-		$settings['taxonomy_modes']  = array();
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
-		$role = add_role(
-			'pwmlang_page_editor',
-			'Page editor',
-			array(
-				'read'       => true,
-				'edit_pages' => true,
-			)
+	/** @return array<string, array{bool}> */
+	public function unreadable_creation_collision_provider(): array {
+		return array(
+			'existing unreadable sibling' => array( false ),
+			'concurrent unreadable race'  => array( true ),
 		);
-		self::assertNotNull( $role );
-		$user = self::factory()->user->create( array( 'role' => 'pwmlang_page_editor' ) );
-		wp_set_current_user( $user );
-
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/context' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params( array( 'language' => 'all' ) );
-		$response = rest_do_request( $request );
-
-		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertTrue( $response->get_data()['all_languages'] );
-		self::assertSame( 'allowed', pwmlang_with_all_languages( static fn(): string => 'allowed' ) );
-		remove_role( 'pwmlang_page_editor' );
 	}
 
-	public function test_all_language_context_rejects_a_logged_in_user_without_applicable_content_capability(): void {
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'subscriber' ) ) );
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/context' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params( array( 'language' => 'all' ) );
-		$response = rest_do_request( $request );
+	/** @dataProvider all_language_context_provider */
+	public function test_all_language_context_enforces_applicable_content_capabilities( bool $page_editor, int $status ): void {
+		if ( $page_editor ) {
+			$this->seed_languages( array( 'de', 'en' ), 'de', array( 'page' => 'linked' ) );
+			self::assertNotNull( add_role( 'pwmlang_page_editor', 'Page editor', array_combine( array( 'read', 'edit_pages' ), array( true, true ) ) ) );
+			$this->seed_user_role( 'pwmlang_page_editor' );
+		} else {
+			$this->seed_user_role( 'subscriber' );
+		}
 
-		self::assertSame( 403, $response->get_status() );
-		self::assertNull( pwmlang_with_all_languages( static fn(): string => 'forbidden' ) );
+		try {
+			$response = $this->rest_json( 'POST', '/pwmlang/v1/context', array( 'language' => 'all' ) );
+			self::assertSame( $status, $response->get_status(), wp_json_encode( $response->get_data() ) );
+			if ( 200 === $status ) {
+				self::assertTrue( $response->get_data()['all_languages'] );
+				self::assertSame( 'allowed', pwmlang_with_all_languages( static fn(): string => 'allowed' ) );
+			} else {
+				self::assertNull( pwmlang_with_all_languages( static fn(): string => 'forbidden' ) );
+			}
+		} finally {
+			if ( $page_editor ) {
+				remove_role( 'pwmlang_page_editor' );
+			}
+		}
+	}
+
+	/** @return array<string, array{bool, int}> */
+	public function all_language_context_provider(): array {
+		return array(
+			'page editor allowed' => array( true, 200 ),
+			'subscriber denied'   => array( false, 403 ),
+		);
 	}
 
 	public function test_post_link_runs_safe_language_change_and_remaps_comments(): void {
 		global $wpdb;
 
-		$settings                    = get_option( Test_Language_Runtime::OPTION );
-		$settings['post_type_modes'] = array( 'post' => 'linked' );
-		$settings['taxonomy_modes']  = array();
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
-		wp_cache_flush_group( Test_Language_Runtime::CACHE_GROUP );
-		$source = self::factory()->post->create( array( 'post_status' => 'publish' ) );
-		$target = self::factory()->post->create( array( 'post_status' => 'publish' ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $source ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $target ) );
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => wp_generate_uuid4(),
-				'post_id'    => $source,
-				'language'   => 'de',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
-		( new Cache_Versions() )->bump( 'posts' );
+		list( $source, $target ) = $this->seed_post_pair();
+		$this->seed_post_group( array( 'de' => $source ) );
+		$this->set_post_language( $target, 'de' );
 		$comment = self::factory()->comment->create( array( 'comment_post_ID' => $target ) );
 		$wpdb->update( $wpdb->comments, array( 'language' => 'de' ), array( 'comment_ID' => $comment ) );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		$events = array();
-		$listen = static function () use ( &$events ): void {
-			$events[] = current_action();
-		};
-		add_action( 'pwmlang_language_changed', $listen, 10, 5 );
-		add_action( 'pwmlang_translation_linked', $listen, 10, 5 );
-		$wpdb->query( 'COMMIT' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-		$wpdb->query( 'SET autocommit = 1' );
+		$this->seed_user_role( 'administrator' );
 
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'target_id' => $target,
-				'language'  => 'en',
-			)
-		);
-		$response = rest_do_request( $request );
-
-		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'en', pwmlang_get_post_language( $target ) );
-		self::assertSame( 'en', pwmlang_get_comment_language( $comment ) );
-		self::assertSame( $target, pwmlang_get_post_translations( $source )['en'] );
-		self::assertContains( 'pwmlang_language_changed', $events );
-		self::assertContains( 'pwmlang_translation_linked', $events );
-		self::assertSame( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
-		remove_action( 'pwmlang_language_changed', $listen, 10 );
-		remove_action( 'pwmlang_translation_linked', $listen, 10 );
-		wp_delete_comment( $comment, true );
-		wp_delete_post( $target, true );
-		wp_delete_post( $source, true );
-		$wpdb->query( 'SET autocommit = 0' );
-		$wpdb->query( 'START TRANSACTION' );
-	}
-
-	public function test_post_link_changes_and_groups_compatible_direct_language_rows(): void {
-		global $wpdb;
-
-		$settings                    = get_option( Test_Language_Runtime::OPTION );
-		$settings['post_type_modes'] = array( 'post' => 'linked' );
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
-		wp_cache_flush_group( Test_Language_Runtime::CACHE_GROUP );
-		$source = self::factory()->post->create();
-		$target = self::factory()->post->create();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $source ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $target ) );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'target_id' => $target,
-				'language'  => 'en',
-			)
-		);
-		$response = rest_do_request( $request );
-
-		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'en', pwmlang_get_post_language( $target ) );
-		self::assertSame(
-			array(
-				'de' => $source,
-				'en' => $target,
-			),
-			pwmlang_get_post_translations( $source )
+		$this->without_test_transaction(
+			function () use ( $wpdb, $source, $target, $comment ): void {
+				$response = null;
+				$events   = $this->record_actions(
+					array( 'pwmlang_language_changed', 'pwmlang_translation_linked' ),
+					function () use ( $source, $target, &$response ): void {
+						$response = $this->link_post( $source, $target, 'en' );
+					}
+				);
+				self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
+				self::assertSame( 'en', pwmlang_get_post_language( $target ) );
+				self::assertSame( 'en', pwmlang_get_comment_language( $comment ) );
+				self::assertSame( $target, pwmlang_get_post_translations( $source )['en'] );
+				self::assertContains( 'pwmlang_language_changed', array_column( $events, 'hook' ) );
+				self::assertContains( 'pwmlang_translation_linked', array_column( $events, 'hook' ) );
+				self::assertSame( 0, After_Commit_Publications::pending_deferred( $wpdb ) );
+			},
+			static function () use ( $comment, $target, $source ): void {
+				wp_delete_comment( $comment, true );
+				foreach ( array( $target, $source ) as $id ) {
+					wp_delete_post( $id, true );
+				}
+			}
 		);
 	}
 
-	public function test_post_link_groups_compatible_standalone_posts_created_by_public_language_writes(): void {
-		$settings                    = get_option( Test_Language_Runtime::OPTION );
-		$settings['post_type_modes'] = array( 'post' => 'linked' );
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
-		wp_cache_flush_group( Test_Language_Runtime::CACHE_GROUP );
-		$source = self::factory()->post->create( array( 'post_status' => 'draft' ) );
-		$target = self::factory()->post->create( array( 'post_status' => 'draft' ) );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		self::assertTrue( pwmlang_set_post_language( $source, 'en' ) );
-		self::assertTrue( pwmlang_set_post_language( $target, 'de' ) );
-		self::assertSame( array(), pwmlang_get_post_translations( $source ) );
-		self::assertSame( array(), pwmlang_get_post_translations( $target ) );
+	/** @dataProvider compatible_post_link_provider */
+	public function test_post_link_groups_compatible_direct_and_standalone_posts( bool $via_public_api, string $source_lang, string $target_lang, string $link_lang, ?bool $confirmed ): void {
+		$this->seed_user_role( 'administrator' );
+		list( $source, $target ) = $this->seed_post_pair( $via_public_api ? 'draft' : 'publish' );
+		if ( $via_public_api ) {
+			self::assertTrue( pwmlang_set_post_language( $source, $source_lang ) );
+			self::assertTrue( pwmlang_set_post_language( $target, $target_lang ) );
+			self::assertSame( array(), pwmlang_get_post_translations( $source ) );
+			self::assertSame( array(), pwmlang_get_post_translations( $target ) );
+		} else {
+			$this->set_post_language( $source, $source_lang );
+			$this->set_post_language( $target, $target_lang );
+		}
 
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'target_id' => $target,
-				'language'  => 'de',
-				'confirmed' => false,
-			)
-		);
-		$response = rest_do_request( $request );
-
+		$response = $this->link_post( $source, $target, $link_lang, null === $confirmed ? array() : array( 'confirmed' => $confirmed ) );
 		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame(
-			array(
-				'de' => $target,
-				'en' => $source,
-			),
-			pwmlang_get_post_translations( $source )
+		self::assertSame( $link_lang, pwmlang_get_post_language( $target ) );
+		$expected = array_combine( array( $source_lang, $link_lang ), array( $source, $target ) );
+		ksort( $expected );
+		self::assertSame( $expected, pwmlang_get_post_translations( $source ) );
+	}
+
+	/** @return array<string, array{bool, string, string, string, ?bool}> */
+	public function compatible_post_link_provider(): array {
+		return array(
+			'direct language rows'  => array( false, 'de', 'de', 'en', null ),
+			'public API standalone' => array( true, 'en', 'de', 'de', false ),
 		);
 	}
 
 	public function test_post_link_assigns_and_groups_an_unassigned_target(): void {
 		global $wpdb;
 
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		$this->set_default_language( 'en' );
-		$this->set_post_type_mode( 'post', 'integrated' );
-		$target  = self::factory()->post->create( array( 'post_status' => 'draft' ) );
+		$this->seed_user_role( 'administrator' );
+		$this->set_settings( array_combine( array( 'action', 'code' ), array( 'set_default', 'en' ) ) );
+		$this->set_settings( array_combine( array( 'action', 'object_type', 'mode' ), array( 'set_post_type_mode', 'post', 'integrated' ) ) );
+		$target  = $this->seed_post( 'draft' );
 		$term_en = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
 		$term_de = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
 		self::assertTrue( pwmlang_set_term_language( $term_en, 'category', 'en' ) );
 		self::assertTrue( pwmlang_set_term_language( $term_de, 'category', 'de' ) );
-		$term_link = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/term/' . $term_en . '/link' );
-		$term_link->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$term_link->set_body_params(
-			array(
-				'taxonomy'  => 'category',
-				'target_id' => $term_de,
-				'language'  => 'de',
-				'confirmed' => true,
-			)
-		);
-		$term_response = rest_do_request( $term_link );
-		self::assertSame( 200, $term_response->get_status(), wp_json_encode( $term_response->get_data() ) );
+		self::assertSame( 200, $this->rest_json( 'POST', '/pwmlang/v1/translations/term/' . $term_en . '/link', array_combine( array( 'taxonomy', 'target_id', 'language', 'confirmed' ), array( 'category', $term_de, 'de', true ) ) )->get_status() );
 		self::assertIsArray( wp_set_object_terms( $target, array( $term_en ), 'category' ) );
 		$comment = self::factory()->comment->create( array( 'comment_post_ID' => $target ) );
 		self::assertSame( '', pwmlang_get_comment_language( $comment ) );
-		$this->set_post_type_mode( 'post', 'linked' );
-		$source = self::factory()->post->create( array( 'post_status' => 'draft' ) );
+		$this->set_settings( array_combine( array( 'action', 'object_type', 'mode' ), array( 'set_post_type_mode', 'post', 'linked' ) ) );
+		$source = $this->seed_post( 'draft' );
 		self::assertSame( '', pwmlang_get_post_language( $target ) );
 		self::assertSame( array(), pwmlang_get_post_translations( $target ) );
-		$events = array();
-		$listen = static function ( mixed ...$arguments ) use ( &$events ): void {
-			$events[] = array_merge( array( current_action() ), $arguments );
-		};
-		add_action( 'pwmlang_language_changed', $listen, 10, 5 );
-		add_action( 'pwmlang_translation_linked', $listen, 10, 5 );
 
 		try {
-			$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-			$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-			$request->set_body_params(
-				array(
-					'target_id' => $target,
-					'language'  => 'de',
-					'confirmed' => true,
-				)
+			$this->assert_deferred_post_link_commit(
+				$source,
+				$target,
+				'de',
+				static function () use ( $source, $target, $comment, $term_en ): void {
+					self::assertSame( array_combine( array( 'de', 'en' ), array( $target, $source ) ), pwmlang_get_post_translations( $source ) );
+					self::assertIsArray( get_post_meta( $target, Pending_Remapping_Migrator::META_KEY, true ) );
+					self::assertSame( '', pwmlang_get_comment_language( $comment ) );
+					self::assertSame( array( $term_en ), array_map( 'intval', pwmlang_with_all_languages( static fn() => wp_get_object_terms( $target, 'category', array( 'fields' => 'ids' ) ) ) ) );
+				}
 			);
-			$response = rest_do_request( $request );
-
-			self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
-			self::assertSame( 'de', pwmlang_get_post_language( $target ) );
-			self::assertSame(
-				array(
-					'de' => $target,
-					'en' => $source,
-				),
-				pwmlang_get_post_translations( $source )
-			);
-			self::assertIsArray( get_post_meta( $target, Pending_Remapping_Migrator::META_KEY, true ) );
-			self::assertSame( '', pwmlang_get_comment_language( $comment ) );
-			self::assertSame( array( $term_en ), array_map( 'intval', wp_get_object_terms( $target, 'category', array( 'fields' => 'ids' ) ) ) );
-			self::assertSame( array(), $events );
-
-			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			$wpdb->query( 'SET autocommit = 1' );
 			wp_cache_delete( $target, 'post_meta' );
 			self::assertSame( '', get_post_meta( $target, Pending_Remapping_Migrator::META_KEY, true ) );
 			self::assertSame( 'de', pwmlang_get_comment_language( $comment ) );
-			self::assertSame( array( $term_de ), array_map( 'intval', wp_get_object_terms( $target, 'category', array( 'fields' => 'ids' ) ) ) );
-			$this->assert_exact_post_link_events( $events, $source, $target, 'de' );
+			self::assertSame( array( $term_de ), array_map( 'intval', pwmlang_with_all_languages( static fn() => wp_get_object_terms( $target, 'category', array( 'fields' => 'ids' ) ) ) ) );
 		} finally {
-			remove_action( 'pwmlang_language_changed', $listen, 10 );
-			remove_action( 'pwmlang_translation_linked', $listen, 10 );
 			wp_delete_comment( $comment, true );
-			wp_delete_post( $target, true );
-			wp_delete_post( $source, true );
-			wp_delete_term( $term_en, 'category' );
-			wp_delete_term( $term_de, 'category' );
+			foreach ( array( $target, $source ) as $post_id ) {
+				wp_delete_post( $post_id, true );
+			}
+			foreach ( array( $term_en, $term_de ) as $term_id ) {
+				wp_delete_term( $term_id, 'category' );
+			}
 			$wpdb->query( 'SET autocommit = 0' );
 			$wpdb->query( 'START TRANSACTION' );
 		}
@@ -1009,95 +624,57 @@ final class Rest_Permissions_Integration_Test extends WP_UnitTestCase {
 	public function test_post_link_assigns_and_groups_an_unassigned_attachment_target(): void {
 		global $wpdb;
 
-		$previous_settings        = get_option( Test_Language_Runtime::OPTION, false );
-		$previous_jobs            = get_option( Job_Store::OPTION, false );
-		$previous_default         = pwmlang_get_default_language();
-		$previous_post_mode       = pwmlang_get_post_type_mode( 'post' );
-		$previous_attachment_mode = pwmlang_get_post_type_mode( 'attachment' );
-		$target                   = 0;
-		$source                   = 0;
-		$events                   = array();
-		$listen                   = static function ( mixed ...$arguments ) use ( &$events ): void {
-			$events[] = array_merge( array( current_action() ), $arguments );
+		$prev_settings = get_option( Test_Language_Runtime::OPTION, false );
+		$prev_jobs     = get_option( Job_Store::OPTION, false );
+		$prev_default  = pwmlang_get_default_language();
+		$prev_post     = pwmlang_get_post_type_mode( 'post' );
+		$prev_attach   = pwmlang_get_post_type_mode( 'attachment' );
+		$target        = 0;
+		$source        = 0;
+		$this->seed_user_role( 'administrator' );
+		$enable_linked = function (): void {
+			$this->set_settings( array_combine( array( 'action', 'code' ), array( 'set_default', 'en' ) ) );
+			foreach ( array( 'post', 'attachment' ) as $type ) {
+				$this->set_settings( array_combine( array( 'action', 'object_type', 'mode' ), array( 'set_post_type_mode', $type, 'linked' ) ) );
+			}
 		};
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
 
 		try {
-			// Match the provider contract: linked attachment support is durably configured before this request transaction.
-			$this->set_default_language( 'en' );
-			$this->set_post_type_mode( 'post', 'linked' );
-			$this->set_post_type_mode( 'attachment', 'linked' );
+			$enable_linked();
 			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
+			After_Commit_Publications::flush_deferred( $wpdb );
 			$wpdb->query( 'START TRANSACTION' );
 
-			$this->set_post_type_mode( 'attachment', 'integrated' );
-			$target = self::factory()->post->create(
-				array(
-					'post_type'      => 'attachment',
-					'post_status'    => 'inherit',
-					'post_mime_type' => 'image/jpeg',
-				)
-			);
-			$this->set_default_language( 'en' );
-			$this->set_post_type_mode( 'post', 'linked' );
-			$this->set_post_type_mode( 'attachment', 'linked' );
-			$source = self::factory()->post->create(
-				array(
-					'post_type'      => 'attachment',
-					'post_status'    => 'inherit',
-					'post_mime_type' => 'image/jpeg',
-				)
-			);
+			$this->set_settings( array_combine( array( 'action', 'object_type', 'mode' ), array( 'set_post_type_mode', 'attachment', 'integrated' ) ) );
+			$target = $this->seed_post( 'inherit', 0, '', 'attachment', array( 'post_mime_type' => 'image/jpeg' ) );
+			$enable_linked();
+			$source = $this->seed_post( 'inherit', 0, '', 'attachment', array( 'post_mime_type' => 'image/jpeg' ) );
 			self::assertSame( 'en', pwmlang_get_post_language( $source ) );
 			self::assertSame( array(), pwmlang_get_post_translations( $source ) );
 			self::assertSame( '', pwmlang_get_post_language( $target ) );
 			self::assertSame( array(), pwmlang_get_post_translations( $target ) );
-			add_action( 'pwmlang_language_changed', $listen, 10, 5 );
-			add_action( 'pwmlang_translation_linked', $listen, 10, 5 );
 
-			$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-			$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-			$request->set_body_params(
-				array(
-					'target_id' => $target,
-					'language'  => 'de',
-					'confirmed' => true,
-				)
+			$this->assert_deferred_post_link_commit(
+				$source,
+				$target,
+				'de',
+				static function () use ( $source, $target ): void {
+					self::assertSame( $target, pwmlang_get_post_translations( $source )['de'] );
+				}
 			);
-			$response = rest_do_request( $request );
-
-			$diagnostic = 200 === $response->get_status()
-			? ''
-			: $this->diagnose_post_replacement_failure( $source, $target, 'de' );
-			self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) . $diagnostic );
-			self::assertSame( 'de', pwmlang_get_post_language( $target ) );
-			self::assertSame( $target, pwmlang_get_post_translations( $source )['de'] );
-			self::assertSame( array(), $events );
-
-			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			$wpdb->query( 'SET autocommit = 1' );
-			$this->assert_exact_post_link_events( $events, $source, $target, 'de' );
 		} finally {
-			remove_action( 'pwmlang_language_changed', $listen, 10 );
-			remove_action( 'pwmlang_translation_linked', $listen, 10 );
 			$wpdb->query( 'ROLLBACK' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
+			After_Commit_Publications::discard_deferred( $wpdb );
 			$wpdb->query( 'SET autocommit = 1' );
-			if ( 0 < $target ) {
-				wp_delete_post( $target, true );
-			}
-			if ( 0 < $source ) {
-				wp_delete_post( $source, true );
+			foreach ( array_filter( array( $target, $source ) ) as $id ) {
+				wp_delete_post( $id, true );
 			}
 			try {
-				$this->restore_option_snapshot( Test_Language_Runtime::OPTION, $previous_settings );
-				$this->restore_option_snapshot( Job_Store::OPTION, $previous_jobs );
-				\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-				self::assertSame( $previous_default, pwmlang_get_default_language() );
-				self::assertSame( $previous_post_mode, pwmlang_get_post_type_mode( 'post' ) );
-				self::assertSame( $previous_attachment_mode, pwmlang_get_post_type_mode( 'attachment' ) );
+				foreach ( array_combine( array( Test_Language_Runtime::OPTION, Job_Store::OPTION ), array( $prev_settings, $prev_jobs ) ) as $opt => $val ) {
+					false === $val ? delete_option( $opt ) : update_option( $opt, $val, false );
+				}
+				After_Commit_Publications::flush_deferred( $wpdb );
+				self::assertSame( array( $prev_default, $prev_post, $prev_attach ), array( pwmlang_get_default_language(), pwmlang_get_post_type_mode( 'post' ), pwmlang_get_post_type_mode( 'attachment' ) ) );
 			} finally {
 				$wpdb->query( 'SET autocommit = 0' );
 				$wpdb->query( 'START TRANSACTION' );
@@ -1105,604 +682,217 @@ final class Rest_Permissions_Integration_Test extends WP_UnitTestCase {
 		}
 	}
 
-	public function test_post_link_rejects_a_malformed_existing_target_language_without_mutation(): void {
+	/** @dataProvider invalid_post_link_provider */
+	public function test_post_link_rejects_invalid_targets_without_mutation( string $target_type, ?string $target_lang, string $requested_lang, bool $seed_source_group, string $expected_code ): void {
 		global $wpdb;
 
-		$source = self::factory()->post->create();
-		$target = self::factory()->post->create();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $source ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'zz' ), array( 'ID' => $target ) );
-		clean_post_cache( $source );
-		clean_post_cache( $target );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		$pending_before = \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb );
-
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'target_id' => $target,
-				'language'  => 'de',
-				'confirmed' => true,
-			)
-		);
-		$response = rest_do_request( $request );
-
-		self::assertSame( 400, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'pwmlang_invalid_assignment', $response->get_data()['code'] );
-		self::assertSame( 'zz', pwmlang_get_post_language( $target ) );
-		self::assertSame( array(), pwmlang_get_post_translations( $source ) );
-		self::assertSame( array(), pwmlang_get_post_translations( $target ) );
-		self::assertSame( $pending_before, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb ) );
-	}
-
-	public function test_post_link_rejects_an_unregistered_requested_language_without_mutation(): void {
-		global $wpdb;
-
-		$source = self::factory()->post->create();
-		$target = self::factory()->post->create();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $source ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => null ), array( 'ID' => $target ) );
-		clean_post_cache( $source );
-		clean_post_cache( $target );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'target_id' => $target,
-				'language'  => 'fr',
-				'confirmed' => true,
-			)
-		);
-		$response = rest_do_request( $request );
-
-		self::assertSame( 400, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'pwmlang_invalid_language', $response->get_data()['code'] );
-		self::assertSame( '', pwmlang_get_post_language( $target ) );
-		self::assertSame( array(), pwmlang_get_post_translations( $source ) );
-	}
-
-	public function test_post_link_confirmation_failure_rolls_back_unassigned_target_preparation(): void {
-		global $wpdb;
-
-		$source   = self::factory()->post->create();
-		$occupied = self::factory()->post->create();
-		$target   = self::factory()->post->create();
-		$group    = wp_generate_uuid4();
-		foreach (
-			array(
-				'en' => $source,
-				'de' => $occupied,
-			) as $language => $post_id
-		) {
-			$wpdb->update( $wpdb->posts, array( 'language' => $language ), array( 'ID' => $post_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
+		if ( 'page' === $target_type ) {
+			$this->seed_languages( array( 'de', 'en' ), 'de', array_combine( array( 'post', 'page' ), array( 'linked', 'linked' ) ) );
 		}
-		( new Cache_Versions() )->bump( 'posts' );
-		$wpdb->update( $wpdb->posts, array( 'language' => null ), array( 'ID' => $target ) );
-		clean_post_cache( $source );
-		clean_post_cache( $occupied );
-		clean_post_cache( $target );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		$pending_before = \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb );
+		$source = $this->seed_post();
+		$target = $this->seed_post( 'publish', 0, '', $target_type );
+		$seed_source_group ? $this->seed_post_group( array( 'de' => $source ) ) : $this->set_post_language( $source, 'en' );
+		$this->set_post_language( $target, $target_lang );
 
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'target_id' => $target,
-				'language'  => 'de',
-				'confirmed' => false,
-			)
+		$this->seed_user_role( 'administrator' );
+		$pending_before = After_Commit_Publications::pending_publications( $wpdb );
+		$this->assert_rest_error( $this->link_post( $source, $target, $requested_lang, array( 'confirmed' => true ) ), 400, $expected_code );
+		self::assertSame( $target_lang ?? '', pwmlang_get_post_language( $target ) );
+		self::assertSame( $seed_source_group ? array( 'de' => $source ) : array(), pwmlang_get_post_translations( $source ) );
+		self::assertSame( array(), pwmlang_get_post_translations( $target ) );
+		self::assertSame( $pending_before, After_Commit_Publications::pending_publications( $wpdb ) );
+	}
+
+	/** @return array<string, array{string, ?string, string, bool, string}> */
+	public function invalid_post_link_provider(): array {
+		return array(
+			'malformed existing target language' => array( 'post', 'zz', 'de', false, 'pwmlang_invalid_assignment' ),
+			'unregistered requested language'    => array( 'post', null, 'fr', false, 'pwmlang_invalid_language' ),
+			'cross post-type target'             => array( 'page', 'de', 'en', true, 'pwmlang_invalid_assignment' ),
 		);
-		$response = rest_do_request( $request );
+	}
 
-		self::assertSame( 409, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'pwmlang_confirmation_required', $response->get_data()['code'] );
-		self::assertSame( array( 'replace_occupied_language' ), $response->get_data()['data']['effects'] );
-		self::assertMatchesRegularExpression( '/^[a-f0-9]{64}$/', $response->get_data()['data']['confirmation_token'] );
+	public function test_post_link_confirmation_failure_rolls_back_and_rejects_stale_participant_token(): void {
+		global $wpdb;
+
+		$admin = $this->seed_user_role( 'administrator' );
+		list( $source, $old_occupied, $new_occupied, $target ) = array_map( fn(): int => $this->seed_post( 'draft', $admin ), range( 1, 4 ) );
+		$group = $this->seed_post_group( array_combine( array( 'en', 'de' ), array( $source, $old_occupied ) ) );
+		$this->set_post_language( $new_occupied, 'de' );
+		$this->set_post_language( $target, null );
+		$pending_before = After_Commit_Publications::pending_publications( $wpdb );
+
+		$first = $this->link_post( $source, $target, 'de', array( 'confirmed' => false ) );
+		$this->assert_rest_error( $first, 409, 'pwmlang_confirmation_required' );
+		$first_token = $first->get_data()['data']['confirmation_token'];
+		self::assertSame( array( 'replace_occupied_language' ), $first->get_data()['data']['effects'] );
+		self::assertMatchesRegularExpression( '/^[a-f0-9]{64}$/', $first_token );
 		self::assertSame( '', pwmlang_get_post_language( $target ) );
 		self::assertSame( array(), pwmlang_get_post_translations( $target ) );
 		self::assertSame( '', get_post_meta( $target, Pending_Remapping_Migrator::META_KEY, true ) );
-		self::assertSame( $pending_before, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb ) );
-		self::assertSame(
-			array(
-				'de' => $occupied,
-				'en' => $source,
-			),
-			pwmlang_get_post_translations( $source )
-		);
-
-		$request['confirmation_token'] = $response->get_data()['data']['confirmation_token'];
-		$response             = rest_do_request( $request );
-
-		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'de', pwmlang_get_post_language( $target ) );
-		self::assertSame( array(), pwmlang_get_post_translations( $occupied ) );
-		self::assertSame(
-			array(
-				'de' => $target,
-				'en' => $source,
-			),
-			pwmlang_get_post_translations( $source )
-		);
-	}
-
-	public function test_post_link_rejects_a_confirmation_token_when_the_occupied_participant_changes(): void {
-		global $wpdb;
-
-		$administrator = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		$source        = self::factory()->post->create( array( 'post_status' => 'draft', 'post_author' => $administrator ) );
-		$old_occupied  = self::factory()->post->create( array( 'post_status' => 'draft', 'post_author' => $administrator ) );
-		$new_occupied  = self::factory()->post->create( array( 'post_status' => 'draft', 'post_author' => $administrator ) );
-		$target        = self::factory()->post->create( array( 'post_status' => 'draft', 'post_author' => $administrator ) );
-		$group         = wp_generate_uuid4();
-		foreach ( array( $source => 'en', $old_occupied => 'de' ) as $post_id => $language ) {
-			$wpdb->update( $wpdb->posts, array( 'language' => $language ), array( 'ID' => $post_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
-		( new Cache_Versions() )->bump( 'posts' );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $new_occupied ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => null ), array( 'ID' => $target ) );
-		wp_set_current_user( $administrator );
-
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params( array( 'target_id' => $target, 'language' => 'de' ) );
-		$first       = rest_do_request( $request );
-		$first_token = $first->get_data()['data']['confirmation_token'];
-		self::assertSame( 409, $first->get_status() );
+		self::assertSame( $pending_before, After_Commit_Publications::pending_publications( $wpdb ) );
+		self::assertSame( array_combine( array( 'de', 'en' ), array( $old_occupied, $source ) ), pwmlang_get_post_translations( $source ) );
 
 		$wpdb->delete( $wpdb->prefix . 'pwmlang_post_translations', array( 'post_id' => $old_occupied ) );
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => $group,
-				'post_id'    => $new_occupied,
-				'language'   => 'de',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
+		$wpdb->insert( $wpdb->prefix . 'pwmlang_post_translations', array_combine( array( 'group_id', 'post_id', 'language', 'created_at' ), array( $group, $new_occupied, 'de', current_time( 'mysql', true ) ) ) );
 		( new Cache_Versions() )->bump( 'posts' );
 		wp_cache_flush();
 
-		$request['confirmation_token'] = $first_token;
-		$stale                         = rest_do_request( $request );
-		self::assertSame( 409, $stale->get_status(), wp_json_encode( $stale->get_data() ) );
-		self::assertSame( 'pwmlang_confirmation_required', $stale->get_data()['code'] );
-		self::assertNotSame( $first_token, $stale->get_data()['data']['confirmation_token'] );
+		$stale = $this->link_post( $source, $target, 'de', array( 'confirmation_token' => $first_token ) );
+		$this->assert_rest_error( $stale, 409, 'pwmlang_confirmation_required' );
+		$fresh_token = $stale->get_data()['data']['confirmation_token'];
+		self::assertNotSame( $first_token, $fresh_token );
 		self::assertSame( '', pwmlang_get_post_language( $target ) );
 		self::assertSame( $new_occupied, pwmlang_get_post_translations( $source )['de'] );
 
-		$request['confirmation_token'] = $stale->get_data()['data']['confirmation_token'];
-		$confirmed                     = rest_do_request( $request );
+		$confirmed = $this->link_post( $source, $target, 'de', array( 'confirmation_token' => $fresh_token ) );
 		self::assertSame( 200, $confirmed->get_status(), wp_json_encode( $confirmed->get_data() ) );
-		self::assertSame( $target, pwmlang_get_post_translations( $source )['de'] );
+		self::assertSame( 'de', pwmlang_get_post_language( $target ) );
+		self::assertSame( array(), pwmlang_get_post_translations( $new_occupied ) );
+		self::assertSame( array_combine( array( 'de', 'en' ), array( $target, $source ) ), pwmlang_get_post_translations( $source ) );
 		self::assertNotNull( get_post( $new_occupied ) );
 	}
 
 	public function test_post_link_group_conflict_rolls_back_new_source_membership(): void {
 		global $wpdb;
 
-		$source   = self::factory()->post->create();
-		$target   = self::factory()->post->create();
-		$sibling  = self::factory()->post->create();
-		$group_id = wp_generate_uuid4();
-		foreach (
-			array(
-				'en' => $target,
-				'de' => $sibling,
-			) as $language => $post_id
-		) {
-			$wpdb->update( $wpdb->posts, array( 'language' => $language ), array( 'ID' => $post_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group_id,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
-		( new Cache_Versions() )->bump( 'posts' );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $source ) );
-		clean_post_cache( $source );
-		clean_post_cache( $target );
-		clean_post_cache( $sibling );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		$pending_before = \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb );
+		list( $source, $target ) = $this->seed_post_pair();
+		$sibling                 = $this->seed_post();
+		$this->seed_post_group( array_combine( array( 'en', 'de' ), array( $target, $sibling ) ) );
+		$this->set_post_language( $source, 'en' );
+		$this->seed_user_role( 'administrator' );
+		$pending_before = After_Commit_Publications::pending_publications( $wpdb );
 
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'target_id' => $target,
-				'language'  => 'de',
-				'confirmed' => true,
-			)
-		);
-		$response = rest_do_request( $request );
-
-		self::assertSame( 409, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'pwmlang_group_conflict', $response->get_data()['code'] );
+		$this->assert_rest_error( $this->link_post( $source, $target, 'de', array( 'confirmed' => true ) ), 409, 'pwmlang_group_conflict' );
 		self::assertSame( 'en', pwmlang_get_post_language( $source ) );
 		self::assertSame( 'en', pwmlang_get_post_language( $target ) );
 		self::assertSame( array(), pwmlang_get_post_translations( $source ) );
-		self::assertSame( $pending_before, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb ) );
-		self::assertSame(
-			array(
-				'de' => $sibling,
-				'en' => $target,
-			),
-			pwmlang_get_post_translations( $target )
-		);
-	}
-
-	public function test_post_link_rejects_a_target_from_another_post_type_without_mutation(): void {
-		global $wpdb;
-
-		$settings                    = get_option( Test_Language_Runtime::OPTION );
-		$settings['post_type_modes'] = array(
-			'post' => 'linked',
-			'page' => 'linked',
-		);
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
-		wp_cache_flush_group( Test_Language_Runtime::CACHE_GROUP );
-		$source = self::factory()->post->create( array( 'post_type' => 'post' ) );
-		$target = self::factory()->post->create( array( 'post_type' => 'page' ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $source ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $target ) );
-		clean_post_cache( $source );
-		clean_post_cache( $target );
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => wp_generate_uuid4(),
-				'post_id'    => $source,
-				'language'   => 'de',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
-		( new Cache_Versions() )->bump( 'posts' );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'target_id' => $target,
-				'language'  => 'en',
-			)
-		);
-
-		$response = rest_do_request( $request );
-
-		self::assertSame( 400, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'pwmlang_invalid_assignment', $response->get_data()['code'] );
-		self::assertSame( 'de', pwmlang_get_post_language( $target ) );
-		self::assertSame( array( 'de' => $source ), pwmlang_get_post_translations( $source ) );
-		self::assertSame( array(), pwmlang_get_post_translations( $target ) );
-	}
-
-	public function test_post_language_mutation_hides_nonexistent_and_inaccessible_posts_before_lookup(): void {
-		$author = self::factory()->user->create( array( 'role' => 'author' ) );
-		$other  = self::factory()->user->create( array( 'role' => 'author' ) );
-		$post   = self::factory()->post->create( array( 'post_author' => $other ) );
-		wp_set_current_user( $author );
-
-		$responses = array();
-		foreach ( array( $post, 99999999 ) as $post_id ) {
-			$request = new WP_REST_Request( 'POST', '/pwmlang/v1/objects/post/' . $post_id . '/language' );
-			$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-			$request->set_body_params( array( 'language' => 'en' ) );
-			$responses[] = rest_do_request( $request );
-		}
-
-		self::assertSame( 404, $responses[0]->get_status() );
-		self::assertSame( 404, $responses[1]->get_status() );
-		self::assertSame( $responses[0]->get_data(), $responses[1]->get_data() );
-	}
-
-	public function test_term_language_mutation_uses_stable_validation_and_permission_errors(): void {
-		$term = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'subscriber' ) ) );
-		$forbidden = new WP_REST_Request( 'POST', '/pwmlang/v1/objects/term/' . $term . '/language' );
-		$forbidden->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$forbidden->set_body_params(
-			array(
-				'taxonomy' => 'category',
-				'language' => 'en',
-			)
-		);
-		$response = rest_do_request( $forbidden );
-		self::assertSame( 404, $response->get_status() );
-		self::assertSame( 'pwmlang_forbidden', $response->get_data()['code'] );
-
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		$invalid = new WP_REST_Request( 'POST', '/pwmlang/v1/objects/term/' . $term . '/language' );
-		$invalid->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$invalid->set_body_params(
-			array(
-				'taxonomy' => 'category',
-				'language' => 'fr',
-			)
-		);
-		$response = rest_do_request( $invalid );
-		self::assertSame( 400, $response->get_status() );
-		self::assertSame( 'pwmlang_invalid_language', $response->get_data()['code'] );
+		self::assertSame( $pending_before, After_Commit_Publications::pending_publications( $wpdb ) );
+		self::assertSame( array_combine( array( 'de', 'en' ), array( $sibling, $target ) ), pwmlang_get_post_translations( $target ) );
 	}
 
 	public function test_authoritative_post_authorization_serializes_a_concurrent_group_join(): void {
 		global $wpdb;
 
-		$source   = self::factory()->post->create();
-		$sibling  = self::factory()->post->create();
-		$newcomer = self::factory()->post->create();
-		$group    = wp_generate_uuid4();
-		foreach ( array(
-			'de' => $source,
-			'en' => $sibling,
-		) as $language => $post_id ) {
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
-		( new Cache_Versions() )->bump( 'posts' );
+		list( $source, $sibling ) = $this->seed_post_pair();
+		$newcomer                 = $this->seed_post();
+		$group                    = $this->seed_post_group( array_combine( array( 'de', 'en' ), array( $source, $sibling ) ) );
 		$wpdb->query( 'COMMIT' );
-		$languages   = Test_Service_Factory::languages();
-		$service     = Translation_Service_Test_Factory::posts(
-			Explicit_Dependency_Test_Factory::posts( $wpdb ),
-			$languages->catalog,
-			$languages->availability,
-			new Cache_Versions(),
-			$wpdb
-		);
-		$ready_file  = tempnam( sys_get_temp_dir(), 'pwml-ready-' );
-		$result_file = tempnam( sys_get_temp_dir(), 'pwml-result-' );
-		self::assertIsString( $ready_file );
-		self::assertIsString( $result_file );
-		unlink( $ready_file );
-		unlink( $result_file );
-		$worker  = null;
-		$members = array();
-		try {
-			$service->unlink(
-				$source,
-				function ( array $authoritative ) use ( &$worker, &$members, $newcomer, $group, $ready_file, $result_file ): bool {
-					$members = $authoritative;
-					$worker  = $this->start_membership_worker( $newcomer, $group, 'fr', $ready_file, $result_file );
-					$this->wait_for_file( $ready_file, $worker );
-					usleep( 100000 );
+		$languages = Test_Service_Factory::languages();
+		$service   = Translation_Service_Test_Factory::posts( Explicit_Dependency_Test_Factory::posts( $wpdb ), $languages->catalog, $languages->availability, new Cache_Versions(), $wpdb );
+		$script    = dirname( __DIR__, 3 ) . '/helpers/concurrent-post-membership-worker.php';
 
-					return true;
-				}
-			);
-			self::assertSame( array( $source, $sibling ), $members );
-			self::assertIsArray( $worker );
-			$this->finish_worker( $worker );
-			$result = json_decode( (string) file_get_contents( $result_file ), true );
-			self::assertArrayHasKey( 'error', $result, wp_json_encode( $result ) );
-			self::assertNull( ( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->find_by_object( $newcomer ) );
-		} finally {
-			foreach ( array( $newcomer, $sibling, $source ) as $post_id ) {
-				wp_delete_post( $post_id, true );
-			}
-			foreach ( array( $ready_file, $result_file ) as $file ) {
-				if ( file_exists( $file ) ) {
-					unlink( $file );
-				}
-			}
-			$wpdb->query( 'START TRANSACTION' );
-		}
-	}
-
-	private function create_post_translation_request( int $source_id ): WP_REST_Response {
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/translations/posts/' . $source_id . '/create' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params( array( 'language' => 'en' ) );
-
-		return rest_do_request( $request );
-	}
-
-	private function enable_post_translations(): void {
-		$settings                    = get_option( Test_Language_Runtime::OPTION );
-		$settings['post_type_modes'] = array( 'post' => 'linked' );
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
-		wp_cache_flush_group( Test_Language_Runtime::CACHE_GROUP );
-	}
-
-	private function set_post_type_mode( string $post_type, string $mode ): void {
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/settings' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'action'      => 'set_post_type_mode',
-				'object_type' => $post_type,
-				'mode'        => $mode,
-			)
-		);
-		$response = rest_do_request( $request );
-
-		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
-	}
-
-	/** @param array<int,array<int,mixed>> $events */
-	private function assert_exact_post_link_events( array $events, int $source_id, int $target_id, string $language ): void {
-		$language_events = array_filter(
-			$events,
-			static fn( array $event ): bool => array( 'pwmlang_language_changed', 'post', $target_id, '', $language, '' ) === $event
-		);
-		$target_links    = array_filter(
-			$events,
-			static fn( array $event ): bool => 'pwmlang_translation_linked' === ( $event[0] ?? '' )
-				&& 'post' === ( $event[1] ?? '' )
-				&& ( $event[3] ?? 0 ) === $target_id
-				&& ( $event[4] ?? '' ) === $language
-				&& '' === ( $event[5] ?? '' )
-		);
-		$source_links    = array_filter(
-			$events,
-			static fn( array $event ): bool => 'pwmlang_translation_linked' === ( $event[0] ?? '' )
-				&& 'post' === ( $event[1] ?? '' )
-				&& ( $event[3] ?? 0 ) === $source_id
-				&& 'en' === ( $event[4] ?? '' )
-				&& '' === ( $event[5] ?? '' )
-		);
-
-		self::assertCount( 1, $language_events, wp_json_encode( $events ) );
-		self::assertCount( 1, $target_links, wp_json_encode( $events ) );
-		self::assertCount( 1, $source_links, wp_json_encode( $events ) );
-	}
-
-	private function restore_option_snapshot( string $option, mixed $value ): void {
-		if ( false === $value ) {
-			delete_option( $option );
-			return;
-		}
-
-		update_option( $option, $value, false );
-	}
-
-	private function set_default_language( string $language ): void {
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/settings' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'action' => 'set_default',
-				'code'   => $language,
-			)
-		);
-		$response = rest_do_request( $request );
-
-		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
-	}
-
-	private function diagnose_post_replacement_failure( int $source_id, int $target_id, string $language ): string {
-		$plugin = Plugin::initialized();
-		if ( null === $plugin ) {
-			return ' [diagnostic: runtime unavailable]';
-		}
-		$reflection = new ReflectionObject( $plugin );
-		$runtime    = $reflection->getProperty( 'runtime' )->getValue( $plugin );
-		foreach ( $runtime->service_groups as $group ) {
-			foreach ( $group->services() as $service ) {
-				if ( ! $service instanceof Post_Translations ) {
-					continue;
-				}
+		$this->with_temp_files(
+			2,
+			function ( string $ready_file, string $result_file ) use ( $wpdb, $service, $script, $source, $sibling, $newcomer, $group ): void {
+				$worker  = null;
+				$members = array();
 				try {
-					$service->coordinated_replace(
-						$source_id,
-						$target_id,
-						$language,
-						true,
-						static fn(): bool => true,
-						static fn(): bool => true
+					$service->unlink(
+						$source,
+						function ( array $authoritative ) use ( &$worker, &$members, $wpdb, $script, $newcomer, $group, $ready_file, $result_file ): bool {
+							$members = $authoritative;
+							$worker  = $this->start_worker( $script, array( ABSPATH, dirname( __DIR__, 4 ), DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, $wpdb->prefix, 'barrier_replace', (string) $newcomer, $group, 'fr', $ready_file, $result_file, '-', '-' ) );
+							$this->wait_for_file( $ready_file );
+							$this->wait_for_mysql_lock_waiter( 'pwmlang_language_mutation_barrier' );
+							return true;
+						}
 					);
-
-					return ' [diagnostic: direct coordinated replacement succeeded]';
-				} catch ( Throwable $error ) {
-					$failures = array();
-					do {
-						$failures[] = get_class( $error ) . ': ' . $error->getMessage();
-						$error      = $error->getPrevious();
-					} while ( $error instanceof Throwable );
-
-					return ' [diagnostic: ' . implode( ' <- ', $failures ) . ']';
+					self::assertSame( array( $source, $sibling ), $members );
+					self::assertIsArray( $worker );
+					$completed = $this->finish_worker( $worker );
+					$worker    = null;
+					self::assertSame( 0, $completed['exit_code'], $completed['stderr'] );
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reading local IPC worker output file.
+					$result = json_decode( (string) file_get_contents( $result_file ), true );
+					self::assertArrayHasKey( 'error', $result, wp_json_encode( $result ) );
+					self::assertNull( ( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->find_by_object( $newcomer ) );
+				} finally {
+					if ( is_array( $worker ) ) {
+						$this->terminate_worker( $worker );
+					}
+					$wpdb->query( 'ROLLBACK' );
+					After_Commit_Publications::discard_deferred( $wpdb );
+					foreach ( array( $newcomer, $sibling, $source ) as $post_id ) {
+						wp_delete_post( $post_id, true );
+					}
+					$wpdb->query( 'COMMIT' );
+					After_Commit_Publications::discard_deferred( $wpdb );
+					$wpdb->query( 'START TRANSACTION' );
 				}
 			}
-		}
-
-		return ' [diagnostic: translation service unavailable]';
+		);
 	}
 
-	/** @return array{process:resource,pipes:array<int,resource>} */
-	private function start_membership_worker( int $post_id, string $group, string $language, string $ready, string $result ): array {
+	private function seed_user_role( string $role = 'administrator', bool $activate = true ): int {
+		$user_id = self::factory()->user->create( array( 'role' => $role ) );
+		if ( $activate ) {
+			wp_set_current_user( $user_id );
+		}
+		return $user_id;
+	}
+
+	/** @param array<string, mixed> $extra Additional post args. */
+	private function seed_post( string $status = 'publish', int $author = 0, string $title = '', string $type = 'post', array $extra = array() ): int {
+		$args = array_merge( array_combine( array( 'post_status', 'post_type' ), array( $status, $type ) ), $extra );
+		if ( 0 < $author ) {
+			$args['post_author'] = $author;
+		}
+		if ( '' !== $title ) {
+			$args['post_title'] = $title;
+		}
+		return self::factory()->post->create( $args );
+	}
+
+	/** @return array{int, int} */
+	private function seed_post_pair( string $status = 'publish', int $author = 0 ): array {
+		return array( $this->seed_post( $status, $author ), $this->seed_post( $status, $author ) );
+	}
+
+	private function assert_rest_error( WP_REST_Response $response, int $status, string $code = '' ): void {
+		self::assertSame( $status, $response->get_status(), wp_json_encode( $response->get_data() ) );
+		if ( '' !== $code ) {
+			self::assertSame( $code, $response->get_data()['code'] );
+		}
+	}
+
+	/** @param array<string, mixed> $extra Additional link body fields. */
+	private function link_post( int $source, int $target, string $language, array $extra = array() ): WP_REST_Response {
+		return $this->rest_json( 'POST', '/pwmlang/v1/translations/post/' . $source . '/link', array_merge( array_combine( array( 'target_id', 'language' ), array( $target, $language ) ), $extra ) );
+	}
+
+	/** @param array<string, mixed> $params Settings payload. */
+	private function set_settings( array $params ): void {
+		$response = $this->rest_json( 'POST', '/pwmlang/v1/settings', $params );
+		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
+	}
+
+	private function assert_deferred_post_link_commit( int $source, int $target, string $language, callable $before_commit_assert ): void {
 		global $wpdb;
-		$command = array(
-			...pwmlang_php_worker_prefix(),
-			dirname( __DIR__, 3 ) . '/helpers/concurrent-post-membership-worker.php',
-			ABSPATH,
-			dirname( __DIR__, 4 ),
-			DB_HOST,
-			DB_USER,
-			DB_PASSWORD,
-			DB_NAME,
-			$wpdb->prefix,
-			'barrier_replace',
-			(string) $post_id,
-			$group,
-			$language,
-			$ready,
-			$result,
-			'-',
-			'-',
-		);
-		$pipes   = array();
-		$process = proc_open(
-			$command,
-			array(
-				0 => array( 'pipe', 'r' ),
-				1 => array( 'pipe', 'w' ),
-				2 => array( 'pipe', 'w' ),
-			),
-			$pipes
-		);
-		self::assertIsResource( $process );
-		fclose( $pipes[0] );
 
-		return array(
-			'process' => $process,
-			'pipes'   => $pipes,
-		);
-	}
-
-	/** @param array{process:resource,pipes:array<int,resource>} $worker */
-	private function wait_for_file( string $file, array $worker ): void {
-		$deadline = microtime( true ) + 5;
-		while ( ! file_exists( $file ) && microtime( true ) < $deadline ) {
-			if ( ! proc_get_status( $worker['process'] )['running'] ) {
-				self::fail( stream_get_contents( $worker['pipes'][2] ) );
+		$hooks         = array( 'pwmlang_language_changed', 'pwmlang_translation_linked' );
+		$response      = null;
+		$before_commit = $this->record_actions(
+			$hooks,
+			function () use ( $source, $target, $language, &$response ): void {
+				$response = $this->link_post( $source, $target, $language, array( 'confirmed' => true ) );
 			}
-			usleep( 20000 );
-		}
-		self::assertFileExists( $file );
-	}
+		);
+		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
+		self::assertSame( $language, pwmlang_get_post_language( $target ) );
+		$before_commit_assert();
+		self::assertSame( array(), $before_commit );
 
-	/** @param array{process:resource,pipes:array<int,resource>} $worker */
-	private function finish_worker( array $worker ): void {
-		$deadline = microtime( true ) + 10;
-		while ( proc_get_status( $worker['process'] )['running'] && microtime( true ) < $deadline ) {
-			usleep( 20000 );
-		}
-		foreach ( $worker['pipes'] as $pipe ) {
-			if ( is_resource( $pipe ) ) {
-				fclose( $pipe );
+		$after_commit = $this->record_actions(
+			$hooks,
+			static function () use ( $wpdb ): void {
+				$wpdb->query( 'COMMIT' );
+				After_Commit_Publications::flush_deferred( $wpdb );
+				$wpdb->query( 'SET autocommit = 1' );
 			}
-		}
-		self::assertSame( 0, proc_close( $worker['process'] ) );
+		);
+		self::assertCount( 1, array_filter( $after_commit, static fn( array $e ): bool => 'pwmlang_language_changed' === $e['hook'] && array( 'post', $target, '', $language, '' ) === $e['args'] ), wp_json_encode( $after_commit ) );
+		self::assertCount( 1, array_filter( $after_commit, static fn( array $e ): bool => 'pwmlang_translation_linked' === $e['hook'] && 'post' === ( $e['args'][0] ?? '' ) && ( $e['args'][2] ?? 0 ) === $target && ( $e['args'][3] ?? '' ) === $language && '' === ( $e['args'][4] ?? '' ) ), wp_json_encode( $after_commit ) );
+		self::assertCount( 1, array_filter( $after_commit, static fn( array $e ): bool => 'pwmlang_translation_linked' === $e['hook'] && 'post' === ( $e['args'][0] ?? '' ) && ( $e['args'][2] ?? 0 ) === $source && 'en' === ( $e['args'][3] ?? '' ) && '' === ( $e['args'][4] ?? '' ) ), wp_json_encode( $after_commit ) );
 	}
 }

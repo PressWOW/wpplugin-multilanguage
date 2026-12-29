@@ -1,135 +1,75 @@
 <?php
-/**
- * Language-deletion object migrator integration tests.
- *
- * @package PressWOW\MultiLanguage\Tests
- */
-
 declare( strict_types=1 );
 
 use PressWOW\MultiLanguage\Jobs\Language_Delete_Migrator;
 
-/**
- * Verifies the object-level migration and slug allocation used by the language-deletion job.
- */
-final class Language_Delete_Migrators_Integration_Test extends WP_UnitTestCase {
+final class Language_Delete_Migrators_Integration_Test extends Integration_Test_Case {
 
 	public function test_slug_allocator_resolves_post_and_term_route_collisions(): void {
 		global $wpdb;
-
-		$post_source = self::factory()->post->create( array( 'post_name' => 'migrated-route' ) );
-		$post_target = self::factory()->post->create( array( 'post_name' => 'migrated-route' ) );
-		$wpdb->update(
-			$wpdb->posts,
-			array(
-				'language'  => 'fr',
-				'post_name' => 'migrated-route',
-			),
-			array( 'ID' => $post_source )
-		);
-		$wpdb->update(
-			$wpdb->posts,
-			array(
-				'language'  => 'en',
-				'post_name' => 'migrated-route',
-			),
-			array( 'ID' => $post_target )
-		);
-
-		$term_source = self::factory()->term->create_and_get(
-			array(
-				'taxonomy' => 'category',
-				'slug'     => 'migrated-term',
-			)
-		);
-		$term_target = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$wpdb->update(
-			$wpdb->terms,
-			array(
-				'language' => 'fr',
-				'slug'     => 'migrated-term',
-			),
-			array( 'term_id' => $term_source->term_id )
-		);
-		$wpdb->update(
-			$wpdb->terms,
-			array(
-				'language' => 'en',
-				'slug'     => 'migrated-term',
-			),
-			array( 'term_id' => $term_target->term_id )
-		);
-
+		$post_source = $this->seed_slug_object( 'post', 'fr', 'migrated-route' );
+		$this->seed_slug_object( 'post', 'en', 'migrated-route' );
+		$term_source = $this->seed_slug_object( 'term', 'fr', 'migrated-term' );
+		$this->seed_slug_object( 'term', 'en', 'migrated-term' );
 		$migrator = new Language_Delete_Migrator( $wpdb );
 
-		self::assertTrue( $migrator->allocate_post_slug( $post_source, 'en' ) );
-		self::assertTrue( $migrator->allocate_term_slug( $term_source->term_id, 'en' ) );
-		self::assertSame( 'migrated-route-2', $wpdb->get_var( $wpdb->prepare( 'SELECT post_name FROM %i WHERE ID = %d', $wpdb->posts, $post_source ) ) );
-		self::assertSame( 'migrated-term-2', $wpdb->get_var( $wpdb->prepare( 'SELECT slug FROM %i WHERE term_id = %d', $wpdb->terms, $term_source->term_id ) ) );
+		self::assertSame( array( true, true ), array( $migrator->allocate_post_slug( $post_source, 'en' ), $migrator->allocate_term_slug( $term_source, 'en' ) ) );
+		self::assertSame( array( 'migrated-route-2', 'migrated-term-2' ), array( $this->db_val( $wpdb->posts, 'post_name', 'ID', $post_source ), $this->db_val( $wpdb->terms, 'slug', 'term_id', $term_source ) ) );
 	}
 
 	public function test_post_and_term_migrators_detach_occupied_group_slots_and_reassign_core_rows(): void {
 		global $wpdb;
-
 		$post_source = self::factory()->post->create();
 		$post_target = self::factory()->post->create();
-		$post_group  = wp_generate_uuid4();
-		foreach ( array(
-			$post_source => 'fr',
-			$post_target => 'en',
-		) as $post_id => $language ) {
-			$wpdb->update( $wpdb->posts, array( 'language' => $language ), array( 'ID' => $post_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $post_group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
+		$this->seed_post_group( array_combine( array( 'fr', 'en' ), array( $post_source, $post_target ) ) );
 
 		$term_source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
 		$term_target = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$term_group  = wp_generate_uuid4();
-		foreach ( array( array( $term_source, 'fr' ), array( $term_target, 'en' ) ) as list( $term, $language ) ) {
-			$wpdb->update( $wpdb->terms, array( 'language' => $language ), array( 'term_id' => $term->term_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_term_translations',
-				array(
-					'group_id'         => $term_group,
-					'term_taxonomy_id' => $term->term_taxonomy_id,
-					'term_id'          => $term->term_id,
-					'taxonomy'         => 'category',
-					'language'         => $language,
-					'created_at'       => current_time( 'mysql', true ),
-				)
-			);
-		}
+		self::assertInstanceOf( WP_Term::class, $term_source );
+		self::assertInstanceOf( WP_Term::class, $term_target );
+		$this->seed_term_group( 'category', array_combine( array( 'fr', 'en' ), array( $term_source->term_id, $term_target->term_id ) ) );
 
 		$migrator = new Language_Delete_Migrator( $wpdb );
-
-		self::assertTrue( $migrator->migrate_post( $post_source, 'fr', 'en' ) );
-		self::assertTrue( $migrator->migrate_term( $term_source->term_id, 'fr', 'en' ) );
-		self::assertTrue( $migrator->migrate_post( $post_source, 'fr', 'en' ) );
-		self::assertTrue( $migrator->migrate_term( $term_source->term_id, 'fr', 'en' ) );
-		self::assertSame( 'en', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE ID = %d', $wpdb->posts, $post_source ) ) );
-		self::assertSame( 'en', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE term_id = %d', $wpdb->terms, $term_source->term_id ) ) );
-		self::assertSame( 0, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE post_id = %d', $wpdb->prefix . 'pwmlang_post_translations', $post_source ) ) );
-		self::assertSame( 0, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE term_id = %d', $wpdb->prefix . 'pwmlang_term_translations', $term_source->term_id ) ) );
+		self::assertSame( array( true, true, true, true ), array( $migrator->migrate_post( $post_source, 'fr', 'en' ), $migrator->migrate_term( $term_source->term_id, 'fr', 'en' ), $migrator->migrate_post( $post_source, 'fr', 'en' ), $migrator->migrate_term( $term_source->term_id, 'fr', 'en' ) ) );
+		self::assertSame(
+			array( 'en', 'en', 0, 0 ),
+			array(
+				$this->db_val( $wpdb->posts, 'language', 'ID', $post_source ),
+				$this->db_val( $wpdb->terms, 'language', 'term_id', $term_source->term_id ),
+				(int) $this->db_val( $wpdb->prefix . 'pwmlang_post_translations', 'COUNT(*)', 'post_id', $post_source ),
+				(int) $this->db_val( $wpdb->prefix . 'pwmlang_term_translations', 'COUNT(*)', 'term_id', $term_source->term_id ),
+			)
+		);
 	}
 
 	public function test_comment_migrator_is_repeat_safe(): void {
 		global $wpdb;
-
-		$post_id    = self::factory()->post->create();
-		$comment_id = self::factory()->comment->create( array( 'comment_post_ID' => $post_id ) );
+		$comment_id = self::factory()->comment->create( array( 'comment_post_ID' => self::factory()->post->create() ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Direct comment language fixture setup.
 		$wpdb->update( $wpdb->comments, array( 'language' => 'fr' ), array( 'comment_ID' => $comment_id ) );
 		$migrator = new Language_Delete_Migrator( $wpdb );
 
-		self::assertTrue( $migrator->migrate_comment( $comment_id, 'fr', 'en' ) );
-		self::assertTrue( $migrator->migrate_comment( $comment_id, 'fr', 'en' ) );
-		self::assertSame( 'en', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE comment_ID = %d', $wpdb->comments, $comment_id ) ) );
+		self::assertSame( array( true, true ), array( $migrator->migrate_comment( $comment_id, 'fr', 'en' ), $migrator->migrate_comment( $comment_id, 'fr', 'en' ) ) );
+		self::assertSame( 'en', $this->db_val( $wpdb->comments, 'language', 'comment_ID', $comment_id ) );
 	}
+
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Direct test fixture and state helpers.
+	private function seed_slug_object( string $kind, string $language, string $slug ): int {
+		global $wpdb;
+		if ( 'post' === $kind ) {
+			$id = self::factory()->post->create( array( 'post_name' => $slug ) );
+			$wpdb->update( $wpdb->posts, array_combine( array( 'language', 'post_name' ), array( $language, $slug ) ), array( 'ID' => $id ) );
+			return $id;
+		}
+		$term = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
+		self::assertInstanceOf( WP_Term::class, $term );
+		$wpdb->update( $wpdb->terms, array_combine( array( 'language', 'slug' ), array( $language, $slug ) ), array( 'term_id' => $term->term_id ) );
+		return (int) $term->term_id;
+	}
+
+	private function db_val( string $table, string $column, string $id_col, int $id ): ?string {
+		global $wpdb;
+		return $wpdb->get_var( $wpdb->prepare( "SELECT {$column} FROM %i WHERE {$id_col} = %d", $table, $id ) );
+	}
+	// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 }

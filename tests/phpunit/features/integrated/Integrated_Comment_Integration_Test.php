@@ -1,9 +1,5 @@
 <?php
-/**
- * Integrated shared-comment integration tests.
- *
- * @package PressWOW\MultiLanguage\Tests
- */
+/** @package PressWOW\MultiLanguage\Tests */
 
 declare( strict_types=1 );
 
@@ -12,33 +8,14 @@ require_once dirname( __DIR__ ) . '/query/Query_Test_Case.php';
 use PressWOW\MultiLanguage\Comments\Comment_Language_Lifecycle;
 use PressWOW\MultiLanguage\Languages\Language_Mutation_Barrier;
 
-/**
- * Verifies integrated posts expose one language-neutral comment thread.
- */
 final class Integrated_Comment_Integration_Test extends PWMLANG_Query_Test_Case {
 
 	public function set_up(): void {
 		parent::set_up();
-		register_post_type(
-			'pwml_integrated',
-			array(
-				'public'  => true,
-				'show_ui' => true,
-			)
-		);
-		register_post_type(
-			'pwml_off',
-			array(
-				'public'  => true,
-				'show_ui' => true,
-			)
-		);
-		$settings                    = get_option( 'pwmlang_settings', array() );
-		$settings['post_type_modes'] = array(
-			'post'            => 'linked',
-			'pwml_integrated' => 'integrated',
-		);
-		update_option( 'pwmlang_settings', $settings, false );
+		foreach ( array( 'pwml_integrated', 'pwml_off' ) as $post_type ) {
+			register_post_type( $post_type, array( 'public' => true ) + array( 'show_ui' => true ) );
+		}
+		$this->set_integrated_mode( 'integrated' );
 		wp_cache_flush();
 	}
 
@@ -55,239 +32,152 @@ final class Integrated_Comment_Integration_Test extends PWMLANG_Query_Test_Case 
 		$linked     = $this->post( 'post', 'de' );
 		$comment    = self::factory()->comment->create( array( 'comment_post_ID' => $integrated ) );
 		$lifecycle  = new Comment_Language_Lifecycle( $wpdb, Test_Service_Factory::modes(), new Language_Mutation_Barrier( $wpdb ) );
-
 		self::assertNull( $this->comment_language( $comment ) );
 
-		$wpdb->update(
-			$wpdb->comments,
-			array(
-				'comment_post_ID' => $linked,
-				'language'        => null,
-			),
-			array( 'comment_ID' => $comment )
-		);
-		self::assertTrue( $lifecycle->repair_comment( $comment ) );
-		self::assertSame( 'de', $this->comment_language( $comment ) );
-
-		$wpdb->update(
-			$wpdb->comments,
-			array(
-				'comment_post_ID' => $integrated,
-				'language'        => 'de',
-			),
-			array( 'comment_ID' => $comment )
-		);
-		self::assertTrue( $lifecycle->repair_comment( $comment ) );
-		self::assertNull( $this->comment_language( $comment ) );
-	}
-
-	public function test_exact_integrated_thread_is_shared_across_active_languages(): void {
-		$integrated = $this->post( 'pwml_integrated', null );
-		$comment    = self::factory()->comment->create( array( 'comment_post_ID' => $integrated ) );
-
-		foreach ( array( 'en', 'de' ) as $language ) {
-			self::assertSame(
-				array( $comment ),
-				get_comments(
-					array(
-						'post_id'  => $integrated,
-						'language' => $language,
-						'fields'   => 'ids',
-					)
-				)
-			);
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Simulates moving a comment across post modes.
+		foreach ( array( array( $linked, null, 'de' ), array( $integrated, 'de', null ) ) as $step ) {
+			$wpdb->update( $wpdb->comments, array( 'comment_post_ID' => $step[0] ) + array( 'language' => $step[1] ), array( 'comment_ID' => $comment ) );
+			self::assertTrue( $lifecycle->repair_comment( $comment ) );
+			self::assertSame( $step[2], $this->comment_language( $comment ) );
 		}
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 	}
 
-	public function test_global_mixed_queries_include_integrated_and_off_comments_once_while_linked_stays_isolated(): void {
-		$linked_en          = $this->post( 'post', 'en' );
-		$linked_de          = $this->post( 'post', 'de' );
-		$integrated         = $this->post( 'pwml_integrated', null );
-		$off                = $this->post( 'pwml_off', 'de' );
-		$linked_en_comment  = $this->comment( $linked_en, 'en' );
-		$linked_de_comment  = $this->comment( $linked_de, 'de' );
-		$integrated_comment = $this->comment( $integrated, 'de' );
-		$off_comment        = $this->comment( $off, null );
+	public function test_exact_global_mixed_queries_and_mode_change_cache_invalidation(): void {
+		$en_c  = $this->comment( $this->post( 'post', 'en' ), 'en' );
+		$de_c  = $this->comment( $this->post( 'post', 'de' ), 'de' );
+		$int_p = $this->post( 'pwml_integrated', null );
+		$int_c = $this->comment( $int_p, 'de' );
+		$off_c = $this->comment( $this->post( 'pwml_off', 'de' ), null );
 
-		$english = get_comments(
-			array(
-				'language' => 'en',
-				'fields'   => 'ids',
-				'orderby'  => 'comment_ID',
-				'order'    => 'ASC',
-			)
-		);
-		self::assertSameSets( array( $linked_en_comment, $integrated_comment, $off_comment ), $english );
-		self::assertNotContains( $linked_de_comment, $english );
-		self::assertSame( count( $english ), count( array_unique( $english ) ) );
+		foreach ( array( 'en', 'de' ) as $lang ) {
+			self::assertSame( array( $int_c ), $this->comment_query( $lang, post_id: $int_p )->comments );
+		}
 
-		$german = get_comments(
-			array(
-				'language' => 'de',
-				'fields'   => 'ids',
-				'orderby'  => 'comment_ID',
-				'order'    => 'ASC',
-			)
-		);
-		self::assertSameSets( array( $linked_de_comment, $integrated_comment, $off_comment ), $german );
-		self::assertNotContains( $linked_en_comment, $german );
+		$en_ids = $this->comment_query( 'en', ordered: true )->comments;
+		self::assertSameSets( array( $en_c, $int_c, $off_c ), $en_ids );
+		self::assertNotContains( $de_c, $en_ids );
+		self::assertSame( count( $en_ids ), count( array_unique( $en_ids ) ) );
 
-		$english_cached = get_comments(
-			array(
-				'language' => 'en',
-				'fields'   => 'ids',
-			)
-		);
-		self::assertContains( $linked_en_comment, $english_cached );
-		self::assertNotContains( $linked_de_comment, $english_cached );
+		$de_ids = $this->comment_query( 'de', ordered: true )->comments;
+		self::assertSameSets( array( $de_c, $int_c, $off_c ), $de_ids );
+		self::assertNotContains( $en_c, $de_ids );
 
-		$settings                                       = get_option( 'pwmlang_settings', array() );
-		$settings['post_type_modes']['pwml_integrated'] = 'linked';
-		update_option( 'pwmlang_settings', $settings, false );
-		$after_mode_change = get_comments(
-			array(
-				'language' => 'en',
-				'fields'   => 'ids',
-			)
-		);
-		self::assertNotContains( $integrated_comment, $after_mode_change );
+		$cached = $this->comment_query( 'en' )->comments;
+		self::assertContains( $en_c, $cached );
+		self::assertNotContains( $de_c, $cached );
+
+		$this->set_integrated_mode( 'linked' );
+		self::assertNotContains( $int_c, $this->comment_query( 'en' )->comments );
 	}
 
-	public function test_global_comment_query_adds_one_primary_key_post_join_only_when_required(): void {
+	public function test_comment_post_join_plan_and_existing_core_join_reuse(): void {
 		global $wpdb;
 
+		$linked_c   = $this->comment( $this->post( 'post', 'en' ), 'en' );
 		$integrated = $this->post( 'pwml_integrated', null );
-		$this->comment( $integrated, null );
-		$global = new WP_Comment_Query();
-		$global->query(
-			array(
-				'language' => 'en',
-				'fields'   => 'ids',
-			)
-		);
+		$int_c      = $this->comment( $integrated, 'de' );
+
+		$global = $this->comment_query( 'en' );
 		self::assertStringContainsString( 'pwmlang_comment_posts', $global->request );
 		self::assertSame( 1, substr_count( $global->request, 'LEFT JOIN' ) );
+		self::assertStringNotContainsString( 'pwmlang_comment_posts', $this->comment_query( 'en', post_id: $integrated )->request );
 
-		$exact = new WP_Comment_Query();
-		$exact->query(
-			array(
-				'post_id'  => $integrated,
-				'language' => 'en',
-				'fields'   => 'ids',
-			)
-		);
-		self::assertStringNotContainsString( 'pwmlang_comment_posts', $exact->request );
-
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Inspect the exact query generated by WP_Comment_Query.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Inspects the exact query generated by WP_Comment_Query.
 		$plan      = $wpdb->get_results( 'EXPLAIN ' . $global->request, ARRAY_A );
-		$post_step = current(
-			array_filter(
-				$plan,
-				static fn( array $step ): bool => 'pwmlang_comment_posts' === ( $step['table'] ?? '' )
-			)
-		);
+		$post_step = current( array_filter( $plan, static fn( array $step ): bool => 'pwmlang_comment_posts' === ( $step['table'] ?? '' ) ) );
 		self::assertIsArray( $post_step );
-		self::assertSame( 'eq_ref', $post_step['type'] );
-		self::assertSame( 'PRIMARY', $post_step['key'] );
-	}
+		self::assertSame( array( 'eq_ref', 'PRIMARY' ), array( $post_step['type'], $post_step['key'] ) );
 
-	public function test_existing_core_post_join_returns_mixed_comments_once_without_an_extra_join(): void {
-		$linked             = $this->post( 'post', 'en' );
-		$integrated         = $this->post( 'pwml_integrated', null );
-		$linked_comment     = $this->comment( $linked, 'en' );
-		$integrated_comment = $this->comment( $integrated, 'de' );
-		$query              = new WP_Comment_Query();
-		$ids                = $query->query(
-			array(
-				'post_type' => array( 'post', 'pwml_integrated' ),
-				'language'  => 'en',
-				'fields'    => 'ids',
-			)
-		);
-
-		self::assertSameSets( array( $linked_comment, $integrated_comment ), $ids );
-		self::assertSame( count( $ids ), count( array_unique( $ids ) ) );
-		self::assertStringNotContainsString( 'pwmlang_comment_posts', $query->request );
-		self::assertSame( 1, substr_count( $query->request, 'JOIN wp_posts ON' ) );
+		$mixed = $this->comment_query( 'en', post_types: array( 'post', 'pwml_integrated' ) );
+		self::assertSameSets( array( $linked_c, $int_c ), $mixed->comments );
+		self::assertSame( count( $mixed->comments ), count( array_unique( $mixed->comments ) ) );
+		self::assertStringNotContainsString( 'pwmlang_comment_posts', $mixed->request );
+		self::assertSame( 1, substr_count( $mixed->request, 'JOIN ' . $wpdb->posts . ' ON' ) );
 	}
 
 	public function test_global_search_and_singular_comment_feeds_apply_mode_aware_visibility(): void {
-		$linked_en     = $this->post( 'post', 'en', 'Needle linked English' );
-		$linked_de     = $this->post( 'post', 'de', 'Needle linked German' );
-		$integrated    = $this->post( 'pwml_integrated', null, 'Needle integrated' );
-		$linked_en_id  = $this->comment( $linked_en, 'en' );
-		$linked_de_id  = $this->comment( $linked_de, 'de' );
-		$integrated_id = $this->comment( $integrated, null );
+		$en_id      = $this->comment( $this->post( 'post', 'en', 'Needle linked English' ), 'en' );
+		$de_id      = $this->comment( $this->post( 'post', 'de', 'Needle linked German' ), 'de' );
+		$integrated = $this->post( 'pwml_integrated', null, 'Needle integrated' );
+		$int_id     = $this->comment( $integrated, null );
 
-		$global     = new WP_Query(
-			array(
-				'feed'         => 'comments-rss2',
-				'withcomments' => 1,
-				'language'     => 'en',
-			)
-		);
-		$global_ids = array_map( 'intval', wp_list_pluck( $global->comments, 'comment_ID' ) );
-		self::assertContains( $linked_en_id, $global_ids );
-		self::assertContains( $integrated_id, $global_ids );
-		self::assertNotContains( $linked_de_id, $global_ids );
+		$global_ids = $this->feed_ids( 'en' );
+		self::assertContains( $en_id, $global_ids );
+		self::assertContains( $int_id, $global_ids );
+		self::assertNotContains( $de_id, $global_ids );
 
-		$search     = new WP_Query(
-			array(
-				'feed'         => 'comments-rss2',
-				'withcomments' => 1,
-				'language'     => 'de',
-				's'            => 'Needle',
-			)
-		);
-		$search_ids = array_map( 'intval', wp_list_pluck( $search->comments, 'comment_ID' ) );
-		self::assertContains( $linked_de_id, $search_ids );
-		self::assertContains( $integrated_id, $search_ids );
-		self::assertNotContains( $linked_en_id, $search_ids );
+		$search_ids = $this->feed_ids( 'de', search: 'Needle' );
+		self::assertContains( $de_id, $search_ids );
+		self::assertContains( $int_id, $search_ids );
+		self::assertNotContains( $en_id, $search_ids );
 
 		foreach ( array( 'en', 'de' ) as $language ) {
-			$singular = new WP_Query(
-				array(
-					'p'            => $integrated,
-					'post_type'    => 'pwml_integrated',
-					'feed'         => 'comments-rss2',
-					'withcomments' => 1,
-					'language'     => $language,
-				)
-			);
-			self::assertContains(
-				$integrated_id,
-				array_map( 'intval', wp_list_pluck( $singular->comments, 'comment_ID' ) )
-			);
+			self::assertContains( $int_id, $this->feed_ids( $language, post_id: $integrated, post_type: 'pwml_integrated' ) );
 		}
 	}
 
-	private function post( string $post_type, ?string $language, string $title = 'Comment post' ): int {
-		$post_id = self::factory()->post->create(
-			array(
-				'post_type'   => $post_type,
-				'post_status' => 'publish',
-				'post_title'  => $title,
-			)
-		);
-		$this->set_post_language( $post_id, $language );
+	private function set_integrated_mode( string $mode ): void {
+		$settings                    = get_option( 'pwmlang_settings', array() );
+		$settings['post_type_modes'] = array( 'post' => 'linked' ) + array( 'pwml_integrated' => $mode );
+		update_option( 'pwmlang_settings', $settings, false );
+	}
 
+	private function post( string $post_type, ?string $language, string $title = 'Comment post' ): int {
+		$post_id = self::factory()->post->create( array( 'post_type' => $post_type ) + array( 'post_status' => 'publish' ) + array( 'post_title' => $title ) );
+		$this->set_post_language( $post_id, $language );
 		return $post_id;
 	}
 
 	private function comment( int $post_id, ?string $language ): int {
 		$comment_id = self::factory()->comment->create( array( 'comment_post_ID' => $post_id ) );
 		$this->set_comment_language( $comment_id, $language );
-
 		return $comment_id;
+	}
+
+	/** @param array<int, string>|null $post_types */
+	private function comment_query( string $language, ?int $post_id = null, bool $ordered = false, ?array $post_types = null ): WP_Comment_Query {
+		$args = array(
+			'language' => $language,
+			'fields'   => 'ids',
+		);
+		if ( null !== $post_id ) {
+			$args['post_id'] = $post_id;
+		}
+		if ( $ordered ) {
+			$args['orderby'] = 'comment_ID';
+			$args['order']   = 'ASC';
+		}
+		if ( null !== $post_types ) {
+			$args['post_type'] = $post_types;
+		}
+		$query = new WP_Comment_Query();
+		$query->query( $args );
+		return $query;
+	}
+
+	/** @return array<int, int> */
+	private function feed_ids( string $language, ?string $search = null, ?int $post_id = null, ?string $post_type = null ): array {
+		$args = array(
+			'feed'         => 'comments-rss2',
+			'withcomments' => 1,
+			'language'     => $language,
+		);
+		if ( null !== $search ) {
+			$args['s'] = $search;
+		}
+		if ( null !== $post_id ) {
+			$args['p']         = $post_id;
+			$args['post_type'] = $post_type;
+		}
+		return array_map( 'intval', wp_list_pluck( ( new WP_Query( $args ) )->comments, 'comment_ID' ) );
 	}
 
 	private function comment_language( int $comment_id ): ?string {
 		global $wpdb;
 
-		$value = $wpdb->get_var(
-			$wpdb->prepare( 'SELECT language FROM %i WHERE comment_ID = %d', $wpdb->comments, $comment_id )
-		);
-
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Direct column verification.
+		$value = $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE comment_ID = %d', $wpdb->comments, $comment_id ) );
 		return is_string( $value ) ? $value : null;
 	}
 }

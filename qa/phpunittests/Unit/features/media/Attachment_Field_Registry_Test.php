@@ -1,6 +1,6 @@
 <?php
 /**
- * Attachment field registry unit tests.
+ * Attachment field registry and synchronization plan unit tests.
  *
  * @package PressWOW\MultiLanguage\Tests
  */
@@ -8,149 +8,123 @@
 declare( strict_types=1 );
 
 use PHPUnit\Framework\TestCase;
-use PressWOW\MultiLanguage\Media\Attachment_Field_Registry;
+use PressWOW\MultiLanguage\Database\Term_Identity_Reader;
+use PressWOW\MultiLanguage\Sync\Field_Registry;
+use PressWOW\MultiLanguage\Sync\Sync_Plan;
 
-/**
- * Locks the safe public attachment field contract.
- */
+require_once dirname( __DIR__, 3 ) . '/Support/language-registry-options.php';
+
 final class Attachment_Field_Registry_Test extends TestCase {
 
-	public function test_defaults_copy_every_field_and_link_structural_state(): void {
-		$registry = new Attachment_Field_Registry(
-			static fn( string $hook, array $fields ): array => $fields
-		);
-
-		self::assertSame(
-			array( 'title', 'caption', 'description', 'alt_text', 'attached_file', 'mime_type', 'metadata', 'original_image', 'backup_sizes', 'parent' ),
-			array_keys( $registry->copy_fields() )
-		);
-		self::assertSame(
-			array( 'attached_file', 'mime_type', 'metadata', 'original_image', 'backup_sizes', 'parent' ),
-			array_keys( $registry->linked_fields() )
-		);
-	}
-
-	public function test_integrations_can_register_explicit_safe_metadata(): void {
-		$registry = new Attachment_Field_Registry(
-			static function ( string $hook, array $fields ): array {
-				if ( 'pwmlang_attachment_fields' === $hook ) {
-					$fields['focus'] = array(
-						'key'      => 'focus',
-						'label'    => 'Focus',
-						'storage'  => 'post_meta',
-						'meta_key' => '_focus',
-						'copy'     => true,
-						'link'     => true,
-						'default'  => 'both',
-					);
-				}
-
-				return $fields;
-			}
-		);
-
-		self::assertArrayHasKey( 'focus', $registry->available() );
-		self::assertArrayHasKey( 'focus', $registry->copy_fields() );
-		self::assertArrayHasKey( 'focus', $registry->linked_fields() );
-	}
-
-	public function test_reserved_or_malformed_integrations_are_rejected(): void {
-		$registry = new Attachment_Field_Registry(
-			static function ( string $hook, array $fields ): array {
-				unset( $hook );
-				$fields['guid']   = array(
-					'key'     => 'guid',
-					'label'   => 'GUID',
-					'storage' => 'post_field',
-					'field'   => 'guid',
-					'copy'    => true,
-					'link'    => true,
-					'default' => 'link',
-				);
-				$fields['unsafe'] = array(
-					'key'      => 'unsafe',
-					'label'    => 'Unsafe',
-					'storage'  => 'post_meta',
-					'meta_key' => '_pwmlang_internal',
-					'copy'     => true,
-				);
-
-				return $fields;
-			}
-		);
-
-		self::assertArrayNotHasKey( 'guid', $registry->available() );
-		self::assertArrayNotHasKey( 'unsafe', $registry->available() );
-	}
-
-	public function test_user_selections_can_make_descriptions_linked_and_file_fields_copy_only(): void {
-		$settings = array(
+	public function test_defaults_and_user_selections_respect_mandatory_physical_links(): void {
+		$selection = static fn( array $copy, array $link ): array => array(
 			'field_selections' => array(
 				'attachment' => array(
 					'attachment' => array(
-						'copy' => array( 'title', 'attached_file' ),
-						'link' => array( 'title' ),
+						'copy' => $copy,
+						'link' => $link,
 					),
 				),
 			),
 		);
-		$registry = new Attachment_Field_Registry( null, $settings );
+		$link_base = array( 'attached_file', 'mime_type', 'metadata', 'original_image', 'backup_sizes' );
 
-		self::assertSame( array( 'title', 'attached_file' ), array_keys( $registry->copy_fields() ) );
-		self::assertSame(
-			array( 'attached_file', 'mime_type', 'metadata', 'original_image', 'backup_sizes', 'title' ),
-			array_keys( $registry->linked_fields() )
-		);
-	}
-
-	public function test_integrations_keep_validator_and_target_mapper_callbacks(): void {
-		$registry = new Attachment_Field_Registry(
-			static function ( string $hook, array $fields ): array {
-				unset( $hook );
-				$fields['owner'] = array(
-					'key'       => 'owner',
-					'label'     => 'Owner',
-					'storage'   => 'post_meta',
-					'meta_key'  => '_external_owner',
-					'copy'      => true,
-					'link'      => true,
-					'default'   => 'both',
-					'validator' => static fn( mixed $value ): bool => is_int( $value ) && 0 < $value,
-					'mapper'    => static fn( mixed $value, int $source, int $target, string $language ): string => implode(
-						':',
-						array( (string) $value, (string) $source, (string) $target, $language )
-					),
-				);
-
-				return $fields;
+		pwmlang_unit_with_settings(
+			array(),
+			function () use ( $link_base ): void {
+				$plan = new Sync_Plan( $this->registry( static fn( string $hook, array $fields ): array => $fields ), pwmlang_unit_settings_repository() );
+				self::assertSame( array( 'title', 'caption', 'description', 'alt_text', ...$link_base, 'parent' ), array_keys( $plan->attachment_selection( 'copy' ) ) );
+				self::assertSame( array( ...$link_base, 'parent' ), array_keys( $plan->attachment_selection( 'link' ) ) );
 			}
 		);
-		$field    = $registry->available()['owner'];
-
-		self::assertTrue( $field->validate_external( 42 ) );
-		self::assertFalse( $field->validate_external( '42' ) );
-		self::assertSame( '42:1:2:fr', $field->map_for_target( 42, 1, 2, 'fr' ) );
-		self::assertArrayHasKey( 'owner', $registry->copy_fields() );
-		self::assertArrayHasKey( 'owner', $registry->linked_fields() );
+		pwmlang_unit_with_settings(
+			$selection( array( 'title', 'attached_file' ), array( 'title' ) ),
+			function () use ( $link_base ): void {
+				$plan = new Sync_Plan( $this->registry(), pwmlang_unit_settings_repository() );
+				self::assertSame( array( 'title', 'attached_file' ), array_keys( $plan->attachment_selection( 'copy' ) ) );
+				self::assertSame( array( ...$link_base, 'title' ), array_keys( $plan->attachment_selection( 'link' ) ) );
+			}
+		);
+		pwmlang_unit_with_settings(
+			$selection( array(), array() ),
+			function (): void {
+				$registry = $this->registry();
+				$plan     = new Sync_Plan( $registry, pwmlang_unit_settings_repository() );
+				self::assertSame( array(), $plan->attachment_selection( 'copy' ) );
+				self::assertSame( $registry->attachment_locked_keys(), array_keys( $plan->attachment_selection( 'link' ) ) );
+			}
+		);
 	}
 
-	public function test_empty_user_selections_still_force_only_mandatory_physical_links(): void {
-		$settings = array(
-			'field_selections' => array(
-				'attachment' => array(
-					'attachment' => array(
-						'copy' => array(),
-						'link' => array(),
-					),
-				),
+	public function test_integrations_accept_safe_fields_with_callbacks_and_reject_reserved_ones(): void {
+		$field = static fn( string $key, string $storage, array $extra ): array => array_merge(
+			array(
+				'key'     => $key,
+				'label'   => ucfirst( $key ),
+				'storage' => $storage,
+				'copy'    => true,
+				'link'    => true,
+				'default' => 'both',
 			),
+			$extra
 		);
-		$registry = new Attachment_Field_Registry( null, $settings );
+		pwmlang_unit_with_settings(
+			array(),
+			function () use ( $field ): void {
+				$registry = $this->registry(
+					static function ( string $hook, array $fields ) use ( $field ): array {
+						if ( 'pwmlang_attachment_fields' !== $hook ) {
+							return $fields;
+						}
+						$fields['focus']  = $field( 'focus', 'post_meta', array( 'meta_key' => '_focus' ) );
+						$fields['owner']  = $field(
+							'owner',
+							'post_meta',
+							array(
+								'meta_key'  => '_external_owner',
+								'validator' => static fn( mixed $value ): bool => is_int( $value ) && 0 < $value,
+								'mapper'    => static fn( mixed $value, int $source, int $target, string $language ): string => "{$value}:{$source}:{$target}:{$language}",
+							)
+						);
+						$fields['guid']   = $field(
+							'guid',
+							'post_field',
+							array(
+								'field'   => 'guid',
+								'default' => 'link',
+							)
+						);
+						$fields['unsafe'] = $field(
+							'unsafe',
+							'post_meta',
+							array(
+								'meta_key' => '_pwmlang_internal',
+								'link'     => false,
+							)
+						);
+						return $fields;
+					}
+				);
+				$plan     = new Sync_Plan( $registry, pwmlang_unit_settings_repository() );
+				$fields   = $registry->attachment_fields();
 
-		self::assertSame( array(), $registry->copy_fields() );
-		self::assertSame(
-			array( 'attached_file', 'mime_type', 'metadata', 'original_image', 'backup_sizes' ),
-			array_keys( $registry->linked_fields() )
+				self::assertArrayHasKey( 'focus', $fields );
+				self::assertArrayHasKey( 'focus', $plan->attachment_selection( 'copy' ) );
+				self::assertArrayHasKey( 'focus', $plan->attachment_selection( 'link' ) );
+				self::assertArrayNotHasKey( 'guid', $fields );
+				self::assertArrayNotHasKey( 'unsafe', $fields );
+				self::assertTrue( $fields['owner']->validate_external( 42 ) );
+				self::assertFalse( $fields['owner']->validate_external( '42' ) );
+				self::assertSame( '42:1:2:fr', $fields['owner']->map_for_target( 42, 1, 2, 'fr' ) );
+				self::assertArrayHasKey( 'owner', $plan->attachment_selection( 'copy' ) );
+				self::assertArrayHasKey( 'owner', $plan->attachment_selection( 'link' ) );
+			}
 		);
+	}
+
+	private function registry( ?callable $filter = null ): Field_Registry {
+		global $wpdb;
+		$database = $wpdb instanceof wpdb ? $wpdb : new wpdb();
+		return new Field_Registry( $database, new Term_Identity_Reader( $database ), filter: $filter );
 	}
 }

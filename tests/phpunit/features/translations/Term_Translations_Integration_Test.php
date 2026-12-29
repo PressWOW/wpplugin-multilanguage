@@ -7,505 +7,282 @@
 
 declare( strict_types=1 );
 
+use PressWOW\MultiLanguage\Database\After_Commit_Publications;
 use PressWOW\MultiLanguage\Database\Cache_Versions;
-use PressWOW\MultiLanguage\Database\Schema;
 use PressWOW\MultiLanguage\Database\Term_Translation_Repository;
-use PressWOW\MultiLanguage\Languages\Flag_Registry;
-use PressWOW\MultiLanguage\Languages\Language_Validator;
 use PressWOW\MultiLanguage\Translations\Term_Translations;
 use PressWOW\MultiLanguage\Translations\Translation_Conflict;
 
-/**
- * Verifies taxonomy-bound term translation behavior.
- */
-final class Term_Translations_Integration_Test extends WP_UnitTestCase {
+/** Verifies taxonomy-bound term translation behavior. */
+final class Term_Translations_Integration_Test extends Integration_Test_Case {
+
+	use After_Commit_Assertion_Trait;
 
 	private Test_Language_Runtime $languages;
-
 	private Term_Translation_Repository $repository;
-
 	private Term_Translations $translations;
 
 	public function set_up(): void {
 		global $wpdb;
-
 		parent::set_up();
-		delete_option( Test_Language_Runtime::OPTION );
-		wp_cache_flush_group( Test_Language_Runtime::CACHE_GROUP );
-		delete_option( Schema::VERSION_OPTION );
-		pwmlang_activate();
 		$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_term_translations" );
-
-		$this->languages = Test_Service_Factory::languages();
-		foreach ( array( 'de', 'en', 'fr' ) as $position => $code ) {
-			$this->languages->add(
-				array(
-					'code'        => $code,
-					'locale'      => $code . '_CH',
-					'name'        => strtoupper( $code ),
-					'native_name' => strtoupper( $code ),
-					'direction'   => 'ltr',
-					'position'    => $position,
-					'active'      => true,
-					'flag'        => $code,
-				)
-			);
-		}
+		$this->seed_languages( array( 'de', 'en', 'fr' ), 'de' );
+		$this->languages    = Test_Service_Factory::languages();
 		$this->repository   = Explicit_Dependency_Test_Factory::terms( $wpdb );
-		$this->translations = Translation_Service_Test_Factory::terms( $this->repository, $this->languages->catalog, $this->languages->availability, new Cache_Versions(), $wpdb );
+		$this->translations = $this->fresh_service();
 		$this->translations->register_hooks();
 	}
 
 	public function tear_down(): void {
-		global $wpdb;
-
-		try {
-			remove_action(
-				'delete_term',
-				array( $this->translations, 'delete_term' )
-			);
-			parent::tear_down();
-		} finally {
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-		}
+		remove_action( 'delete_term', array( $this->translations, 'delete_term' ) );
+		parent::tear_down();
 	}
 
 	public function test_any_member_lookup_prefetches_a_taxonomy_bound_group(): void {
-		global $wpdb;
+		list( $de_id, $de_tt ) = $this->create_term();
+		list( $en_id, $en_tt ) = $this->create_term();
+		$this->translations->attach( $de_tt, $de_id, 'category', 'de' );
+		$this->translations->attach( $en_tt, $en_id, 'category', 'en', $de_tt );
+		$fresh                   = $this->fresh_service();
+		list( $maps, $queries )  = $this->count_table_queries( static fn(): array => array( $fresh->get_map( $en_tt ), $fresh->get_map( $de_tt ) ) );
+		list( $en_map, $de_map ) = $maps;
 
-		$de    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$en    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$de_tt = $this->term_taxonomy_id( $de->term_id, 'category' );
-		$en_tt = $this->term_taxonomy_id( $en->term_id, 'category' );
-		$this->translations->attach( $de_tt, $de->term_id, 'category', 'de' );
-		$this->translations->attach( $en_tt, $en->term_id, 'category', 'en', $de_tt );
-		$fresh = Translation_Service_Test_Factory::terms( $this->repository, $this->languages->catalog, $this->languages->availability, new Cache_Versions(), $wpdb );
-
-		$queries = array();
-		$watcher = static function ( string $query ) use ( &$queries, $wpdb ): string {
-			if ( str_contains( $query, $wpdb->prefix . 'pwmlang_term_translations' ) ) {
-				$queries[] = $query;
-			}
-
-			return $query;
-		};
-		add_filter( 'query', $watcher );
-		try {
-			$from_en = $fresh->get_map( $en_tt );
-			$from_de = $fresh->get_map( $de_tt );
-		} finally {
-			remove_filter( 'query', $watcher );
-		}
-
-		self::assertSame(
-			array(
-				'de' => $de_tt,
-				'en' => $en_tt,
-			),
-			$from_en->translations()
-		);
-		self::assertSame( 'category', $from_en->taxonomy() );
-		self::assertSame( $from_en, $from_de );
+		self::assertSame( array_combine( array( 'de', 'en' ), array( $de_tt, $en_tt ) ), $en_map->translations() );
+		self::assertSame( 'category', $en_map->taxonomy() );
+		self::assertSame( $en_map, $de_map );
 		self::assertCount( 2, $queries );
 	}
 
 	public function test_cross_taxonomy_attach_and_replace_are_rejected_without_source_mutation(): void {
-		$category    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$tag         = self::factory()->term->create_and_get( array( 'taxonomy' => 'post_tag' ) );
-		$category_tt = $this->term_taxonomy_id( $category->term_id, 'category' );
-		$tag_tt      = $this->term_taxonomy_id( $tag->term_id, 'post_tag' );
-		$this->translations->attach( $category_tt, $category->term_id, 'category', 'de' );
+		list( $cat_id, $cat_tt ) = $this->create_term( 'category' );
+		list( $tag_id, $tag_tt ) = $this->create_term( 'post_tag' );
+		$this->translations->attach( $cat_tt, $cat_id, 'category', 'de' );
 
-		try {
-			$this->translations->attach( $tag_tt, $tag->term_id, 'post_tag', 'en', $category_tt );
-			self::fail( 'A group accepted a member from another taxonomy.' );
-		} catch ( Translation_Conflict $error ) {
-			self::assertNotSame( '', $error->getMessage() );
-		}
-
+		self::assert_conflict( fn() => $this->translations->attach( $tag_tt, $tag_id, 'post_tag', 'en', $cat_tt ) );
 		self::assertNull( $this->repository->find_by_object( $tag_tt ) );
-		self::assertSame( 'de', $this->repository->find_by_object( $category_tt )['language'] );
+		self::assertSame( 'de', $this->repository->find_by_object( $cat_tt )['language'] );
 	}
 
 	public function test_unlink_relink_confirmed_replace_and_delete_cleanup_preserve_terms(): void {
-		$de          = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$old_en      = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$replacement = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$de_tt       = $this->term_taxonomy_id( $de->term_id, 'category' );
-		$old_en_tt   = $this->term_taxonomy_id( $old_en->term_id, 'category' );
-		$replace_tt  = $this->term_taxonomy_id( $replacement->term_id, 'category' );
+		list( $de_id, $de_tt )           = $this->create_term();
+		list( $old_en_id, $old_en_tt )   = $this->create_term();
+		list( $replace_id, $replace_tt ) = $this->create_term();
+		$group                           = $this->translations->attach( $de_tt, $de_id, 'category', 'de' )->group_id();
+		$this->translations->attach( $old_en_tt, $old_en_id, 'category', 'en', $de_tt );
+		$this->translations->attach( $replace_tt, $replace_id, 'category', 'fr' );
 
-		$group = $this->translations->attach( $de_tt, $de->term_id, 'category', 'de' )->group_id();
-		$this->translations->attach( $old_en_tt, $old_en->term_id, 'category', 'en', $de_tt );
-		$this->translations->attach( $replace_tt, $replacement->term_id, 'category', 'fr' );
-
-		try {
-			$this->translations->replace( $de_tt, $replace_tt, $replacement->term_id, 'category', 'en' );
-			self::fail( 'Occupied replacement did not require confirmation.' );
-		} catch ( Translation_Conflict $error ) {
-			self::assertTrue( $error->requires_confirmation() );
-		}
-
-		$map = $this->translations->replace(
-			$de_tt,
-			$replace_tt,
-			$replacement->term_id,
-			'category',
-			'en',
-			true
-		);
+		self::assert_conflict( fn() => $this->translations->replace( $de_tt, $replace_tt, $replace_id, 'category', 'en' ), true );
+		$map = $this->translations->replace( $de_tt, $replace_tt, $replace_id, 'category', 'en', true );
 		self::assertSame( $group, $map->group_id() );
-		self::assertSame(
-			array(
-				'de' => $de_tt,
-				'en' => $replace_tt,
-			),
-			$map->translations()
-		);
-		self::assertNotNull( get_term( $old_en->term_id, 'category' ) );
+		self::assertSame( array_combine( array( 'de', 'en' ), array( $de_tt, $replace_tt ) ), $map->translations() );
+		self::assertNotNull( get_term( $old_en_id, 'category' ) );
 
 		$this->translations->unlink( $de_tt );
-		$new_group = $this->translations->attach( $de_tt, $de->term_id, 'category', 'de' )->group_id();
-		self::assertNotSame( $group, $new_group );
+		self::assertNotSame( $group, $this->translations->attach( $de_tt, $de_id, 'category', 'de' )->group_id() );
 
-		$membership_existed_during_core_delete = false;
-		$delete_observer                       = function (
-			int $term_id,
-			int $term_taxonomy_id
-		) use (
-			$replacement,
-			$replace_tt,
-			&$membership_existed_during_core_delete
-		): void {
-			if ( $replacement->term_id === $term_id && $replace_tt === $term_taxonomy_id ) {
-				$membership_existed_during_core_delete = null !== $this->repository->find_by_object( $replace_tt );
+		$existed_during_delete = false;
+		$delete_observer       = function ( int $term_id, int $tt_id ) use ( $replace_id, $replace_tt, &$existed_during_delete ): void {
+			if ( $replace_id === $term_id && $replace_tt === $tt_id ) {
+				$existed_during_delete = null !== $this->repository->find_by_object( $replace_tt );
 			}
 		};
 		add_action( 'delete_term', $delete_observer, 9, 2 );
 		try {
-			wp_delete_term( $replacement->term_id, 'category' );
+			wp_delete_term( $replace_id, 'category' );
 		} finally {
 			remove_action( 'delete_term', $delete_observer, 9 );
 		}
-
-		self::assertTrue( $membership_existed_during_core_delete );
+		self::assertTrue( $existed_during_delete );
 		self::assertNull( $this->repository->find_by_object( $replace_tt ) );
-		self::assertTrue( $this->repository->find_group( $group ) === array() );
+		self::assertSame( array(), $this->repository->find_group( $group ) );
 	}
 
 	public function test_term_lifecycle_order_language_change_and_rollback_are_post_commit(): void {
-		global $wpdb;
+		list( $de_id, $de_tt )           = $this->create_term();
+		list( $old_en_id, $old_en_tt )   = $this->create_term();
+		list( $replace_id, $replace_tt ) = $this->create_term();
+		$hooks                           = array( 'pwmlang_translation_linked', 'pwmlang_translation_unlinked', 'pwmlang_language_changed' );
 
-		$de                  = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$old_en              = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$replacement         = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$de_tt               = $this->term_taxonomy_id( $de->term_id, 'category' );
-		$old_en_tt           = $this->term_taxonomy_id( $old_en->term_id, 'category' );
-		$replace_tt          = $this->term_taxonomy_id( $replacement->term_id, 'category' );
-		$events              = array();
-		$membership_listener = static function (
-			string $object_kind,
-			string $group_id,
-			int $object_id,
-			string $language,
-			string $taxonomy
-		) use ( &$events ): void {
-			$events[] = array( current_action(), $object_kind, $group_id, $object_id, $language, $taxonomy );
-		};
-		$language_listener   = static function (
-			string $object_kind,
-			int $object_id,
-			string $old_code,
-			string $new_code,
-			string $taxonomy
-		) use ( &$events ): void {
-			$events[] = array( current_action(), $object_kind, $object_id, $old_code, $new_code, $taxonomy );
-		};
-		add_action( 'pwmlang_translation_linked', $membership_listener, 10, 5 );
-		add_action( 'pwmlang_translation_unlinked', $membership_listener, 10, 5 );
-		add_action( 'pwmlang_language_changed', $language_listener, 10, 5 );
+		$this->with_committed_cleanup(
+			array( $de_id, $old_en_id, $replace_id ),
+			function () use ( $de_id, $de_tt, $old_en_id, $old_en_tt, $replace_id, $replace_tt, $hooks ): void {
+				$commit_events = fn( array $expected ) => $this->assert_actions( $expected, $hooks, fn() => $this->commit_and_flush() );
+				$group         = $this->translations->attach( $de_tt, $de_id, 'category', 'de' )->group_id();
+				$this->translations->attach( $old_en_tt, $old_en_id, 'category', 'en', $de_tt );
+				$old_group = $this->translations->attach( $replace_tt, $replace_id, 'category', 'fr' )->group_id();
+				$commit_events(
+					array(
+						self::event( 'pwmlang_translation_linked', 'term', $group, $de_id, 'de', 'category' ),
+						self::event( 'pwmlang_translation_linked', 'term', $group, $old_en_id, 'en', 'category' ),
+						self::event( 'pwmlang_translation_linked', 'term', $old_group, $replace_id, 'fr', 'category' ),
+					)
+				);
 
-		try {
-			$group = $this->translations->attach( $de_tt, $de->term_id, 'category', 'de' )->group_id();
-			$this->translations->attach( $old_en_tt, $old_en->term_id, 'category', 'en', $de_tt );
-			$old_group = $this->translations->attach(
-				$replace_tt,
-				$replacement->term_id,
-				'category',
-				'fr'
-			)->group_id();
-			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			self::assertSame(
-				array(
-					array( 'pwmlang_translation_linked', 'term', $group, $de->term_id, 'de', 'category' ),
-					array( 'pwmlang_translation_linked', 'term', $group, $old_en->term_id, 'en', 'category' ),
-					array( 'pwmlang_translation_linked', 'term', $old_group, $replacement->term_id, 'fr', 'category' ),
-				),
-				$events
-			);
-			$events = array();
+				$this->translations->replace( $de_tt, $replace_tt, $replace_id, 'category', 'en', true );
+				$commit_events(
+					array(
+						self::event( 'pwmlang_translation_unlinked', 'term', $group, $old_en_id, 'en', 'category' ),
+						self::event( 'pwmlang_translation_unlinked', 'term', $old_group, $replace_id, 'fr', 'category' ),
+						self::event( 'pwmlang_translation_linked', 'term', $group, $replace_id, 'en', 'category' ),
+					)
+				);
 
-			$this->translations->replace(
-				$de_tt,
-				$replace_tt,
-				$replacement->term_id,
-				'category',
-				'en',
-				true
-			);
-			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			self::assertSame(
-				array(
-					array( 'pwmlang_translation_unlinked', 'term', $group, $old_en->term_id, 'en', 'category' ),
-					array( 'pwmlang_translation_unlinked', 'term', $old_group, $replacement->term_id, 'fr', 'category' ),
-					array( 'pwmlang_translation_linked', 'term', $group, $replacement->term_id, 'en', 'category' ),
-				),
-				$events
-			);
-
-			$events = array();
-			$wpdb->query( 'START TRANSACTION' );
-			$this->translations->change_language( $de_tt, 'fr' );
-			$wpdb->query( 'ROLLBACK' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-			self::assertSame( array(), $events );
-
-			$wpdb->query( 'START TRANSACTION' );
-			$this->translations->change_language( $de_tt, 'fr' );
-			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			self::assertSame(
-				array( array( 'pwmlang_language_changed', 'term', $de->term_id, 'de', 'fr', 'category' ) ),
-				$events
-			);
-
-			$events = array();
-			$wpdb->query( 'START TRANSACTION' );
-			$this->translations->unlink( $de_tt );
-			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			self::assertSame(
-				array( array( 'pwmlang_translation_unlinked', 'term', $group, $de->term_id, 'fr', 'category' ) ),
-				$events
-			);
-		} finally {
-			remove_action( 'pwmlang_translation_linked', $membership_listener, 10 );
-			remove_action( 'pwmlang_translation_unlinked', $membership_listener, 10 );
-			remove_action( 'pwmlang_language_changed', $language_listener, 10 );
-			foreach ( array( $de, $old_en, $replacement ) as $term ) {
-				wp_delete_term( $term->term_id, 'category' );
+				$this->assert_actions( array(), $hooks, fn() => $this->in_tx( fn() => $this->translations->change_language( $de_tt, 'fr' ) ) );
+				$this->assert_actions( array( self::event( 'pwmlang_language_changed', 'term', $de_id, 'de', 'fr', 'category' ) ), $hooks, fn() => $this->in_tx( fn() => $this->translations->change_language( $de_tt, 'fr' ), true ) );
+				$this->assert_actions( array( self::event( 'pwmlang_translation_unlinked', 'term', $group, $de_id, 'fr', 'category' ) ), $hooks, fn() => $this->in_tx( fn() => $this->translations->unlink( $de_tt ), true ) );
 			}
-			delete_option( Test_Language_Runtime::OPTION );
-			wp_cache_flush_group( Test_Language_Runtime::CACHE_GROUP );
-			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			$wpdb->query( 'START TRANSACTION' );
-		}
+		);
 	}
 
 	public function test_outer_rollback_cannot_leave_transaction_visible_term_maps_cached(): void {
-		global $wpdb;
+		list( $de_id, $de_tt )             = $this->create_term();
+		list( $en_id, $en_tt )             = $this->create_term();
+		list( $replace_id, $replace_tt )   = $this->create_term();
+		list( $attached_id, $attached_tt ) = $this->create_term();
 
-		$de          = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$en          = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$replacement = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$attached    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$de_tt       = $this->term_taxonomy_id( $de->term_id, 'category' );
-		$en_tt       = $this->term_taxonomy_id( $en->term_id, 'category' );
-		$replace_tt  = $this->term_taxonomy_id( $replacement->term_id, 'category' );
-		$attached_tt = $this->term_taxonomy_id( $attached->term_id, 'category' );
-
-		try {
-			$this->translations->attach( $de_tt, $de->term_id, 'category', 'de' );
-			$this->translations->attach( $en_tt, $en->term_id, 'category', 'en', $de_tt );
-			$this->translations->attach( $replace_tt, $replacement->term_id, 'category', 'fr' );
-			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-
-			$observed = array();
-
-			$service = Translation_Service_Test_Factory::terms( $this->repository, $this->languages->catalog, $this->languages->availability, new Cache_Versions(), $wpdb );
-			$wpdb->query( 'START TRANSACTION' );
-			$service->attach( $attached_tt, $attached->term_id, 'category', 'fr', $de_tt );
-			$wpdb->query( 'ROLLBACK' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-			$observed['attach'] = $service->get_map( $de_tt )->translations();
-
-			$service = Translation_Service_Test_Factory::terms( $this->repository, $this->languages->catalog, $this->languages->availability, new Cache_Versions(), $wpdb );
-			$wpdb->query( 'START TRANSACTION' );
-			$service->replace( $de_tt, $replace_tt, $replacement->term_id, 'category', 'en', true );
-			$wpdb->query( 'ROLLBACK' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-			$observed['replace'] = $service->get_map( $replace_tt )->translations();
-
-			$service = Translation_Service_Test_Factory::terms( $this->repository, $this->languages->catalog, $this->languages->availability, new Cache_Versions(), $wpdb );
-			$wpdb->query( 'START TRANSACTION' );
-			$service->unlink( $en_tt );
-			$wpdb->query( 'ROLLBACK' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-			$observed['unlink'] = $service->get_map( $de_tt )->translations();
-
-			$service = Translation_Service_Test_Factory::terms( $this->repository, $this->languages->catalog, $this->languages->availability, new Cache_Versions(), $wpdb );
-			$wpdb->query( 'START TRANSACTION' );
-			$service->change_language( $en_tt, 'fr' );
-			$wpdb->query( 'ROLLBACK' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-			$observed['change'] = $service->get_map( $en_tt )->translations();
-
-			self::assertSame(
-				array(
-					'attach'  => array( 'de' => $de_tt, 'en' => $en_tt ),
-					'replace' => array( 'fr' => $replace_tt ),
-					'unlink'  => array( 'de' => $de_tt, 'en' => $en_tt ),
-					'change'  => array( 'de' => $de_tt, 'en' => $en_tt ),
-				),
-				$observed
-			);
-		} finally {
-			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			foreach ( array( $de, $en, $replacement, $attached ) as $term ) {
-				wp_delete_term( $term->term_id, 'category' );
+		$this->with_committed_cleanup(
+			array( $de_id, $en_id, $replace_id, $attached_id ),
+			function () use ( $de_id, $de_tt, $en_id, $en_tt, $replace_id, $replace_tt, $attached_id, $attached_tt ): void {
+				$this->translations->attach( $de_tt, $de_id, 'category', 'de' );
+				$this->translations->attach( $en_tt, $en_id, 'category', 'en', $de_tt );
+				$this->translations->attach( $replace_tt, $replace_id, 'category', 'fr' );
+				$this->commit_and_flush();
+				$pair  = array_combine( array( 'de', 'en' ), array( $de_tt, $en_tt ) );
+				$cases = array(
+					array( static fn( Term_Translations $s ) => $s->attach( $attached_tt, $attached_id, 'category', 'fr', $de_tt ), $de_tt, $pair ),
+					array( static fn( Term_Translations $s ) => $s->replace( $de_tt, $replace_tt, $replace_id, 'category', 'en', true ), $replace_tt, array( 'fr' => $replace_tt ) ),
+					array( static fn( Term_Translations $s ) => $s->unlink( $en_tt ), $de_tt, $pair ),
+					array( static fn( Term_Translations $s ) => $s->change_language( $en_tt, 'fr' ), $en_tt, $pair ),
+				);
+				foreach ( $cases as list( $mutation, $probe_tt, $expected ) ) {
+					$service = $this->fresh_service();
+					$this->in_tx( static fn() => $mutation( $service ) );
+					self::assertSame( $expected, $service->get_map( $probe_tt )->translations() );
+				}
 			}
-			delete_option( Test_Language_Runtime::OPTION );
-			wp_cache_flush_group( Test_Language_Runtime::CACHE_GROUP );
-			$wpdb->query( 'START TRANSACTION' );
-		}
+		);
 	}
 
 	public function test_term_group_creation_retries_uuid_collision_through_service(): void {
 		global $wpdb;
-
-		$first_uuid  = '90000000-0000-4000-8000-000000000001';
-		$second_uuid = '90000000-0000-4000-8000-000000000002';
-		$first       = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$second      = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$first_tt    = $this->term_taxonomy_id( $first->term_id, 'category' );
-		$second_tt   = $this->term_taxonomy_id( $second->term_id, 'category' );
-		( Explicit_Dependency_Test_Factory::terms( $wpdb, static fn(): string => $first_uuid ) )
-			->insert_member( $first_tt, $first->term_id, 'category', 'de' );
-		$candidates = array( $first_uuid, $second_uuid );
-		$repository = Explicit_Dependency_Test_Factory::terms(
-			$wpdb,
-			static function () use ( &$candidates ): string {
-				return (string) array_shift( $candidates );
-			}
-		);
-		$service    = Translation_Service_Test_Factory::terms( $repository, $this->languages->catalog, $this->languages->availability, new Cache_Versions(), $wpdb );
-
-		self::assertSame(
-			$second_uuid,
-			$service->attach( $second_tt, $second->term_id, 'category', 'en' )->group_id()
-		);
+		$first_uuid               = '90000000-0000-4000-8000-000000000001';
+		$second_uuid              = '90000000-0000-4000-8000-000000000002';
+		list( $first_id, $first ) = $this->create_term();
+		list( $sec_id, $second )  = $this->create_term();
+		$candidates               = array( $first_uuid, $second_uuid );
+		( Explicit_Dependency_Test_Factory::terms( $wpdb, static fn(): string => $first_uuid ) )->insert_member( $first, $first_id, 'category', 'de' );
+		$next_uuid = static function () use ( &$candidates ): string {
+			return (string) array_shift( $candidates );
+		};
+		$service   = $this->fresh_service( Explicit_Dependency_Test_Factory::terms( $wpdb, $next_uuid ) );
+		self::assertSame( $second_uuid, $service->attach( $second, $sec_id, 'category', 'en' )->group_id() );
 	}
 
 	public function test_permanent_delete_repairs_an_orphan_membership_with_a_null_core_language(): void {
-		global $wpdb;
-
-		$term  = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$tt_id = $this->term_taxonomy_id( $term->term_id, 'category' );
-		$table = $wpdb->prefix . 'pwmlang_term_translations';
-		$wpdb->insert(
-			$table,
-			array(
-				'group_id'         => '80000000-0000-4000-8000-000000000002',
-				'term_taxonomy_id' => $tt_id,
-				'term_id'          => $term->term_id,
-				'taxonomy'         => 'category',
-				'language'         => 'de',
-				'created_at'       => current_time( 'mysql', true ),
-			)
-		);
-		self::assertNull( get_term( $term->term_id, 'category' )->language );
-
-		wp_delete_term( $term->term_id, 'category' );
-
+		list( $term_id, $tt_id ) = $this->create_term();
+		$this->insert_raw_row( '80000000-0000-4000-8000-000000000002', $term_id, $tt_id, 'de' );
+		self::assertNull( get_term( $term_id, 'category' )->language );
+		wp_delete_term( $term_id, 'category' );
 		self::assertNull( $this->repository->find_by_object( $tt_id ) );
 	}
 
-	/**
-	 * Return one taxonomy row ID.
-	 */
-	private function term_taxonomy_id( int $term_id, string $taxonomy ): int {
+	public function test_empty_term_translation_map_is_negatively_cached_and_invalidated_across_peers_and_flush(): void {
 		global $wpdb;
+		list( $unlinked_id, $unlinked_tt ) = $this->create_term();
+		list( $first_id, $first_tt )       = $this->create_term();
+		list( $second_id, $second_tt )     = $this->create_term();
 
-		return (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT term_taxonomy_id FROM {$wpdb->term_taxonomy} WHERE term_id = %d AND taxonomy = %s",
-				$term_id,
-				$taxonomy
-			)
-		);
-	}
+		list( $first_map, $first_queries ) = $this->count_table_queries( fn(): array => $this->translations->get_map( $unlinked_tt )->translations() );
+		self::assertSame( array(), $first_map );
+		self::assertCount( 1, $first_queries );
 
-	public function test_empty_term_translation_map_is_negatively_cached_and_invalidated_on_attach(): void {
-		global $wpdb;
+		list( $cached_maps, $cached_queries ) = $this->count_table_queries( fn(): array => array( $this->translations->get_map( $unlinked_tt )->translations(), $this->translations->get_map( $unlinked_tt )->translations() ) );
+		self::assertSame( array( array(), array() ), $cached_maps );
+		self::assertCount( 0, $cached_queries );
+		$this->translations->attach( $unlinked_tt, $unlinked_id, 'category', 'de' );
+		self::assertSame( array( 'de' => $unlinked_tt ), $this->translations->get_map( $unlinked_tt )->translations() );
 
-		$term  = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		self::assertInstanceOf( WP_Term::class, $term );
-		$tt_id               = $this->term_taxonomy_id( $term->term_id, 'category' );
-		$translation_queries = 0;
-		$watcher             = static function ( string $query ) use ( &$translation_queries, $wpdb ): string {
-			if ( str_contains( $query, $wpdb->prefix . 'pwmlang_term_translations' ) ) {
-				++$translation_queries;
-			}
-
-			return $query;
-		};
-
-		add_filter( 'query', $watcher );
-		try {
-			self::assertSame( array(), $this->translations->get_map( $tt_id )->translations() );
-			self::assertSame( 1, $translation_queries );
-
-			self::assertSame( array(), $this->translations->get_map( $tt_id )->translations() );
-			self::assertSame( array(), $this->translations->get_map( $tt_id )->translations() );
-			self::assertSame( 1, $translation_queries );
-		} finally {
-			remove_filter( 'query', $watcher );
-		}
-
-		$this->translations->attach( $tt_id, $term->term_id, 'category', 'de' );
-		self::assertSame( array( 'de' => $tt_id ), $this->translations->get_map( $tt_id )->translations() );
-	}
-
-	public function test_empty_term_map_cache_invalidates_across_peers_in_transaction_and_on_group_flush(): void {
-		global $wpdb;
-
-		$first  = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$second = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		self::assertInstanceOf( WP_Term::class, $first );
-		self::assertInstanceOf( WP_Term::class, $second );
-		$first_tt  = $this->term_taxonomy_id( $first->term_id, 'category' );
-		$second_tt = $this->term_taxonomy_id( $second->term_id, 'category' );
-		$peer      = Translation_Service_Test_Factory::terms(
-			Explicit_Dependency_Test_Factory::terms( $wpdb ),
-			$this->languages->catalog,
-			$this->languages->availability,
-			new Cache_Versions(),
-			$wpdb
-		);
-
+		$peer = $this->fresh_service( Explicit_Dependency_Test_Factory::terms( $wpdb ) );
 		self::assertSame( array(), $peer->get_map( $first_tt )->translations() );
-		$this->translations->attach( $first_tt, $first->term_id, 'category', 'de' );
+		$this->translations->attach( $first_tt, $first_id, 'category', 'de' );
 		self::assertSame( array( 'de' => $first_tt ), $peer->get_map( $first_tt )->translations() );
 
 		self::assertSame( array(), $peer->get_map( $second_tt )->translations() );
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_term_translations',
-			array(
-				'group_id'         => '80000000-0000-4000-8000-000000000098',
-				'term_taxonomy_id' => $second_tt,
-				'term_id'          => $second->term_id,
-				'taxonomy'         => 'category',
-				'language'         => 'en',
-				'created_at'       => current_time( 'mysql', true ),
-			),
-			array( '%s', '%d', '%d', '%s', '%s', '%s' )
-		);
+		$this->insert_raw_row( '80000000-0000-4000-8000-000000000098', $second_id, $second_tt, 'en' );
 		wp_cache_flush_group( 'pwmlang_database' );
 		self::assertSame( array( 'en' => $second_tt ), $peer->get_map( $second_tt )->translations() );
+	}
+
+	private function create_term( string $taxonomy = 'category' ): array {
+		$term = self::factory()->term->create_and_get( array( 'taxonomy' => $taxonomy ) );
+		self::assertInstanceOf( WP_Term::class, $term );
+		return array( $term->term_id, $this->term_taxonomy_id( $term->term_id, $taxonomy ) );
+	}
+
+	private function fresh_service( ?Term_Translation_Repository $repository = null ): Term_Translations {
+		global $wpdb;
+		return Translation_Service_Test_Factory::terms( $repository ?? $this->repository, $this->languages->catalog, $this->languages->availability, new Cache_Versions(), $wpdb );
+	}
+
+	private function commit_and_flush(): void {
+		global $wpdb;
+		$wpdb->query( 'COMMIT' );
+		After_Commit_Publications::flush_deferred( $wpdb );
+	}
+
+	private function in_tx( callable $callback, bool $commit = false ): void {
+		global $wpdb;
+		$wpdb->query( 'START TRANSACTION' );
+		$callback();
+		if ( $commit ) {
+			$this->commit_and_flush();
+			return;
+		}
+		$wpdb->query( 'ROLLBACK' );
+		After_Commit_Publications::discard_deferred( $wpdb );
+	}
+
+	private function with_committed_cleanup( array $term_ids, callable $callback, string $taxonomy = 'category' ): void {
+		global $wpdb;
+		try {
+			$callback();
+		} finally {
+			array_map( static fn( int $id ) => wp_delete_term( $id, $taxonomy ), $term_ids );
+			$this->commit_and_flush();
+			$wpdb->query( 'START TRANSACTION' );
+		}
+	}
+
+	private function count_table_queries( callable $callback ): array {
+		global $wpdb;
+		$table    = $wpdb->prefix . 'pwmlang_term_translations';
+		$measured = $this->count_queries( $callback );
+		return array( $measured['result'], array_values( array_filter( $measured['queries'], static fn( string $q ): bool => str_contains( $q, $table ) ) ) );
+	}
+
+	private function insert_raw_row( string $group_id, int $term_id, int $term_taxonomy_id, string $language, string $taxonomy = 'category' ): void {
+		global $wpdb;
+		$created_at = current_time( 'mysql', true );
+		$wpdb->insert( $wpdb->prefix . 'pwmlang_term_translations', compact( 'group_id', 'term_taxonomy_id', 'term_id', 'taxonomy', 'language', 'created_at' ), array( '%s', '%d', '%d', '%s', '%s', '%s' ) );
+	}
+
+	private function assert_actions( array $expected, array $hooks, callable $callback, string $message = '' ): void {
+		self::assertSame( $expected, $this->record_actions( $hooks, $callback ), $message );
+	}
+
+	private static function event( string $hook, mixed ...$args ): array {
+		return compact( 'hook', 'args' );
+	}
+
+	private static function assert_conflict( callable $operation, ?bool $requires_confirmation = null ): void {
+		try {
+			$operation();
+			self::fail( 'Expected Translation_Conflict.' );
+		} catch ( Translation_Conflict $error ) {
+			self::assertNotSame( '', $error->getMessage() );
+			if ( null !== $requires_confirmation ) {
+				self::assertSame( $requires_confirmation, $error->requires_confirmation() );
+			}
+		}
 	}
 }

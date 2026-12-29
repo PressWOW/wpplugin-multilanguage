@@ -1,23 +1,17 @@
 <?php
-/**
- * Capability policy for language-wide editing contexts.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\Content;
 
+use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
 use WP_Post_Type;
 use WP_Taxonomy;
 
-/**
- * Accepts users who can edit at least one enabled multilingual content type.
- */
 final class Content_Editor_Access {
 
-	public function __construct( private \PressWOW\MultiLanguage\Modes\Content_Mode_Registry $types ) {}
+	public function __construct( private Content_Mode_Registry $types ) {}
 
 	public function allowed(): bool {
 		if ( ! is_user_logged_in() ) {
@@ -35,7 +29,6 @@ final class Content_Editor_Access {
 				return true;
 			}
 		}
-
 		return false;
 	}
 }

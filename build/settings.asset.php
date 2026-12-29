@@ -1,6 +1,7 @@
 <?php return array(
 	'dependencies' => array(
-		'wp-api-fetch'
+		'wp-api-fetch',
+		'wp-i18n'
 	),
-	'version' => '10cf5169da18cce5a8cf'
+	'version' => 'da65de8100db9116be77'
 );

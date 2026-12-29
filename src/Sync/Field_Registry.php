@@ -1,9 +1,5 @@
 <?php
-/**
- * Explicit synchronization field registry.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
@@ -11,508 +7,266 @@ namespace PressWOW\MultiLanguage\Sync;
 
 use Closure;
 use PressWOW\MultiLanguage\Database\Term_Identity_Reader;
+use PressWOW\MultiLanguage\Sync\Adapters\Meta_Adapter;
 use PressWOW\MultiLanguage\Sync\Adapters\Post_Field_Adapter;
-use PressWOW\MultiLanguage\Sync\Adapters\Post_Meta_Adapter;
 use PressWOW\MultiLanguage\Sync\Adapters\Post_Taxonomy_Assignment_Adapter;
 use PressWOW\MultiLanguage\Sync\Adapters\Taxonomy_Assignment_Adapter;
 use PressWOW\MultiLanguage\Sync\Adapters\Term_Field_Adapter;
-use PressWOW\MultiLanguage\Sync\Adapters\Term_Meta_Adapter;
 use RuntimeException;
 use Throwable;
 use wpdb;
 
-/**
- * Publishes a stable allowlist and accepts only explicit integration entries.
- */
+/** Publishes a stable allowlist and accepts only explicit integration entries. */
 final class Field_Registry {
 
-	private ?Closure $filter;
+	/** @var array<int, string> */
+	private const ATTACHMENT_LOCKED_KEYS = array( 'attached_file', 'mime_type', 'metadata', 'original_image', 'backup_sizes' );
 
-	private ?Closure $post_id_mapper;
+	/** @var array<int, array{0: string, 1: string, 2: ?string, 3: bool, 4: bool, 5: bool, 6: bool, 7: ?string}> */
+	private const POST_SPECS = array(
+		array( 'title', 'Title', null, false, true, false, false, 'supports:title' ),
+		array( 'content', 'Content', null, false, true, false, false, 'supports:editor' ),
+		array( 'excerpt', 'Excerpt', null, false, true, false, false, 'supports:excerpt' ),
+		array( 'author', 'Author', null, true, true, true, false, 'supports:author' ),
+		array( 'publication_date', 'Publication date', null, true, true, true, false, null ),
+		array( 'status', 'Status', null, true, false, false, false, null ),
+		array( 'comment_status', 'Comment status', null, true, true, true, false, 'supports:comments' ),
+		array( 'ping_status', 'Ping status', null, true, true, true, false, 'supports:trackbacks' ),
+		array( 'password', 'Password', null, true, true, true, false, null ),
+		array( 'menu_order', 'Menu order', null, true, true, true, false, 'supports:page-attributes' ),
+		array( 'parent', 'Parent', null, true, true, true, true, 'hierarchical' ),
+		array( 'template', 'Template', '_wp_page_template', true, true, true, false, 'templates' ),
+		array( 'featured_image', 'Featured image', '_thumbnail_id', true, true, true, true, 'supports:thumbnail' ),
+	);
 
-	private ?Closure $term_id_mapper;
+	/** @var array<int, array{0: string, 1: string, 2: ?string, 3: bool, 4: bool, 5: bool, 6: bool, 7: ?string}> */
+	private const ATTACHMENT_SPECS = array(
+		array( 'title', 'Title', null, true, true, false, false, null ),
+		array( 'caption', 'Caption', null, true, true, false, false, null ),
+		array( 'description', 'Description', null, true, true, false, false, null ),
+		array( 'alt_text', 'Alternative text', '_wp_attachment_image_alt', true, true, false, false, null ),
+		array( 'attached_file', 'Attached file', '_wp_attached_file', true, true, true, false, null ),
+		array( 'mime_type', 'MIME type', null, true, true, true, false, null ),
+		array( 'metadata', 'Dimensions and generated sizes', '_wp_attachment_metadata', true, true, true, false, null ),
+		array( 'original_image', 'Original image', '_wp_original_image', true, true, true, false, null ),
+		array( 'backup_sizes', 'Backup sizes', '_wp_attachment_backup_sizes', true, true, true, false, null ),
+		array( 'parent', 'Parent', null, true, true, true, true, null ),
+	);
 
-	private ?Closure $term_assignment_mapper;
+	/** @var array<string, ?Closure> */
+	private array $cb;
 
-	private ?Closure $taxonomy_is_linked;
-
-	private Closure $post_type_supports;
-
-	private Closure $post_type_is_hierarchical;
-
-	private Closure $post_type_has_templates;
-
-	private Closure $post_type_has_taxonomies;
-
-	private Closure $taxonomy_is_hierarchical;
-
-	/**
-	 * Constructor.
-	 *
-	 * @param wpdb                 $wpdb                       WordPress database handle.
-	 * @param Term_Identity_Reader $term_identities            Term taxonomy-to-term ID reader.
-	 * @param callable|null        $filter                     Testable WordPress-filter dispatcher.
-	 * @param callable|null        $post_id_mapper             Target post-ID mapper.
-	 * @param callable|null        $term_id_mapper             Target term-ID mapper.
-	 * @param bool                 $allow_object_registrations Whether tests may inject Field_Definition instances.
-	 * @param callable|null        $term_assignment_mapper     Batch taxonomy-assignment mapper.
-	 * @param callable|null        $taxonomy_is_linked         Predicate returning whether a taxonomy is linked.
-	 * @param callable|null        $post_type_supports         Predicate checking post-type feature support.
-	 * @param callable|null        $post_type_is_hierarchical  Predicate checking post-type hierarchy.
-	 * @param callable|null        $post_type_has_templates    Predicate checking post-type page templates.
-	 * @param callable|null        $post_type_has_taxonomies   Predicate checking post-type taxonomies.
-	 * @param callable|null        $taxonomy_is_hierarchical   Predicate checking taxonomy hierarchy.
-	 */
-	public function __construct(
-		private wpdb $wpdb,
-		private Term_Identity_Reader $term_identities,
-		?callable $filter = null,
-		?callable $post_id_mapper = null,
-		?callable $term_id_mapper = null,
-		private bool $allow_object_registrations = false,
-		?callable $term_assignment_mapper = null,
-		?callable $taxonomy_is_linked = null,
-		?callable $post_type_supports = null,
-		?callable $post_type_is_hierarchical = null,
-		?callable $post_type_has_templates = null,
-		?callable $post_type_has_taxonomies = null,
-		?callable $taxonomy_is_hierarchical = null
-	) {
-		$this->filter                    = null === $filter ? null : Closure::fromCallable( $filter );
-		$this->post_id_mapper            = null === $post_id_mapper ? null : Closure::fromCallable( $post_id_mapper );
-		$this->term_id_mapper            = null === $term_id_mapper ? null : Closure::fromCallable( $term_id_mapper );
-		$this->term_assignment_mapper    = null === $term_assignment_mapper ? null : Closure::fromCallable( $term_assignment_mapper );
-		$this->taxonomy_is_linked        = null === $taxonomy_is_linked ? null : Closure::fromCallable( $taxonomy_is_linked );
-		$this->post_type_supports        = Closure::fromCallable(
-			$post_type_supports
-			?? static fn( string $post_type, string $feature ): bool => ! function_exists( 'post_type_supports' )
-				|| post_type_supports( $post_type, $feature )
-		);
-		$this->post_type_is_hierarchical = Closure::fromCallable(
-			$post_type_is_hierarchical
-			?? static function ( string $post_type ): bool {
-				if ( ! function_exists( 'get_post_type_object' ) ) {
-					return true;
-				}
-				$object = get_post_type_object( $post_type );
-
-				return null !== $object && $object->hierarchical;
-			}
-		);
-		$this->post_type_has_templates   = Closure::fromCallable(
-			$post_type_has_templates
-			?? static function ( string $post_type ): bool {
-				if ( 'page' === $post_type || ( function_exists( 'post_type_supports' ) && post_type_supports( $post_type, 'page-attributes' ) ) ) {
-					return true;
-				}
-				if ( ! function_exists( 'wp_get_theme' ) ) {
-					return true;
-				}
-
-				return array() !== wp_get_theme()->get_page_templates( null, $post_type );
-			}
-		);
-		$this->post_type_has_taxonomies  = Closure::fromCallable(
-			$post_type_has_taxonomies
-			?? static fn( string $post_type ): bool => ! function_exists( 'get_object_taxonomies' )
-				|| array() !== get_object_taxonomies( $post_type )
-		);
-		$this->taxonomy_is_hierarchical  = Closure::fromCallable(
-			$taxonomy_is_hierarchical
-			?? static fn( string $taxonomy ): bool => ! function_exists( 'is_taxonomy_hierarchical' )
-				|| is_taxonomy_hierarchical( $taxonomy )
+	public function __construct( private wpdb $wpdb, private Term_Identity_Reader $term_identities, ?callable $filter = null, ?callable $post_id_mapper = null, ?callable $term_id_mapper = null, private bool $allow_object_registrations = false, ?callable $term_assignment_mapper = null, ?callable $taxonomy_is_linked = null, ?callable $post_type_supports = null, ?callable $post_type_is_hierarchical = null, ?callable $post_type_has_templates = null, ?callable $post_type_has_taxonomies = null, ?callable $taxonomy_is_hierarchical = null ) {
+		$this->cb = array(
+			'filter'            => null === $filter ? null : $filter( ... ),
+			'post_mapper'       => null === $post_id_mapper ? null : $post_id_mapper( ... ),
+			'term_mapper'       => null === $term_id_mapper ? null : $term_id_mapper( ... ),
+			'assignment_mapper' => null === $term_assignment_mapper ? null : $term_assignment_mapper( ... ),
+			'taxonomy_linked'   => null === $taxonomy_is_linked ? null : $taxonomy_is_linked( ... ),
+			'supports'          => null === $post_type_supports ? null : $post_type_supports( ... ),
+			'hierarchical'      => null === $post_type_is_hierarchical ? null : $post_type_is_hierarchical( ... ),
+			'templates'         => null === $post_type_has_templates ? null : $post_type_has_templates( ... ),
+			'taxonomies'        => null === $post_type_has_taxonomies ? null : $post_type_has_taxonomies( ... ),
+			'term_hierarchical' => null === $taxonomy_is_hierarchical ? null : $taxonomy_is_hierarchical( ... ),
 		);
 	}
 
-	/**
-	 * Return definitions in stable display/write order.
-	 *
-	 * @return array<string, Field_Definition>
-	 */
+	/** @return array<string, Field_Definition> */
 	public function post_fields( string $post_type ): array {
-		/**
-		 * Filters consumer-owned post taxonomy assignments copied or linked with translations.
-		 *
-		 * @param array<string, array{copy?: bool, link?: bool}> $registrations Registrations keyed by taxonomy name.
-		 * @param string                                        $post_type     Post type being synchronized.
-		 */
-		$assignment_registrations = $this->apply( 'pwmlang_post_taxonomy_assignments', array(), $post_type );
-		$registered               = $this->registered_taxonomy_assignments( $post_type, $assignment_registrations );
-		$dedicated_taxonomies     = array_map(
-			static fn( string $key ): string => substr( $key, strlen( 'taxonomy_assignment:' ) ),
-			array_keys( $registered )
-		);
-		$core                     = $this->built_in_post_fields( $post_type, $dedicated_taxonomies ) + $registered;
-		/**
-		 * Filters explicitly registered synchronization fields.
-		 *
-		 * @param array<string, mixed> $fields    Core post fields plus registrations.
-		 * @param string               $post_type Post type being configured.
-		 */
-		$fields = $this->apply( 'pwmlang_post_fields', $core, $post_type );
-		if ( 'attachment' === $post_type ) {
-			/**
-			 * Filters explicitly registered attachment synchronization fields.
-			 *
-			 * @param array<string, mixed> $fields Core fields plus registrations.
-			 */
-			$fields = $this->apply( 'pwmlang_attachment_fields', $fields );
-		}
-		$fields = $core + array_diff_key( $fields, $core );
-
-		return $this->validate_collection( $fields, array( 'post', 'attachment' ), $core );
+		$registered = $this->registered_taxonomy_assignments( $post_type, $this->apply( 'pwmlang_post_taxonomy_assignments', array(), $post_type ) );
+		$core       = $this->built_in_post_fields( $post_type, array_map( static fn( string $k ): string => substr( $k, 20 ), array_keys( $registered ) ) ) + $registered;
+		$fields     = $this->apply( 'pwmlang_post_fields', $core, $post_type );
+		$fields     = 'attachment' === $post_type ? $this->apply( 'pwmlang_attachment_fields', $fields ) : $fields;
+		return $this->validate_collection( $core + array_diff_key( $fields, $core ), array( 'post', 'attachment' ), $core );
 	}
 
-	/**
-	 * @return array<string, Field_Definition>
-	 */
+	/** @return array<string, Field_Definition> */
+	public function attachment_fields(): array {
+		$core = $this->from_specs( 'attachment', self::ATTACHMENT_SPECS );
+		return $this->validate_collection( $core + array_diff_key( $this->apply( 'pwmlang_attachment_fields', $core ), $core ), array( 'attachment' ), $core );
+	}
+
+	/** @return array<int, string> */
+	public function attachment_locked_keys(): array {
+		return self::ATTACHMENT_LOCKED_KEYS;
+	}
+
+	/** @return array<string, Field_Definition> */
 	public function term_fields( string $taxonomy ): array {
 		$core = $this->built_in_term_fields( $taxonomy );
-		/**
-		 * Filters explicitly registered synchronization fields.
-		 *
-		 * @param array<string, mixed> $fields   Core term fields plus registrations.
-		 * @param string               $taxonomy Taxonomy being configured.
-		 */
-		$fields = $this->apply( 'pwmlang_term_fields', $core, $taxonomy );
-		$fields = $core + array_diff_key( $fields, $core );
-
-		return $this->validate_collection( $fields, array( 'term' ), $core, $taxonomy );
+		return $this->validate_collection( $core + array_diff_key( $this->apply( 'pwmlang_term_fields', $core, $taxonomy ), $core ), array( 'term' ), $core, $taxonomy );
 	}
 
-	/**
-	 * Convert a documented explicit array registration to a definition.
-	 *
-	 * @param array<string, mixed> $registration Registration from an integration filter.
-	 */
+	/** @param array<string, mixed> $registration */
 	public function definition_from_registration( array $registration, string $object_kind, string $taxonomy = '' ): ?Field_Definition {
-		$key     = $registration['key'] ?? null;
-		$label   = $registration['label'] ?? null;
-		$storage = $registration['storage'] ?? null;
-		$copy    = true === ( $registration['copy'] ?? false );
-		$link    = true === ( $registration['link'] ?? false );
-		if ( ! is_string( $key ) || ! is_string( $label ) || ! is_string( $storage ) || ! Meta_Key_Policy::field_key_allowed( $key ) ) {
+		$key      = $registration['key'] ?? null;
+		$label    = $registration['label'] ?? null;
+		$storage  = $registration['storage'] ?? null;
+		$meta_key = $registration['meta_key'] ?? null;
+		$copy     = true === ( $registration['copy'] ?? false );
+		$link     = true === ( $registration['link'] ?? false );
+		if ( ! is_string( $key ) || ! is_string( $label ) || ! is_string( $storage ) || ! is_string( $meta_key ) || ! Meta_Key_Policy::field_key_allowed( $key ) || ! ( ( 'post_meta' === $storage && ( 'post' === $object_kind || 'attachment' === $object_kind ) ) || ( 'term_meta' === $storage && 'term' === $object_kind ) ) ) {
 			return null;
 		}
-		if ( ! in_array( $storage, array( 'post_meta', 'term_meta' ), true ) || ! is_string( $registration['meta_key'] ?? null ) ) {
-			return null;
-		}
-		if ( 'post_meta' === $storage && ! in_array( $object_kind, array( 'post', 'attachment' ), true ) ) {
-			return null;
-		}
-		if ( 'term_meta' === $storage && 'term' !== $object_kind ) {
-			return null;
-		}
-
+		$default = is_string( $registration['default'] ?? null ) ? $registration['default'] : '';
 		try {
-			return new Field_Definition(
-				$object_kind,
-				$key,
-				$label,
-				'post_meta' === $storage
-					? new Post_Meta_Adapter( $registration['meta_key'] )
-					: new Term_Meta_Adapter( $registration['meta_key'], $this->wpdb ),
-				$copy,
-				$link,
-				is_callable( $registration['validator'] ?? null ) ? $registration['validator'] : null,
-				is_callable( $registration['mapper'] ?? null )
-					? $this->external_mapper( $registration['mapper'], $object_kind, $taxonomy )
-					: null,
-				$copy,
-				$link
-			);
+			return new Field_Definition( $object_kind, $key, $label, 'post_meta' === $storage ? new Meta_Adapter( 'post', $meta_key ) : new Meta_Adapter( 'term', $meta_key, $this->term_identities ), $copy, $link, is_callable( $registration['validator'] ?? null ) ? $registration['validator'] : null, is_callable( $registration['mapper'] ?? null ) ? $this->external_mapper( $registration['mapper'], $object_kind, $taxonomy ) : null, 'attachment' === $object_kind ? ( $copy && ( 'copy' === $default || 'both' === $default ) ) : $copy, 'attachment' === $object_kind ? ( $link && ( 'link' === $default || 'both' === $default ) ) : $link );
 		} catch ( Throwable ) {
 			return null;
 		}
 	}
 
-	/**
-	 * Keys owned by the provider before consumer registrations are applied.
-	 *
-	 * @return array<int, string>
-	 */
+	/** @return array<int, string> */
 	public function built_in_keys( string $object_kind, string $object_type ): array {
 		return array_keys(
-			'term' === $object_kind
-			? $this->built_in_term_fields( $object_type )
-			: $this->built_in_post_fields( $object_type )
+			match ( $object_kind ) {
+				'attachment' => $this->from_specs( 'attachment', self::ATTACHMENT_SPECS ),
+				'term'       => $this->built_in_term_fields( $object_type ),
+				default      => $this->built_in_post_fields( $object_type ),
+			}
 		);
 	}
 
 	/**
-	 * @param array<int, string> $dedicated_taxonomies Taxonomies handled by registered isolated fields.
+	 * @param array<int, string> $dedicated_taxonomies
 	 * @return array<string, Field_Definition>
 	 */
 	private function built_in_post_fields( string $post_type, array $dedicated_taxonomies = array() ): array {
-		$fields = array();
-		if ( ( $this->post_type_supports )( $post_type, 'title' ) ) {
-			$fields['title'] = $this->post_field( 'title', $this->label( 'Title' ), true, false, null, true, false );
+		$fields = $this->from_specs( 'post', self::POST_SPECS, $post_type );
+		if ( $this->check_post_type( $post_type, 'taxonomies' ) ) {
+			$adapter                        = new Taxonomy_Assignment_Adapter( $this->cb['term_mapper'] ?? static fn(): ?int => null, $this->cb['assignment_mapper'], $dedicated_taxonomies );
+			$fields['taxonomy_assignments'] = new Field_Definition( 'post', 'taxonomy_assignments', $this->label( 'Taxonomy assignments' ), $adapter, true, true, null, static fn( mixed $v, int $_s, int $_t, string $l ): array => $adapter->map( $v, $l ), true, true );
 		}
-		if ( ( $this->post_type_supports )( $post_type, 'editor' ) ) {
-			$fields['content'] = $this->post_field( 'content', $this->label( 'Content' ), true, false, null, true, false );
-		}
-		if ( ( $this->post_type_supports )( $post_type, 'excerpt' ) ) {
-			$fields['excerpt'] = $this->post_field( 'excerpt', $this->label( 'Excerpt' ), true, false, null, true, false );
-		}
-		if ( ( $this->post_type_supports )( $post_type, 'author' ) ) {
-			$fields['author'] = $this->post_field( 'author', $this->label( 'Author' ), true, true, null, true, true );
-		}
-		$fields += array(
-			'publication_date' => $this->post_field( 'publication_date', $this->label( 'Publication date' ), true, true, null, true, true ),
-			'status'           => $this->post_field( 'status', $this->label( 'Status' ), true, true ),
-		);
-		if ( ( $this->post_type_supports )( $post_type, 'comments' ) ) {
-			$fields['comment_status'] = $this->post_field( 'comment_status', $this->label( 'Comment status' ), true, true, null, true, true );
-		}
-		if ( ( $this->post_type_supports )( $post_type, 'trackbacks' ) ) {
-			$fields['ping_status'] = $this->post_field( 'ping_status', $this->label( 'Ping status' ), true, true, null, true, true );
-		}
-		$fields['password'] = $this->post_field( 'password', $this->label( 'Password' ), true, true, null, true, true );
-		if ( ( $this->post_type_supports )( $post_type, 'page-attributes' ) ) {
-			$fields['menu_order'] = $this->post_field( 'menu_order', $this->label( 'Menu order' ), true, true, null, true, true );
-		}
-		if ( ( $this->post_type_is_hierarchical )( $post_type ) ) {
-			$fields['parent'] = $this->post_field( 'parent', $this->label( 'Parent' ), true, true, $this->post_mapper(), true, true );
-		}
-		if ( ( $this->post_type_has_templates )( $post_type ) ) {
-			$fields['template'] = new Field_Definition( 'post', 'template', $this->label( 'Template' ), new Post_Meta_Adapter( '_wp_page_template' ), true, true, null, null, true, true );
-		}
-		if ( ( $this->post_type_supports )( $post_type, 'thumbnail' ) ) {
-			$fields['featured_image'] = new Field_Definition(
-				'post',
-				'featured_image',
-				$this->label( 'Featured image' ),
-				new Post_Meta_Adapter( '_thumbnail_id' ),
-				true,
-				true,
-				null,
-				$this->post_mapper(),
-				true,
-				true
-			);
-		}
-		if ( ( $this->post_type_has_taxonomies )( $post_type ) ) {
-			$fields['taxonomy_assignments'] = $this->taxonomy_definition( $dedicated_taxonomies );
-		}
+		return $fields;
+	}
 
+	/**
+	 * @param array<int, array{0: string, 1: string, 2: ?string, 3: bool, 4: bool, 5: bool, 6: bool, 7: ?string}> $specs
+	 * @return array<string, Field_Definition>
+	 */
+	private function from_specs( string $kind, array $specs, ?string $post_type = null ): array {
+		$fields      = array();
+		$post_mapper = $this->cb['post_mapper'] ?? static fn(): int => 0;
+		foreach ( $specs as [$key, $label, $meta_key, $link, $copy_default, $link_default, $mapped, $guard] ) {
+			if ( null === $guard || null === $post_type || $this->check_post_type( $post_type, $guard ) ) {
+				$fields[ $key ] = new Field_Definition( $kind, $key, $this->label( $label ), null === $meta_key ? new Post_Field_Adapter( $key ) : new Meta_Adapter( 'post', $meta_key ), true, $link, null, $mapped ? $post_mapper : null, $copy_default, $link_default );
+			}
+		}
 		return $fields;
 	}
 
 	/** @return array<string, Field_Definition> */
 	private function built_in_term_fields( string $taxonomy ): array {
-		$fields = array(
-			'name'        => $this->term_field( 'name', $this->label( 'Name' ), true, true, null, true, false ),
-			'slug'        => $this->term_field( 'slug', $this->label( 'Slug' ), true, true, null, true, false ),
-			'description' => $this->term_field( 'description', $this->label( 'Description' ), true, true, null, true, false ),
-		);
-		if ( ( $this->taxonomy_is_hierarchical )( $taxonomy ) ) {
-			$fields['parent'] = $this->term_field( 'parent', $this->label( 'Parent' ), true, true, $this->term_mapper( $taxonomy ), true, true );
+		$specs = array( array( 'name', 'Name', false ), array( 'slug', 'Slug', false ), array( 'description', 'Description', false ) );
+		if ( null !== $this->cb['term_hierarchical'] ? (bool) ( $this->cb['term_hierarchical'] )( $taxonomy ) : ( ! function_exists( 'is_taxonomy_hierarchical' ) || is_taxonomy_hierarchical( $taxonomy ) ) ) {
+			$specs[] = array( 'parent', 'Parent', true );
 		}
-
+		$mapper = $this->cb['term_mapper'];
+		$fields = array();
+		foreach ( $specs as [$key, $label, $is_parent] ) {
+			$fields[ $key ] = new Field_Definition( 'term', $key, $this->label( $label ), new Term_Field_Adapter( $key, $this->wpdb, $this->term_identities, $taxonomy ), true, true, null, $is_parent ? static fn( mixed $v, int $_s, int $_t, string $l ): int => 0 === (int) $v || null === $mapper ? 0 : (int) ( $mapper( (int) $v, $taxonomy, $l ) ?? 0 ) : null, true, $is_parent );
+		}
 		return $fields;
 	}
 
+	private function check_post_type( string $post_type, string $guard ): bool {
+		if ( str_starts_with( $guard, 'supports:' ) ) {
+			$feature = substr( $guard, 9 );
+			return null !== $this->cb['supports'] ? (bool) ( $this->cb['supports'] )( $post_type, $feature ) : ( ! function_exists( 'post_type_supports' ) || post_type_supports( $post_type, $feature ) );
+		}
+		if ( null !== $this->cb[ $guard ] ) {
+			return (bool) ( $this->cb[ $guard ] )( $post_type );
+		}
+		if ( 'hierarchical' === $guard ) {
+			$object = function_exists( 'get_post_type_object' ) ? get_post_type_object( $post_type ) : null;
+			return ! function_exists( 'get_post_type_object' ) || ( null !== $object && $object->hierarchical );
+		}
+		return 'templates' === $guard ? ( 'page' === $post_type || ( function_exists( 'post_type_supports' ) && post_type_supports( $post_type, 'page-attributes' ) ) || ! function_exists( 'wp_get_theme' ) || array() !== wp_get_theme()->get_page_templates( null, $post_type ) ) : ( ! function_exists( 'get_object_taxonomies' ) || array() !== get_object_taxonomies( $post_type ) );
+	}
+
 	/**
-	 * @param array<array-key, mixed> $registrations Consumer registrations keyed by taxonomy.
+	 * @param array<array-key, mixed> $registrations
 	 * @return array<string, Field_Definition>
 	 */
 	private function registered_taxonomy_assignments( string $post_type, array $registrations ): array {
 		$fields = array();
-		foreach ( $registrations as $taxonomy => $registration ) {
-			if (
-				! is_string( $taxonomy )
-				|| 1 !== preg_match( '/^[a-z][a-z0-9_-]*$/D', $taxonomy )
-				|| ! is_array( $registration )
-			) {
+		foreach ( $registrations as $taxonomy => $reg ) {
+			$copy = is_array( $reg ) && true === ( $reg['copy'] ?? false );
+			$link = is_array( $reg ) && true === ( $reg['link'] ?? false );
+			if ( ! is_string( $taxonomy ) || 1 !== preg_match( '/^[a-z][a-z0-9_-]*$/D', $taxonomy ) || ( ! $copy && ! $link ) || ( function_exists( 'taxonomy_exists' ) && ( ! taxonomy_exists( $taxonomy ) || ! is_object_in_taxonomy( $post_type, $taxonomy ) ) ) ) {
 				continue;
 			}
-			$copy = true === ( $registration['copy'] ?? false );
-			$link = true === ( $registration['link'] ?? false );
-			if ( ! $copy && ! $link ) {
-				continue;
-			}
-			if ( function_exists( 'taxonomy_exists' ) && ( ! taxonomy_exists( $taxonomy ) || ! is_object_in_taxonomy( $post_type, $taxonomy ) ) ) {
-				continue;
-			}
-			$adapter        = new Post_Taxonomy_Assignment_Adapter(
-				$this->wpdb,
-				$taxonomy,
-				null !== $this->taxonomy_is_linked && true === ( $this->taxonomy_is_linked )( $taxonomy ),
-				$this->term_assignment_mapper
-			);
+			$adapter        = new Post_Taxonomy_Assignment_Adapter( $this->wpdb, $taxonomy, null !== $this->cb['taxonomy_linked'] && true === ( $this->cb['taxonomy_linked'] )( $taxonomy ), $this->cb['assignment_mapper'], term_identities: $this->term_identities );
 			$key            = 'taxonomy_assignment:' . $taxonomy;
-			$fields[ $key ] = new Field_Definition(
-				'post',
-				$key,
-				ucwords( str_replace( array( '-', '_' ), ' ', $taxonomy ) ) . ' assignments',
-				$adapter,
-				$copy,
-				$link,
-				null,
-				static fn( mixed $value, int $_source, int $_target, string $language ): array => $adapter->map( $value, $language ),
-				$copy,
-				$link
-			);
+			$fields[ $key ] = new Field_Definition( 'post', $key, ucwords( str_replace( array( '-', '_' ), ' ', $taxonomy ) ) . ' assignments', $adapter, $copy, $link, null, static fn( mixed $v, int $_s, int $_t, string $l ): array => $adapter->map( $v, $l ), $copy, $link );
 		}
-
 		return $fields;
 	}
 
 	/**
-	 * @param array<array-key, mixed>         $fields       Filtered definitions.
-	 * @param array<int, string>              $object_kinds Allowed kinds.
-	 * @param array<string, Field_Definition> $core         Exact core definitions.
+	 * @param array<array-key, mixed>         $fields
+	 * @param array<int, string>              $object_kinds
+	 * @param array<string, Field_Definition> $core
 	 * @return array<string, Field_Definition>
 	 */
 	private function validate_collection( array $fields, array $object_kinds, array $core, string $taxonomy = '' ): array {
 		$valid = array();
 		foreach ( $fields as $key => $candidate ) {
-			$array_registration = is_array( $candidate );
-			if ( $array_registration ) {
-				$kind      = 'term' === $object_kinds[0] ? 'term' : $object_kinds[0];
-				$candidate = $this->definition_from_registration( $candidate, $kind, $taxonomy );
+			$is_array  = is_array( $candidate );
+			$candidate = $is_array ? $this->definition_from_registration( $candidate, $object_kinds[0], $taxonomy ) : $candidate;
+			if ( $candidate instanceof Field_Definition && is_string( $key ) && $key === $candidate->key && in_array( $candidate->object_kind, $object_kinds, true ) && Meta_Key_Policy::field_key_allowed( $key ) && ( $this->allow_object_registrations || $is_array || ( isset( $core[ $key ] ) && $candidate === $core[ $key ] ) ) ) {
+				$valid[ $key ] = $candidate;
 			}
-			$is_core = is_string( $key ) && isset( $core[ $key ] ) && $candidate === $core[ $key ];
-			if (
-				! $candidate instanceof Field_Definition
-				|| ! in_array( $candidate->object_kind(), $object_kinds, true )
-				|| ! is_string( $key )
-				|| $key !== $candidate->key()
-				|| ! Meta_Key_Policy::field_key_allowed( $key )
-				|| ( ! $this->allow_object_registrations && ! $is_core && ! $array_registration )
-			) {
-				continue;
-			}
-			$valid[ $key ] = $candidate;
 		}
-
 		return $valid;
 	}
 
-	/** Keep internal term-taxonomy identity out of integration callbacks. */
 	private function external_mapper( callable $mapper, string $object_kind, string $taxonomy ): Closure {
-		$callback = Closure::fromCallable( $mapper );
-		if ( 'term' !== $object_kind ) {
-			return $callback;
-		}
-
-		return function ( mixed $value, int $source_id, int $target_id, string $language ) use ( $callback, $taxonomy ): mixed {
-			$source_term_id = $this->term_identities->term_id( $source_id, $taxonomy );
-			$target_term_id = $this->term_identities->term_id( $target_id, $taxonomy );
-			if ( 1 > $source_term_id || 1 > $target_term_id ) {
-				throw new RuntimeException( 'The synchronized term no longer exists.' );
-			}
-
-			return $callback( $value, $source_term_id, $target_term_id, $language );
-		};
-	}
-
-	private function post_field(
-		string $key,
-		string $label,
-		bool $copy,
-		bool $link,
-		?callable $mapper = null,
-		bool $copy_default = false,
-		bool $link_default = false
-	): Field_Definition {
-		return new Field_Definition( 'post', $key, $label, new Post_Field_Adapter( $key ), $copy, $link, null, $mapper, $copy_default, $link_default );
-	}
-
-	private function term_field(
-		string $key,
-		string $label,
-		bool $copy,
-		bool $link,
-		?callable $mapper = null,
-		bool $copy_default = false,
-		bool $link_default = false
-	): Field_Definition {
-		return new Field_Definition( 'term', $key, $label, new Term_Field_Adapter( $key, $this->wpdb ), $copy, $link, null, $mapper, $copy_default, $link_default );
-	}
-
-	/** @param array<int, string> $dedicated_taxonomies Taxonomies handled by registered isolated fields. */
-	private function taxonomy_definition( array $dedicated_taxonomies ): Field_Definition {
-		$adapter = new Taxonomy_Assignment_Adapter(
-			$this->term_id_mapper ?? static fn(): ?int => null,
-			$this->term_assignment_mapper,
-			$dedicated_taxonomies
-		);
-
-		return new Field_Definition(
-			'post',
-			'taxonomy_assignments',
-			$this->label( 'Taxonomy assignments' ),
-			$adapter,
-			true,
-			true,
-			null,
-			static fn( mixed $value, int $_source, int $_target, string $language ): array => $adapter->map( $value, $language ),
-			true,
-			true
-		);
-	}
-
-	private function post_mapper(): Closure {
-		return $this->post_id_mapper ?? static fn(): int => 0;
-	}
-
-	private function term_mapper( string $taxonomy ): Closure {
-		$mapper = $this->term_id_mapper;
-
-		return static function ( mixed $value, int $_source, int $_target, string $language ) use ( $mapper, $taxonomy ): int {
-			if ( 0 === (int) $value || null === $mapper ) {
-				return 0;
-			}
-			$mapped = $mapper( (int) $value, $taxonomy, $language );
-
-			return null === $mapped ? 0 : (int) $mapped;
+		$callback = $mapper( ... );
+		return 'term' !== $object_kind ? $callback : function ( mixed $value, int $source_id, int $target_id, string $language ) use ( $callback, $taxonomy ): mixed {
+			$source_term = $this->term_identities->term_id( $source_id, $taxonomy );
+			$target_term = $this->term_identities->term_id( $target_id, $taxonomy );
+			return 1 > $source_term || 1 > $target_term ? throw new RuntimeException( 'The synchronized term no longer exists.' ) : $callback( $value, $source_term, $target_term, $language );
 		};
 	}
 
 	private function label( string $text ): string {
-		if ( ! function_exists( '__' ) ) {
-			return $text;
-		}
-
-		return match ( $text ) {
-			'Title' => __( 'Title', 'presswow-multilanguage' ),
-			'Content' => __( 'Content', 'presswow-multilanguage' ),
-			'Excerpt' => __( 'Excerpt', 'presswow-multilanguage' ),
-			'Author' => __( 'Author', 'presswow-multilanguage' ),
-			'Publication date' => __( 'Publication date', 'presswow-multilanguage' ),
-			'Status' => __( 'Status', 'presswow-multilanguage' ),
-			'Comment status' => __( 'Comment status', 'presswow-multilanguage' ),
-			'Ping status' => __( 'Ping status', 'presswow-multilanguage' ),
-			'Password' => __( 'Password', 'presswow-multilanguage' ),
-			'Menu order' => __( 'Menu order', 'presswow-multilanguage' ),
-			'Parent' => __( 'Parent', 'presswow-multilanguage' ),
-			'Template' => __( 'Template', 'presswow-multilanguage' ),
-			'Featured image' => __( 'Featured image', 'presswow-multilanguage' ),
-			'Taxonomy assignments' => __( 'Taxonomy assignments', 'presswow-multilanguage' ),
-			'Name' => __( 'Name', 'presswow-multilanguage' ),
-			'Slug' => __( 'Slug', 'presswow-multilanguage' ),
-			'Description' => __( 'Description', 'presswow-multilanguage' ),
-			default => $text,
+		return ! function_exists( '__' ) ? $text : match ( $text ) {
+			'Title'                          => __( 'Title', 'presswow-multilanguage' ),
+			'Content'                        => __( 'Content', 'presswow-multilanguage' ),
+			'Excerpt'                        => __( 'Excerpt', 'presswow-multilanguage' ),
+			'Caption'                        => __( 'Caption', 'presswow-multilanguage' ),
+			'Alternative text'               => __( 'Alternative text', 'presswow-multilanguage' ),
+			'Attached file'                  => __( 'Attached file', 'presswow-multilanguage' ),
+			'MIME type'                      => __( 'MIME type', 'presswow-multilanguage' ),
+			'Dimensions and generated sizes' => __( 'Dimensions and generated sizes', 'presswow-multilanguage' ),
+			'Original image'                 => __( 'Original image', 'presswow-multilanguage' ),
+			'Backup sizes'                   => __( 'Backup sizes', 'presswow-multilanguage' ),
+			'Author'                         => __( 'Author', 'presswow-multilanguage' ),
+			'Publication date'               => __( 'Publication date', 'presswow-multilanguage' ),
+			'Status'                         => __( 'Status', 'presswow-multilanguage' ),
+			'Comment status'                 => __( 'Comment status', 'presswow-multilanguage' ),
+			'Ping status'                    => __( 'Ping status', 'presswow-multilanguage' ),
+			'Password'                       => __( 'Password', 'presswow-multilanguage' ),
+			'Menu order'                     => __( 'Menu order', 'presswow-multilanguage' ),
+			'Parent'                         => __( 'Parent', 'presswow-multilanguage' ),
+			'Template'                       => __( 'Template', 'presswow-multilanguage' ),
+			'Featured image'                 => __( 'Featured image', 'presswow-multilanguage' ),
+			'Taxonomy assignments'           => __( 'Taxonomy assignments', 'presswow-multilanguage' ),
+			'Name'                           => __( 'Name', 'presswow-multilanguage' ),
+			'Slug'                           => __( 'Slug', 'presswow-multilanguage' ),
+			'Description'                    => __( 'Description', 'presswow-multilanguage' ),
+			default                          => $text,
 		};
 	}
 
 	/**
-	 * @param array<array-key, mixed> $fields Fields.
+	 * @param array<array-key, mixed> $fields
 	 * @return array<array-key, mixed>
 	 */
 	private function apply( string $hook, array $fields, mixed ...$arguments ): array {
-		if ( null !== $this->filter ) {
-			$result = ( $this->filter )( $hook, $fields, ...$arguments );
-
-			return is_array( $result ) ? $result : $fields;
-		}
-		if ( function_exists( 'apply_filters' ) ) {
-			$result = apply_filters( $hook, $fields, ...array_values( $arguments ) );
-
-			return is_array( $result ) ? $result : $fields;
-		}
-
-		return $fields;
+		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.DynamicHooknameFound -- Callers pass fixed pwmlang_* filter names.
+		$result = null !== $this->cb['filter'] ? ( $this->cb['filter'] )( $hook, $fields, ...$arguments ) : ( function_exists( 'apply_filters' ) ? apply_filters( $hook, $fields, ...array_values( $arguments ) ) : $fields );
+		return is_array( $result ) ? $result : $fields;
 	}
 }

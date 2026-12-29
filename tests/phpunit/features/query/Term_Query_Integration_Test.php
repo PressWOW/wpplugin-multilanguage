@@ -9,9 +9,6 @@ declare( strict_types=1 );
 
 require_once __DIR__ . '/Query_Test_Case.php';
 
-/**
- * Verifies term query language isolation.
- */
 final class Term_Query_Integration_Test extends PWMLANG_Query_Test_Case {
 
 	public function tear_down(): void {
@@ -19,216 +16,89 @@ final class Term_Query_Integration_Test extends PWMLANG_Query_Test_Case {
 		parent::tear_down();
 	}
 
-	public function test_enabled_taxonomies_are_filtered_and_disabled_taxonomies_remain_visible(): void {
-		$en  = self::factory()->term->create(
-			array(
-				'taxonomy' => 'category',
-				'name'     => 'English',
-			)
+	/** @dataProvider term_visibility_cases */
+	public function test_term_visibility_and_admin_all_boundaries( ?array $taxonomy, string $language, ?string $role, string $screen, array $present, array $absent, bool $exact_set ): void {
+		$seeded = array(
+			'en'     => $this->seed_term( 'category', 'en' ),
+			'de'     => $this->seed_term( 'category', 'de' ),
+			'fr'     => $this->seed_term( 'category', 'fr' ),
+			'tag_de' => $this->seed_term( 'post_tag', 'de' ),
+			'tag_fr' => $this->seed_term( 'post_tag', 'fr' ),
 		);
-		$de  = self::factory()->term->create(
-			array(
-				'taxonomy' => 'category',
-				'name'     => 'German',
-			)
-		);
-		$tag = self::factory()->term->create(
-			array(
-				'taxonomy' => 'post_tag',
-				'name'     => 'Tag',
-			)
-		);
-		$this->set_term_language( $en, 'en' );
-		$this->set_term_language( $de, 'de' );
-		$this->set_term_language( $tag, 'de' );
+		if ( null !== $role ) {
+			wp_set_current_user( self::factory()->user->create( array( 'role' => $role ) ) );
+		}
+		set_current_screen( $screen );
 
-		$terms = get_terms(
-			array(
-				'taxonomy'   => array( 'category', 'post_tag' ),
-				'hide_empty' => false,
-				'language'   => 'en',
-				'fields'     => 'ids',
-			)
+		$ids = $this->term_ids( $language, null !== $taxonomy ? array( 'taxonomy' => $taxonomy ) : array() );
+		if ( $exact_set ) {
+			self::assertSameSets( array_map( static fn( string $k ): int => $seeded[ $k ], $present ), $ids );
+			return;
+		}
+		foreach ( $present as $key ) {
+			self::assertContains( $seeded[ $key ], $ids );
+		}
+		foreach ( $absent as $key ) {
+			self::assertNotContains( $seeded[ $key ], $ids );
+		}
+	}
+
+	/** @return array<string, array{?array<int, string>, string, ?string, string, array<int, string>, array<int, string>, bool}> */
+	public static function term_visibility_cases(): array {
+		return array(
+			'mixed enabled and disabled'         => array( array( 'category', 'post_tag' ), 'en', null, 'front', array( 'en', 'tag_de', 'tag_fr' ), array( 'de', 'fr' ), true ),
+			'taxonomyless global hides disabled' => array( null, 'en', null, 'front', array( 'en', 'tag_de' ), array( 'de' ), false ),
+			'inactive skips disabled taxonomies' => array( array( 'category', 'post_tag' ), 'fr', null, 'front', array( 'tag_fr' ), array( 'fr' ), false ),
+			'authorized admin all bypasses'      => array( array( 'category' ), 'all', 'editor', 'edit-tags.php', array( 'en', 'de' ), array(), false ),
 		);
-		self::assertSameSets( array( $en, $tag ), $terms );
 	}
 
 	public function test_default_null_transition_and_inactive_archives(): void {
-		$null = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$fr   = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$this->set_term_language( $null, null );
-		$this->set_term_language( $fr, 'fr' );
+		$null = $this->seed_term( 'category', null );
+		$fr   = $this->seed_term( 'category', 'fr' );
 		$this->start_backfill( 'term', 'category' );
 
-		self::assertContains(
-			$null,
-			get_terms(
-				array(
-					'taxonomy'   => 'category',
-					'hide_empty' => false,
-					'language'   => 'en',
-					'fields'     => 'ids',
-				)
-			)
-		);
-		self::assertEmpty(
-			get_terms(
-				array(
-					'taxonomy'   => 'category',
-					'hide_empty' => false,
-					'language'   => 'fr',
-					'fields'     => 'ids',
-				)
-			)
-		);
+		self::assertContains( $null, $this->term_ids( 'en', array( 'taxonomy' => 'category' ) ) );
+		self::assertEmpty( $this->term_ids( 'fr', array( 'taxonomy' => 'category' ) ) );
 
-		$user_id = self::factory()->user->create( array( 'role' => 'editor' ) );
-		wp_set_current_user( $user_id );
-		$exact = get_terms(
-			array(
-				'taxonomy'   => 'category',
-				'include'    => array( $fr ),
-				'hide_empty' => false,
-				'language'   => 'fr',
-				'fields'     => 'ids',
-			)
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
+		$include = array(
+			'taxonomy' => 'category',
+			'include'  => array( $fr ),
 		);
-		self::assertSame( array( $fr ), $exact );
+		self::assertSame( array( $fr ), $this->term_ids( 'fr', $include ) );
 
 		set_current_screen( 'edit-tags.php' );
-		$admin = get_terms(
-			array(
-				'taxonomy'   => 'category',
-				'hide_empty' => false,
-				'language'   => 'fr',
-				'fields'     => 'ids',
-			)
-		);
-		self::assertContains( $fr, $admin );
+		self::assertContains( $fr, $this->term_ids( 'fr', array( 'taxonomy' => 'category' ) ) );
 	}
 
 	public function test_exact_inactive_term_uses_the_requested_objects_meta_capability(): void {
-		$allowed = self::factory()->term->create(
+		$allowed = $this->seed_term( 'category', 'fr', array( 'name' => 'Allowed inactive term' ) );
+		$denied  = $this->seed_term( 'category', 'fr', array( 'name' => 'Denied inactive term' ) );
+		$query   = fn( int $id ): array => $this->term_ids(
+			'fr',
 			array(
 				'taxonomy' => 'category',
-				'name'     => 'Allowed inactive term',
+				'include'  => array( $id ),
 			)
 		);
-		$denied  = self::factory()->term->create(
-			array(
-				'taxonomy' => 'category',
-				'name'     => 'Denied inactive term',
-			)
-		);
-		$this->set_term_language( $allowed, 'fr' );
-		$this->set_term_language( $denied, 'fr' );
-		self::assertSame(
-			array(),
-			get_terms(
-				array(
-					'taxonomy'   => 'category',
-					'include'    => array( $allowed ),
-					'hide_empty' => false,
-					'language'   => 'fr',
-					'fields'     => 'ids',
-				)
-			)
-		);
-		$user_id = self::factory()->user->create( array( 'role' => 'editor' ) );
-		wp_set_current_user( $user_id );
-
-		$deny_exact = static function ( array $caps, string $cap, int $mapped_user_id, array $args ) use ( $denied, $user_id ): array {
-			if ( 'edit_term' === $cap && $user_id === $mapped_user_id && (int) ( $args[0] ?? 0 ) === $denied ) {
-				return array( 'do_not_allow' );
-			}
-
-			return $caps;
-		};
-		add_filter( 'map_meta_cap', $deny_exact, 10, 4 );
-		try {
-			$allowed_result = get_terms(
-				array(
-					'taxonomy'   => 'category',
-					'include'    => array( $allowed ),
-					'hide_empty' => false,
-					'language'   => 'fr',
-					'fields'     => 'ids',
-				)
-			);
-			$denied_result  = get_terms(
-				array(
-					'taxonomy'   => 'category',
-					'include'    => array( $denied ),
-					'hide_empty' => false,
-					'language'   => 'fr',
-					'fields'     => 'ids',
-				)
-			);
-		} finally {
-			remove_filter( 'map_meta_cap', $deny_exact, 10 );
-		}
-
-		self::assertSame( array( $allowed ), $allowed_result );
-		self::assertSame( array(), $denied_result );
-	}
-
-	public function test_authorized_admin_all_bypasses_language_filtering(): void {
-		$en = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$de = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$this->set_term_language( $en, 'en' );
-		$this->set_term_language( $de, 'de' );
+		self::assertSame( array(), $query( $allowed ) );
 
 		$user_id = self::factory()->user->create( array( 'role' => 'editor' ) );
 		wp_set_current_user( $user_id );
-		set_current_screen( 'edit-tags.php' );
-		$all = get_terms(
-			array(
-				'taxonomy'   => 'category',
-				'hide_empty' => false,
-				'language'   => 'all',
-				'fields'     => 'ids',
-			)
+		$deny_exact = static fn( array $caps, string $cap, int $uid, array $args ): array => 'edit_term' === $cap && $user_id === $uid && (int) ( $args[0] ?? 0 ) === $denied
+			? array( 'do_not_allow' )
+			: $caps;
+		$this->with_filter(
+			'map_meta_cap',
+			$deny_exact,
+			static function () use ( $allowed, $denied, $query ): void {
+				self::assertSame( array( $allowed ), $query( $allowed ) );
+				self::assertSame( array(), $query( $denied ) );
+			},
+			10,
+			4
 		);
-		self::assertContains( $en, $all );
-		self::assertContains( $de, $all );
-	}
-
-	public function test_taxonomyless_global_queries_do_not_leak_enabled_terms(): void {
-		$en  = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$de  = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$tag = self::factory()->term->create( array( 'taxonomy' => 'post_tag' ) );
-		$this->set_term_language( $en, 'en' );
-		$this->set_term_language( $de, 'de' );
-		$this->set_term_language( $tag, 'de' );
-
-		$global = get_terms(
-			array(
-				'hide_empty' => false,
-				'language'   => 'en',
-				'fields'     => 'ids',
-			)
-		);
-		self::assertContains( $en, $global );
-		self::assertNotContains( $de, $global );
-		self::assertContains( $tag, $global );
-	}
-
-	public function test_inactive_language_rejection_applies_only_to_enabled_taxonomies(): void {
-		$enabled  = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$disabled = self::factory()->term->create( array( 'taxonomy' => 'post_tag' ) );
-		$this->set_term_language( $enabled, 'fr' );
-		$this->set_term_language( $disabled, 'fr' );
-
-		$terms = get_terms(
-			array(
-				'taxonomy'   => array( 'category', 'post_tag' ),
-				'hide_empty' => false,
-				'language'   => 'fr',
-				'fields'     => 'ids',
-			)
-		);
-		self::assertNotContains( $enabled, $terms );
-		self::assertContains( $disabled, $terms );
 	}
 
 	public function test_all_language_bypass_uses_taxonomy_edit_capability(): void {
@@ -247,22 +117,13 @@ final class Term_Query_Integration_Test extends PWMLANG_Query_Test_Case {
 			)
 		);
 		$this->set_language_settings( array( 'post' ), array( 'pwml_topic' ) );
-		$en = self::factory()->term->create( array( 'taxonomy' => 'pwml_topic' ) );
-		$de = self::factory()->term->create( array( 'taxonomy' => 'pwml_topic' ) );
-		$this->set_term_language( $en, 'en' );
-		$this->set_term_language( $de, 'de' );
+		$en      = $this->seed_term( 'pwml_topic', 'en' );
+		$de      = $this->seed_term( 'pwml_topic', 'de' );
 		$user_id = self::factory()->user->create( array( 'role' => 'editor' ) );
 		wp_set_current_user( $user_id );
 		set_current_screen( 'edit-tags.php' );
 
-		$denied = get_terms(
-			array(
-				'taxonomy'   => 'pwml_topic',
-				'hide_empty' => false,
-				'language'   => 'all',
-				'fields'     => 'ids',
-			)
-		);
+		$denied = $this->term_ids( 'all', array( 'taxonomy' => 'pwml_topic' ) );
 		self::assertContains( $en, $denied );
 		self::assertNotContains( $de, $denied );
 
@@ -271,14 +132,7 @@ final class Term_Query_Integration_Test extends PWMLANG_Query_Test_Case {
 		wp_set_current_user( 0 );
 		wp_set_current_user( $user_id );
 		try {
-			$allowed = get_terms(
-				array(
-					'taxonomy'   => 'pwml_topic',
-					'hide_empty' => false,
-					'language'   => 'all',
-					'fields'     => 'ids',
-				)
-			);
+			$allowed = $this->term_ids( 'all', array( 'taxonomy' => 'pwml_topic' ) );
 			self::assertContains( $en, $allowed );
 			self::assertContains( $de, $allowed );
 		} finally {
@@ -288,15 +142,42 @@ final class Term_Query_Integration_Test extends PWMLANG_Query_Test_Case {
 
 	public function test_term_query_plan_uses_language_slug_index(): void {
 		global $wpdb;
-		$sql  = $wpdb->prepare(
-			'EXPLAIN SELECT term_id FROM %i WHERE language = %s AND slug = %s',
-			$wpdb->terms,
-			'en',
-			'news'
+
+		$this->seed_term( 'category', 'en', array( 'slug' => 'news' ) );
+		$de = $this->seed_term( 'category', 'de', array( 'slug' => 'nachrichten' ) );
+		wp_cache_flush();
+
+		$query = new WP_Term_Query();
+		$ids   = $query->query(
+			array(
+				'taxonomy'   => 'category',
+				'slug'       => 'nachrichten',
+				'language'   => 'de',
+				'hide_empty' => false,
+				'fields'     => 'ids',
+			)
 		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		$plan = $wpdb->get_row( $sql, ARRAY_A );
-		self::assertStringContainsString( 'pwmlang_language_slug', (string) $plan['key'] );
-		self::assertStringNotContainsString( 'term_taxonomy', strtolower( $sql ) );
+
+		self::assertSame( array( $de ), $ids );
+		self::assertNotSame( '', trim( $query->request ) );
+		self::assertStringNotContainsString( 'force index', strtolower( $query->request ) );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Explains the real WP_Term_Query SQL generated above.
+		$plans = $wpdb->get_results( 'EXPLAIN ' . $query->request, ARRAY_A );
+		self::assertIsArray( $plans );
+		$terms_plan = current( array_filter( $plans, static fn( array $row ): bool => in_array( $row['table'] ?? null, array( 't', $wpdb->terms ), true ) ) );
+		self::assertIsArray( $terms_plan );
+		self::assertStringContainsString( 'pwmlang_language_slug', (string) ( $terms_plan['possible_keys'] ?? '' ) );
+	}
+
+	/** @return array<int, int> */
+	private function term_ids( string $language, array $args = array() ): array {
+		$defaults = array(
+			'language'   => $language,
+			'hide_empty' => false,
+			'fields'     => 'ids',
+		);
+		$result   = get_terms( array_merge( $defaults, $args ) );
+		return is_array( $result ) ? $result : array();
 	}
 }

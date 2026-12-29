@@ -13,15 +13,14 @@ use DomainException;
 use PHPUnit\Framework\TestCase;
 use PressWOW\MultiLanguage\Translations\Translation_Map;
 
-/**
- * Verifies the immutable translation-map boundary.
- */
 final class Translation_Map_Test extends TestCase {
 
-	public function test_it_exposes_a_sorted_typed_map_without_mutable_references(): void {
+	private const UUID = '10000000-0000-4000-8000-000000000001';
+
+	public function test_it_exposes_a_sorted_typed_map_without_mutable_references_and_empty_groups(): void {
 		$map = new Translation_Map(
 			'post',
-			'10000000-0000-4000-8000-000000000001',
+			self::UUID,
 			array(
 				'fr' => 31,
 				'de' => 12,
@@ -29,7 +28,7 @@ final class Translation_Map_Test extends TestCase {
 		);
 
 		self::assertSame( 'post', $map->object_kind() );
-		self::assertSame( '10000000-0000-4000-8000-000000000001', $map->group_id() );
+		self::assertSame( self::UUID, $map->group_id() );
 		self::assertNull( $map->taxonomy() );
 		self::assertSame(
 			array(
@@ -44,104 +43,35 @@ final class Translation_Map_Test extends TestCase {
 
 		$translations       = $map->translations();
 		$translations['de'] = 999;
-
 		self::assertSame( 12, $map->get( 'de' ) );
-	}
 
-	public function test_it_represents_an_empty_group_without_a_synthetic_identifier(): void {
-		$map = Translation_Map::empty( 'term', 'category' );
-
-		self::assertTrue( $map->is_empty() );
-		self::assertNull( $map->group_id() );
-		self::assertSame( 'category', $map->taxonomy() );
-		self::assertSame( array(), $map->translations() );
+		$empty = Translation_Map::empty( 'term', 'category' );
+		self::assertTrue( $empty->is_empty() );
+		self::assertNull( $empty->group_id() );
+		self::assertSame( 'category', $empty->taxonomy() );
+		self::assertSame( array(), $empty->translations() );
 	}
 
 	/**
 	 * @dataProvider invalid_maps
-	 *
-	 * @param array<string, mixed> $arguments Constructor arguments.
+	 * @param array<string, int> $translations Translation map.
 	 */
-	public function test_it_rejects_invalid_or_ambiguous_maps( array $arguments ): void {
+	public function test_it_rejects_invalid_or_ambiguous_maps( string $kind, ?string $group, array $translations, ?string $taxonomy ): void {
 		$this->expectException( DomainException::class );
-
-		new Translation_Map(
-			$arguments['kind'],
-			$arguments['group'],
-			$arguments['translations'],
-			$arguments['taxonomy']
-		);
+		new Translation_Map( $kind, $group, $translations, $taxonomy );
 	}
 
-	/**
-	 * @return array<string, array{array<string, mixed>}>
-	 */
+	/** @return array<string, array{string, ?string, array<string, int>, ?string}> */
 	public function invalid_maps(): array {
 		return array(
-			'unknown kind'          => array(
-				array(
-					'kind'         => 'comment',
-					'group'        => null,
-					'translations' => array(),
-					'taxonomy'     => null,
-				),
-			),
-			'empty with group'      => array(
-				array(
-					'kind'         => 'post',
-					'group'        => '10000000-0000-4000-8000-000000000001',
-					'translations' => array(),
-					'taxonomy'     => null,
-				),
-			),
-			'members without id'    => array(
-				array(
-					'kind'         => 'post',
-					'group'        => null,
-					'translations' => array( 'de' => 1 ),
-					'taxonomy'     => null,
-				),
-			),
-			'invalid UUID version'  => array(
-				array(
-					'kind'         => 'post',
-					'group'        => '10000000-0000-3000-8000-000000000001',
-					'translations' => array( 'de' => 1 ),
-					'taxonomy'     => null,
-				),
-			),
-			'invalid language'      => array(
-				array(
-					'kind'         => 'post',
-					'group'        => '10000000-0000-4000-8000-000000000001',
-					'translations' => array( 'DE' => 1 ),
-					'taxonomy'     => null,
-				),
-			),
-			'invalid object id'     => array(
-				array(
-					'kind'         => 'post',
-					'group'        => '10000000-0000-4000-8000-000000000001',
-					'translations' => array( 'de' => 0 ),
-					'taxonomy'     => null,
-				),
-			),
-			'post taxonomy'         => array(
-				array(
-					'kind'         => 'post',
-					'group'        => '10000000-0000-4000-8000-000000000001',
-					'translations' => array( 'de' => 1 ),
-					'taxonomy'     => 'category',
-				),
-			),
-			'term without taxonomy' => array(
-				array(
-					'kind'         => 'term',
-					'group'        => '10000000-0000-4000-8000-000000000001',
-					'translations' => array( 'de' => 1 ),
-					'taxonomy'     => null,
-				),
-			),
+			'unknown kind'          => array( 'comment', null, array(), null ),
+			'empty with group'      => array( 'post', self::UUID, array(), null ),
+			'members without id'    => array( 'post', null, array( 'de' => 1 ), null ),
+			'invalid UUID version'  => array( 'post', '10000000-0000-3000-8000-000000000001', array( 'de' => 1 ), null ),
+			'invalid language'      => array( 'post', self::UUID, array( 'DE' => 1 ), null ),
+			'invalid object id'     => array( 'post', self::UUID, array( 'de' => 0 ), null ),
+			'post taxonomy'         => array( 'post', self::UUID, array( 'de' => 1 ), 'category' ),
+			'term without taxonomy' => array( 'term', self::UUID, array( 'de' => 1 ), null ),
 		);
 	}
 }

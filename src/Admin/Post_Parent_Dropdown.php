@@ -11,10 +11,7 @@ namespace PressWOW\MultiLanguage\Admin;
 
 use PressWOW\MultiLanguage\Contracts\Hookable;
 use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
-use WP_Post;
-use WP_Screen;
 
-/** Supplies row and option languages for the native Quick Edit control. */
 final class Post_Parent_Dropdown implements Hookable {
 
 	public function __construct( private Content_Mode_Registry $types ) {}
@@ -25,42 +22,20 @@ final class Post_Parent_Dropdown implements Hookable {
 	}
 
 	public function dropdown_args( mixed $args, mixed $bulk = false ): mixed {
-		if ( ! is_array( $args ) ) {
-			return $args;
+		if ( is_array( $args ) && ! $bulk && $this->supports( is_scalar( $args['post_type'] ?? '' ) ? sanitize_key( (string) $args['post_type'] ) : '' ) ) {
+			$args['walker'] = new Post_Parent_Dropdown_Walker();
 		}
-		$post_type = is_scalar( $args['post_type'] ?? '' ) ? sanitize_key( (string) $args['post_type'] ) : '';
-		if ( $bulk || ! $this->supports( $post_type ) ) {
-			return $args;
-		}
-		$args['walker'] = new Post_Parent_Dropdown_Walker();
-
 		return $args;
 	}
 
 	public function row_classes( mixed $classes, mixed $_css_class = array(), mixed $post_id = 0 ): mixed {
-		unset( $_css_class );
-		if ( ! is_array( $classes ) || ! is_numeric( $post_id ) ) {
-			return $classes;
-		}
-		$post_id   = (int) $post_id;
-		$screen    = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
-		$post_type = $screen instanceof WP_Screen ? sanitize_key( (string) $screen->post_type ) : '';
-		if ( 'edit' !== ( $screen->base ?? '' ) || ! $this->supports( $post_type ) ) {
-			return $classes;
-		}
-		$post     = get_post( $post_id );
-		$values   = $post instanceof WP_Post ? get_object_vars( $post ) : array();
-		$language = sanitize_key( (string) ( $values['language'] ?? '' ) );
-		if ( '' !== $language ) {
-			$classes[] = 'pwmlang-language-' . $language;
-		}
-
-		return $classes;
+		$screen = List_Table_Support::screen();
+		$post   = is_array( $classes ) && is_numeric( $post_id ) && null !== $screen && 'edit' === $screen->base && $this->supports( sanitize_key( (string) $screen->post_type ) ) ? get_post( (int) $post_id ) : null;
+		$lang   = $post instanceof \WP_Post ? sanitize_key( (string) ( get_object_vars( $post )['language'] ?? '' ) ) : '';
+		return is_array( $classes ) && '' !== $lang ? array_merge( $classes, array( 'pwmlang-language-' . $lang ) ) : $classes;
 	}
 
 	private function supports( string $post_type ): bool {
-		return '' !== $post_type
-		&& $this->types->is_linked_post_type( $post_type )
-		&& is_post_type_hierarchical( $post_type );
+		return '' !== $post_type && $this->types->is_linked_post_type( $post_type ) && is_post_type_hierarchical( $post_type );
 	}
 }

@@ -3,14 +3,9 @@
 	<testsuites>
 		<testsuite name="PressWOW Multi-Language Integration">
 			<directory>tests/phpunit</directory>
-			<exclude>tests/phpunit/features/query</exclude>
 		</testsuite>
 		<testsuite name="PressWOW Multi-Language Unit">
 			<directory suffix="Test.php">qa/phpunittests/Unit</directory>
-			<exclude>qa/phpunittests/Unit/features/updates/Console_Update_Client_Test.php</exclude>
-		</testsuite>
-		<testsuite name="query">
-			<directory suffix="Test.php">tests/phpunit/features/query</directory>
 		</testsuite>
 	</testsuites>
 	<coverage>

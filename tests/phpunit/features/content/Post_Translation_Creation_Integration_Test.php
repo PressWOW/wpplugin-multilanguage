@@ -9,105 +9,48 @@ declare( strict_types=1 );
 
 use PressWOW\MultiLanguage\Content\Post_Language_Lifecycle;
 use PressWOW\MultiLanguage\Content\Post_Translation_Creator;
-use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
+use PressWOW\MultiLanguage\Database\After_Commit_Publications;
 use PressWOW\MultiLanguage\Database\Cache_Versions;
 use PressWOW\MultiLanguage\Database\Group_Lock;
 use PressWOW\MultiLanguage\Database\Post_Translation_Repository;
-use PressWOW\MultiLanguage\Database\Schema;
-use PressWOW\MultiLanguage\Database\Term_Translation_Repository;
 use PressWOW\MultiLanguage\Jobs\Job_Store;
-use PressWOW\MultiLanguage\Languages\Flag_Registry;
+use PressWOW\MultiLanguage\Languages\Language_Mutation_Barrier;
+use PressWOW\MultiLanguage\Modes\Content_Mode;
 use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
-use PressWOW\MultiLanguage\Languages\Language_Validator;
-use PressWOW\MultiLanguage\Sync\Field_Registry;
 use PressWOW\MultiLanguage\Sync\Sync_Engine;
 use PressWOW\MultiLanguage\Sync\Sync_Plan;
-use PressWOW\MultiLanguage\Modes\Configuration\Taxonomy_Registry;
 use PressWOW\MultiLanguage\Translations\Post_Translations;
 
-/**
- * Verifies saved, permission-safe, idempotent post translation creation.
- */
-final class Post_Translation_Creation_Integration_Test extends WP_UnitTestCase {
+final class Post_Translation_Creation_Integration_Test extends Integration_Test_Case {
+
+	use After_Commit_Assertion_Trait;
 
 	private const ABSENT_LINKED_META = 'pwmlang_test_absent_linked_value';
-
 	private Test_Language_Runtime $languages;
-
 	private Content_Mode_Registry $types;
-
 	private Post_Translation_Repository $repository;
-
 	private Post_Translations $translations;
-
 	private Post_Language_Lifecycle $lifecycle;
-
 	private Sync_Engine $sync;
+	/** @var array<int, int> */
+	private array $cleanup_ids = array();
 
 	public function set_up(): void {
 		global $wpdb;
-
 		parent::set_up();
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-		delete_option( Test_Language_Runtime::OPTION );
-		delete_option( Job_Store::OPTION );
-		delete_option( Sync_Engine::OPTION );
-		delete_option( Schema::VERSION_OPTION );
-		\PressWOW\MultiLanguage\Jobs\Job_Store::clear_locks( Test_Service_Factory::database() );
-		wp_cache_flush();
-		pwmlang_activate();
-		$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_post_translations" );
-		$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_term_translations" );
+		Job_Store::clear_locks( $wpdb );
 		add_post_type_support( 'post', 'page-attributes' );
-
-		$this->languages = Test_Service_Factory::languages();
-		foreach ( array( 'de', 'en', 'fr' ) as $position => $code ) {
-			$this->languages->add(
-				array(
-					'code'        => $code,
-					'locale'      => $code . '_CH',
-					'name'        => strtoupper( $code ),
-					'native_name' => strtoupper( $code ),
-					'direction'   => 'ltr',
-					'position'    => $position,
-					'active'      => true,
-					'flag'        => $code,
-				)
-			);
-		}
-		$this->languages->set_default( 'de' );
-		$settings                                       = get_option( Test_Language_Runtime::OPTION, array() );
-		$settings['post_type_modes']                    = array( 'post' => 'linked' );
-		$settings['taxonomy_modes']                     = array();
-		$settings['internal_gutenberg_post_types']      = array();
-		$settings['field_selections']['post']['post']   = array(
+		$post_sync = array(
 			'copy' => array( 'menu_order', 'status' ),
 			'link' => array( 'ping_status', 'status' ),
 		);
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
-
+		$this->seed_languages( array( 'de', 'en', 'fr' ), 'de', array( 'post' => Content_Mode::LINKED ), array(), array( 'post' => array( 'post' => $post_sync ) ) );
+		$this->languages    = Test_Service_Factory::languages();
 		$this->types        = Test_Service_Factory::modes();
 		$this->repository   = Explicit_Dependency_Test_Factory::posts( $wpdb );
-		$this->translations = Translation_Service_Test_Factory::posts(
-			$this->repository,
-			$this->languages->catalog,
-			$this->languages->availability,
-			new Cache_Versions(),
-			$wpdb
-		);
-		$this->lifecycle    = new Post_Language_Lifecycle( $this->types, $this->languages->catalog, $this->languages->availability, Test_Service_Factory::database(), new \PressWOW\MultiLanguage\Languages\Language_Mutation_Barrier( Test_Service_Factory::database() ) );
-		$sync_plan          = new Sync_Plan( Explicit_Dependency_Test_Factory::fields(), Explicit_Dependency_Test_Factory::settings() );
-		$term_repository    = Explicit_Dependency_Test_Factory::terms( $wpdb );
-		$group_lock         = new Group_Lock( $wpdb );
-		$this->sync         = Explicit_Dependency_Test_Factory::sync_engine(
-			$sync_plan,
-			$this->repository,
-			$term_repository,
-			$this->languages->catalog,
-			$this->languages->availability,
-			$group_lock,
-			$wpdb
-		);
+		$this->translations = Translation_Service_Test_Factory::posts( $this->repository, $this->languages->catalog, $this->languages->availability, new Cache_Versions(), $wpdb );
+		$this->lifecycle    = new Post_Language_Lifecycle( $this->types, $this->languages->catalog, $this->languages->availability, $wpdb, new Language_Mutation_Barrier( $wpdb ) );
+		$this->sync         = Explicit_Dependency_Test_Factory::sync_engine( new Sync_Plan( Explicit_Dependency_Test_Factory::fields(), Explicit_Dependency_Test_Factory::settings() ), $this->repository, Explicit_Dependency_Test_Factory::terms( $wpdb ), $this->languages->catalog, $this->languages->availability, new Group_Lock( $wpdb ), $wpdb );
 		$this->lifecycle->register_hooks();
 		$this->translations->register_hooks();
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
@@ -122,419 +65,269 @@ final class Post_Translation_Creation_Integration_Test extends WP_UnitTestCase {
 	}
 
 	public function test_creation_from_any_member_saves_nonempty_draft_copies_fields_links_and_publishes_event(): void {
-		global $wpdb;
-
-		$source = $this->lifecycle->with_language(
-			'en',
-			static fn(): int => self::factory()->post->create(
-				array(
-					'post_status'  => 'publish',
-					'post_title'   => 'Rock & Roll',
-					'post_content' => '<!-- wp:paragraph --><p>A &amp; B</p><!-- /wp:paragraph -->',
-					'post_excerpt' => '“Exact”',
-					'menu_order'   => 17,
-					'ping_status'  => 'closed',
-				)
-			)
-		);
-		$default_member = $this->lifecycle->with_language(
-			'de',
-			static fn(): int => self::factory()->post->create(
-				array(
-					'post_title'   => 'Deutsch',
-					'post_content' => 'Deutsch',
-					'ping_status'  => 'closed',
-				)
-			)
-		);
+		$source         = $this->create_post( 'en', 'Rock & Roll', '<!-- wp:paragraph --><p>A &amp; B</p><!-- /wp:paragraph -->', '“Exact”', 'publish', 17, 'closed' );
+		$default_member = $this->create_post( 'de', 'Deutsch', 'Deutsch', '', 'publish', 0, 'closed' );
 		$this->translations->attach( $default_member, 'de' );
 		$this->translations->attach( $source, 'en', $default_member );
-		$events   = array();
 		$promoted = array();
-		$listener = static function ( string $kind, int $from, int $to, string $language, string $taxonomy ) use ( &$events ): void {
-			$events[] = compact( 'kind', 'from', 'to', 'language', 'taxonomy' );
-		};
-		$status_listener = static function ( string $new_status, string $old_status, WP_Post $post ) use ( &$promoted ): void {
-			if ( 'Rock & Roll' === $post->post_title && 'publish' === $new_status && 'publish' !== $old_status ) {
-				$promoted[] = $post->ID;
+		$this->in_autocommit(
+			array( $source, $default_member ),
+			function () use ( $source, $default_member, &$promoted ): void {
+				$watcher                 = static function ( string $new_status, string $old_status, WP_Post $post ) use ( &$promoted ): void {
+					if ( 'Rock & Roll' === $post->post_title && 'publish' === $new_status && 'publish' !== $old_status ) {
+						$promoted[] = $post->ID;
+					}
+				};
+				list( $target, $events ) = $this->with_filter( 'transition_post_status', $watcher, fn(): array => $this->create_and_record( $source, 'fr' ), 20, 3 );
+				self::assertIsInt( $target );
+				$this->cleanup_ids[] = $target;
+				$copied              = get_post( $target );
+				self::assertInstanceOf( WP_Post::class, $copied );
+				self::assertSame( array(), $promoted, 'A new translation must never pass through a copied published status.' );
+				self::assertSame( array( 'draft', 'Rock & Roll', '<!-- wp:paragraph --><p>A &amp; B</p><!-- /wp:paragraph -->', '“Exact”', 17, 'closed', 'fr' ), array( $copied->post_status, $copied->post_title, $copied->post_content, $copied->post_excerpt, $copied->menu_order, $copied->ping_status, $this->post_language( $target ) ) );
+				self::assertSame(
+					array(
+						'de' => $default_member,
+						'en' => $source,
+						'fr' => $target,
+					),
+					$this->translations->get_map( $source )->translations()
+				);
+				self::assertSame( array( 1, array( 'post', $source, $target, 'fr', '' ) ), array( count( $events ), $events[0]['args'] ) );
 			}
-		};
-		add_action( 'pwmlang_translation_created', $listener, 10, 5 );
-		add_action( 'transition_post_status', $status_listener, 20, 3 );
-
-		try {
-			$target = $this->creator()->create( $source, 'fr' );
-		} finally {
-			if ( is_int( $target ?? null ) ) {
-				$wpdb->query( 'COMMIT' );
-				\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-				$wpdb->query( 'START TRANSACTION' );
-			}
-			remove_action( 'pwmlang_translation_created', $listener, 10 );
-			remove_action( 'transition_post_status', $status_listener, 20 );
-		}
-
-		self::assertIsInt( $target );
-		$copied = get_post( $target );
-		self::assertInstanceOf( WP_Post::class, $copied );
-		self::assertSame( 'draft', $copied->post_status );
-		self::assertSame( array(), $promoted, 'A new translation must never pass through a copied published status.' );
-		self::assertSame( 'Rock & Roll', $copied->post_title );
-		self::assertSame( '<!-- wp:paragraph --><p>A &amp; B</p><!-- /wp:paragraph -->', $copied->post_content );
-		self::assertSame( '“Exact”', $copied->post_excerpt );
-		self::assertSame( 17, $copied->menu_order );
-		self::assertSame( 'closed', $copied->ping_status );
-		self::assertSame( 'fr', $this->language( $target ) );
-		self::assertSame(
-			array( 'de' => $default_member, 'en' => $source, 'fr' => $target ),
-			$this->translations->get_map( $source )->translations()
-		);
-		self::assertSame(
-			array(
-				array(
-					'kind'     => 'post',
-					'from'     => $source,
-					'to'       => $target,
-					'language' => 'fr',
-					'taxonomy' => '',
-				),
-			),
-			$events
 		);
 	}
 
 	public function test_creation_without_default_member_initializes_linked_fields_from_oldest_member_with_save_hooks_active(): void {
-		$register_field = static function ( array $fields, string $post_type ): array {
-			if ( 'post' === $post_type ) {
-				$fields['absent_linked_value'] = array(
-					'key'      => 'absent_linked_value',
-					'label'    => 'Absent linked value',
-					'storage'  => 'post_meta',
-					'meta_key' => self::ABSENT_LINKED_META,
-					'copy'     => true,
-					'link'     => true,
-				);
-			}
-
-			return $fields;
-		};
-		add_filter( 'pwmlang_post_fields', $register_field, 10, 2 );
-		$source = $this->lifecycle->with_language(
-			'en',
-			static fn(): int => self::factory()->post->create(
-				array(
-					'post_title'  => 'Oldest linked source',
-					'ping_status' => 'closed',
-				)
-			)
+		$source = $this->create_post( 'en', 'Oldest linked source', ping_status: 'closed' );
+		$field  = array(
+			'key'      => 'absent_linked_value',
+			'label'    => 'Absent linked value',
+			'storage'  => 'post_meta',
+			'meta_key' => self::ABSENT_LINKED_META,
+			'copy'     => true,
+			'link'     => true,
 		);
-
-		add_action( 'save_post', array( $this->sync, 'post_saved' ), 30, 3 );
-		try {
-			$target = $this->creator()->create( $source, 'fr' );
-		} finally {
-			remove_action( 'save_post', array( $this->sync, 'post_saved' ), 30 );
-			remove_filter( 'pwmlang_post_fields', $register_field, 10 );
-		}
-
+		$target = $this->with_filter( 'pwmlang_post_fields', static fn( array $fields, string $post_type ): array => 'post' === $post_type ? array_merge( $fields, array( 'absent_linked_value' => $field ) ) : $fields, fn(): int|WP_Error => $this->with_filter( 'save_post', array( $this->sync, 'post_saved' ), fn(): int|WP_Error => $this->creator()->create( $source, 'fr' ), 30, 3 ), 10, 2 );
 		self::assertIsInt( $target );
-		self::assertFalse( metadata_exists( 'post', $source, self::ABSENT_LINKED_META ) );
 		self::assertSame( 'closed', get_post( $source )->ping_status, 'Translation creation must not overwrite the oldest member before initialization.' );
-		self::assertSame( 'closed', get_post( $target )->ping_status );
+		self::assertSame( array( false, 'closed' ), array( metadata_exists( 'post', $source, self::ABSENT_LINKED_META ), get_post( $target )->ping_status ) );
 	}
 
 	public function test_existing_target_is_returned_without_duplicate_or_event(): void {
-		$source = $this->source();
+		$source = $this->create_post( 'en' );
 		$first  = $this->creator()->create( $source, 'fr' );
 		self::assertIsInt( $first );
-		$count  = wp_count_posts( 'post' )->draft;
-		$events = 0;
-		$listen = static function () use ( &$events ): void {
-			++$events;
-		};
-		add_action( 'pwmlang_translation_created', $listen );
-
-		try {
-			$second = $this->creator()->create( $source, 'fr' );
-		} finally {
-			remove_action( 'pwmlang_translation_created', $listen );
-		}
-
-		self::assertSame( $first, $second );
-		self::assertSame( $count, wp_count_posts( 'post' )->draft );
-		self::assertSame( 0, $events );
+		$count                   = wp_count_posts( 'post' )->draft;
+		list( $second, $events ) = $this->create_and_record( $source, 'fr' );
+		self::assertSame( array( $first, $count, array() ), array( $second, wp_count_posts( 'post' )->draft, $events ) );
 	}
 
-	public function test_creation_preserves_an_untitled_empty_source_as_an_untitled_draft(): void {
-		$allow_empty = static fn(): bool => false;
-		add_filter( 'wp_insert_post_empty_content', $allow_empty, 10 );
-		try {
-			$source = $this->lifecycle->with_language(
-				'en',
-				static fn(): int|WP_Error => wp_insert_post(
-					array(
-						'post_type'   => 'post',
-						'post_status' => 'draft',
-					),
-					true
-				)
+	/**
+	 * @dataProvider empty_content_filter_cases
+	 */
+	public function test_empty_content_filter_controls_empty_draft_creation_and_insert_faults( bool $inject_fault ): void {
+		global $wpdb;
+		if ( ! $inject_fault ) {
+			$draft_args = array(
+				'post_type'   => 'post',
+				'post_status' => 'draft',
 			);
-		} finally {
-			remove_filter( 'wp_insert_post_empty_content', $allow_empty, 10 );
-		}
-		self::assertIsInt( $source );
-
-		$target = $this->creator()->create( $source, 'fr' );
-
-		self::assertIsInt( $target );
-		self::assertSame( 'draft', get_post_status( $target ) );
-		self::assertSame( '', get_post( $target )->post_title );
-		self::assertSame( '', get_post( $target )->post_content );
-		self::assertSame( 'fr', $this->language( $target ) );
-	}
-
-	public function test_final_post_insert_fault_overrides_empty_draft_allowance_without_leaving_a_target(): void {
-		global $wpdb;
-
-		$source = $this->lifecycle->with_language(
-			'en',
-			static fn(): int => self::factory()->post->create(
-				array( 'post_title' => '[PWMLANG E2E FAULT] post' )
-			)
-		);
-		$post_count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts}" );
-		$fault      = static function ( bool $maybe_empty, array $postarr ): bool {
-			return str_starts_with( (string) ( $postarr['post_title'] ?? '' ), '[PWMLANG E2E FAULT]' ) ? true : $maybe_empty;
-		};
-		add_filter( 'wp_insert_post_empty_content', $fault, PHP_INT_MAX, 2 );
-
-		try {
-			$result = $this->creator()->create( $source, 'fr' );
-		} finally {
-			remove_filter( 'wp_insert_post_empty_content', $fault, PHP_INT_MAX );
-		}
-
-		self::assertWPError( $result );
-		self::assertSame( 'pwmlang_translation_creation_failed', $result->get_error_code() );
-		self::assertSame( $post_count, (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts}" ) );
-		self::assertSame( array( 'en' => $source ), $this->translations->get_map( $source )->translations() );
-		self::assertNull( $this->translations->get_translation( $source, 'fr' ) );
-		self::assertSame(
-			array( $source ),
-			array_map(
-				'intval',
-				$wpdb->get_col( "SELECT post_id FROM {$wpdb->prefix}pwmlang_post_translations ORDER BY post_id" )
-			)
-		);
-	}
-
-	public function test_throwing_created_observer_cannot_compensate_a_durable_translation(): void {
-		global $wpdb;
-
-		$source = $this->source();
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-		$throw = static function (): void {
-			throw new RuntimeException( 'synthetic created observer failure' );
-		};
-		add_action( 'pwmlang_translation_created', $throw, 10, 4 );
-
-		try {
+			$source     = $this->with_filter( 'wp_insert_post_empty_content', static fn(): bool => false, fn(): int|WP_Error => $this->lifecycle->with_language( 'en', static fn(): int|WP_Error => wp_insert_post( $draft_args, true ) ) );
+			self::assertIsInt( $source );
 			$target = $this->creator()->create( $source, 'fr' );
 			self::assertIsInt( $target );
-			self::assertInstanceOf( WP_Post::class, get_post( $target ) );
-			self::assertSame( $target, $this->translations->get_translation( $source, 'fr' ) );
-		} finally {
-			remove_action( 'pwmlang_translation_created', $throw, 10 );
-			$wpdb->query( 'SET autocommit = 0' );
-			$wpdb->query( 'START TRANSACTION' );
+			self::assertSame( array( 'draft', '', '', 'fr' ), array( get_post_status( $target ), get_post( $target )->post_title, get_post( $target )->post_content, $this->post_language( $target ) ) );
+			return;
 		}
+		$source     = $this->create_post( 'en', '[PWMLANG E2E FAULT] post' );
+		$post_count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts}" );
+		$result     = $this->with_filter( 'wp_insert_post_empty_content', static fn( bool $maybe_empty, array $postarr ): bool => str_starts_with( (string) ( $postarr['post_title'] ?? '' ), '[PWMLANG E2E FAULT]' ) ? true : $maybe_empty, fn(): int|WP_Error => $this->creator()->create( $source, 'fr' ), PHP_INT_MAX, 2 );
+		self::assertWPError( $result );
+		self::assertSame( array( 'pwmlang_translation_creation_failed', $post_count, array( 'en' => $source ), null, array( $source ) ), array( $result->get_error_code(), (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts}" ), $this->translations->get_map( $source )->translations(), $this->translations->get_translation( $source, 'fr' ), array_map( 'intval', $wpdb->get_col( "SELECT post_id FROM {$wpdb->prefix}pwmlang_post_translations ORDER BY post_id" ) ) ) );
 	}
 
-	public function test_creation_requires_source_edit_and_target_create_capabilities(): void {
-		$source  = $this->source();
-		$creator = $this->creator();
-
-		wp_set_current_user( 0 );
-		$denied = $creator->create( $source, 'fr' );
-		self::assertWPError( $denied );
-		self::assertSame( 'pwmlang_cannot_edit_source', $denied->get_error_code() );
-
-		$user_id = self::factory()->user->create( array( 'role' => 'subscriber' ) );
-		wp_set_current_user( $user_id );
-		$denied = $creator->create( $source, 'fr' );
-		self::assertWPError( $denied );
-		self::assertSame( 'pwmlang_cannot_edit_source', $denied->get_error_code() );
-		self::assertNull( $this->translations->get_translation( $source, 'fr' ) );
+	/** @return array<string, array{bool}> */
+	public function empty_content_filter_cases(): array {
+		return array(
+			'untitled empty source preserved'   => array( false ),
+			'final insert fault leaves no rows' => array( true ),
+		);
 	}
 
-	public function test_creation_checks_the_target_types_mapped_create_posts_capability_separately(): void {
-		register_post_type(
-			'pwml_item',
-			array(
-				'public'       => true,
-				'show_in_rest' => true,
-				'supports'     => array( 'title', 'editor' ),
-				'capabilities' => array(
-					'edit_post'    => 'edit_pwml_item',
-					'read_post'    => 'read_pwml_item',
-					'delete_post'  => 'delete_pwml_item',
-					'edit_posts'   => 'edit_pwml_items',
-					'create_posts' => 'create_pwml_items',
-				),
-				'map_meta_cap' => false,
-			)
+	/**
+	 * @dataProvider autocommit_event_cases
+	 */
+	public function test_created_event_durability_and_observer_containment_in_autocommit( string $scenario ): void {
+		global $wpdb;
+		$source = $this->create_post( 'en' );
+		$this->in_autocommit(
+			array( $source ),
+			function () use ( $wpdb, $source, $scenario ): void {
+				if ( 'throwing_observer' === $scenario ) {
+					$target = $this->with_filter( 'pwmlang_translation_created', static fn(): never => throw new RuntimeException( 'synthetic created observer failure' ), fn(): int|WP_Error => $this->creator()->create( $source, 'fr' ), 10, 4 );
+					self::assertIsInt( $target );
+					$this->cleanup_ids[] = $target;
+					self::assertInstanceOf( WP_Post::class, get_post( $target ) );
+					self::assertSame( $target, $this->translations->get_translation( $source, 'fr' ) );
+					return;
+				}
+				$wpdb->query( 'START TRANSACTION' );
+				list( $target, $events ) = $this->create_and_record( $source, 'fr' );
+				self::assertIsInt( $target );
+				self::assertGreaterThan( 0, After_Commit_Publications::pending_publications( $wpdb ) );
+				$wpdb->query( 'ROLLBACK' );
+				After_Commit_Publications::discard_deferred( $wpdb );
+				self::assertSame( array(), $events );
+			}
 		);
-		$settings                       = get_option( Test_Language_Runtime::OPTION, array() );
-		$settings['post_type_modes'] = array(
-			'post'      => 'linked',
-			'pwml_item' => 'linked',
+	}
+
+	/** @return array<string, array{string}> */
+	public function autocommit_event_cases(): array {
+		return array(
+			'throwing observer cannot undo durable target' => array( 'throwing_observer' ),
+			'deferred event discarded on outer rollback'   => array( 'outer_rollback' ),
 		);
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
-		$source = $this->lifecycle->with_language(
-			'en',
-			static fn(): int => self::factory()->post->create(
+	}
+
+	/**
+	 * @dataProvider capability_denial_cases
+	 */
+	public function test_creation_enforces_source_edit_and_target_create_capabilities( string $scenario, string $expected_code ): void {
+		if ( 'mapped_create' === $scenario ) {
+			register_post_type(
+				'pwml_item',
 				array(
-					'post_type'  => 'pwml_item',
-					'post_title' => 'Restricted source',
+					'public'       => true,
+					'show_in_rest' => true,
+					'supports'     => array( 'title', 'editor' ),
+					'capabilities' => array(
+						'edit_post'    => 'edit_pwml_item',
+						'read_post'    => 'read_pwml_item',
+						'delete_post'  => 'delete_pwml_item',
+						'edit_posts'   => 'edit_pwml_items',
+						'create_posts' => 'create_pwml_items',
+					),
+					'map_meta_cap' => false,
 				)
-			)
-		);
-		$user_id = self::factory()->user->create( array( 'role' => 'subscriber' ) );
-		$user    = get_user_by( 'id', $user_id );
-		self::assertInstanceOf( WP_User::class, $user );
-		$user->add_cap( 'edit_pwml_item' );
-		wp_set_current_user( $user_id );
-		self::assertTrue( current_user_can( 'edit_post', $source ) );
-		self::assertFalse( current_user_can( 'create_pwml_items' ) );
-
+			);
+			$this->types->set_post_mode( 'pwml_item', Content_Mode::LINKED );
+			$source = $this->create_post( 'en', 'Restricted source', post_type: 'pwml_item' );
+			$user   = get_user_by( 'id', self::factory()->user->create( array( 'role' => 'subscriber' ) ) );
+			self::assertInstanceOf( WP_User::class, $user );
+			$user->add_cap( 'edit_pwml_item' );
+			wp_set_current_user( $user->ID );
+			// phpcs:ignore WordPress.WP.Capabilities.Unknown -- Custom capability registered above on pwml_item.
+			self::assertSame( array( true, false ), array( current_user_can( 'edit_post', $source ), current_user_can( 'create_pwml_items' ) ) );
+		} else {
+			$source = $this->create_post( 'en' );
+			wp_set_current_user( 'logged_out' === $scenario ? 0 : self::factory()->user->create( array( 'role' => 'subscriber' ) ) );
+		}
 		$result = $this->creator()->create( $source, 'fr' );
 		self::assertWPError( $result );
-		self::assertSame( 'pwmlang_cannot_create_target', $result->get_error_code() );
+		self::assertSame( array( $expected_code, null ), array( $result->get_error_code(), $this->translations->get_translation( $source, 'fr' ) ) );
 	}
 
-	public function test_failure_deletes_only_the_created_draft_and_preserves_source_content(): void {
-		$source = $this->source();
+	/** @return array<string, array{string, string}> */
+	public function capability_denial_cases(): array {
+		return array(
+			'logged out'          => array( 'logged_out', 'pwmlang_cannot_edit_source' ),
+			'subscriber'          => array( 'subscriber', 'pwmlang_cannot_edit_source' ),
+			'mapped create_posts' => array( 'mapped_create', 'pwmlang_cannot_create_target' ),
+		);
+	}
+
+	/**
+	 * @dataProvider creation_failure_compensation_cases
+	 */
+	public function test_creation_failure_compensation_respects_promotion_state( bool $promote ): void {
+		$source = $this->create_post( 'en' );
 		$before = get_post( $source );
 		self::assertInstanceOf( WP_Post::class, $before );
 		$seen_target = 0;
-		$creator     = $this->creator(
-			static function ( string $stage, int $target_id ) use ( &$seen_target ): void {
-				if ( 'attached' === $stage ) {
-					$seen_target = $target_id;
-					throw new RuntimeException( 'synthetic copy failure' );
-				}
-			}
-		);
-
-		$result = $creator->create( $source, 'fr' );
-
-		self::assertWPError( $result );
-		self::assertSame( 'pwmlang_translation_creation_failed', $result->get_error_code() );
-		self::assertGreaterThan( 0, $seen_target );
-		self::assertNull( get_post( $seen_target ) );
-		self::assertNull( $this->repository->find_by_object( $seen_target ) );
-		self::assertSame( $before->post_title, get_post( $source )->post_title );
-		self::assertSame( $before->post_content, get_post( $source )->post_content );
-		self::assertSame( array( 'en' => $source ), $this->translations->get_map( $source )->translations() );
-	}
-
-	public function test_failure_never_deletes_a_created_post_that_was_promoted_by_a_hook(): void {
-		$source      = $this->source();
-		$seen_target = 0;
-		$creator     = $this->creator(
-			static function ( string $stage, int $target_id ) use ( &$seen_target ): void {
+		$result      = $this->creator(
+			static function ( string $stage, int $target_id ) use ( &$seen_target, $promote ): void {
 				if ( 'attached' !== $stage ) {
 					return;
 				}
 				$seen_target = $target_id;
-				$result      = wp_update_post(
+				if ( $promote && wp_update_post(
 					array(
 						'ID'          => $target_id,
 						'post_status' => 'publish',
 					),
 					true
-				);
-				if ( $result instanceof WP_Error ) {
+				) instanceof WP_Error ) {
 					throw new RuntimeException( 'synthetic promotion failed' );
 				}
-				throw new RuntimeException( 'synthetic post-promotion failure' );
+				throw new RuntimeException( $promote ? 'synthetic post-promotion failure' : 'synthetic copy failure' );
 			}
-		);
-
-		$result = $creator->create( $source, 'fr' );
-
+		)->create( $source, 'fr' );
 		self::assertWPError( $result );
-		self::assertSame( 'pwmlang_translation_creation_incomplete', $result->get_error_code() );
 		self::assertGreaterThan( 0, $seen_target );
-		self::assertSame( 'publish', get_post_status( $seen_target ) );
-		self::assertNotNull( $this->repository->find_by_object( $seen_target ) );
-		self::assertSame( $seen_target, $result->get_error_data()['target_id'] ?? 0 );
-		self::assertTrue( $result->get_error_data()['recoverable'] ?? false );
+		if ( $promote ) {
+			self::assertNotNull( $this->repository->find_by_object( $seen_target ) );
+			self::assertSame( array( 'pwmlang_translation_creation_incomplete', 'publish', $seen_target, true ), array( $result->get_error_code(), get_post_status( $seen_target ), $result->get_error_data()['target_id'] ?? 0, $result->get_error_data()['recoverable'] ?? false ) );
+		} else {
+			self::assertSame( array( 'pwmlang_translation_creation_failed', null, null, $before->post_title, $before->post_content, array( 'en' => $source ) ), array( $result->get_error_code(), get_post( $seen_target ), $this->repository->find_by_object( $seen_target ), get_post( $source )->post_title, get_post( $source )->post_content, $this->translations->get_map( $source )->translations() ) );
+		}
 	}
 
-	public function test_created_event_waits_for_outer_commit_and_is_discarded_on_rollback(): void {
-		global $wpdb;
+	/** @return array<string, array{bool}> */
+	public function creation_failure_compensation_cases(): array {
+		return array(
+			'unpromoted draft deleted' => array( false ),
+			'promoted post preserved'  => array( true ),
+		);
+	}
 
-		$source = $this->source();
-		$events = 0;
-		$listen = static function () use ( &$events ): void {
-			++$events;
-		};
-		add_action( 'pwmlang_translation_created', $listen );
+	/** @return array{0: int|WP_Error|null, 1: array<int, array<string, mixed>>} */
+	private function create_and_record( int $source, string $language ): array {
+		$target = null;
+		$events = $this->record_actions(
+			array( 'pwmlang_translation_created' ),
+			function () use ( $source, $language, &$target ): void {
+				$target = $this->creator()->create( $source, $language );
+			}
+		);
+		return array( $target, $events );
+	}
 
-		try {
-			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			$wpdb->query( 'START TRANSACTION' );
-			$target = $this->creator()->create( $source, 'fr' );
-			self::assertIsInt( $target );
-			self::assertSame( 0, $events );
-			self::assertGreaterThan( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb ) );
-			$wpdb->query( 'ROLLBACK' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-			self::assertSame( 0, $events );
-		} finally {
-			remove_action( 'pwmlang_translation_created', $listen );
-		}
+	/** @param array<int, int> $initial_ids Post IDs to clean up after autocommit execution. */
+	private function in_autocommit( array $initial_ids, callable $callback ): void {
+		$this->cleanup_ids = $initial_ids;
+		$this->without_test_transaction(
+			$callback,
+			function (): void {
+				foreach ( $this->cleanup_ids as $post_id ) {
+					wp_delete_post( $post_id, true );
+				}
+			}
+		);
 	}
 
 	private function creator( ?callable $checkpoint = null ): Post_Translation_Creator {
 		global $wpdb;
-
-		return new Post_Translation_Creator(
-			$this->types,
-			$this->languages->catalog,
-			$this->languages->availability,
-			$this->translations,
-			$this->sync,
-			$this->lifecycle,
-			$wpdb,
-			$checkpoint
-		);
+		return new Post_Translation_Creator( $this->types, $this->languages->catalog, $this->languages->availability, $this->translations, $this->sync, $this->lifecycle, $wpdb, $checkpoint );
 	}
 
-	private function source(): int {
-		return $this->lifecycle->with_language(
-			'en',
-			static fn(): int => self::factory()->post->create(
-				array(
-					'post_title'   => 'Source',
-					'post_content' => '<!-- wp:paragraph --><p>Content</p><!-- /wp:paragraph -->',
-					'post_excerpt' => 'Excerpt',
-				)
-			)
+	private function create_post( string $language, string $title = 'Source', string $content = '<!-- wp:paragraph --><p>Content</p><!-- /wp:paragraph -->', string $excerpt = 'Excerpt', string $status = 'publish', int $menu_order = 0, string $ping_status = 'open', string $post_type = 'post' ): int {
+		$args = array(
+			'post_type'    => $post_type,
+			'post_status'  => $status,
+			'post_title'   => $title,
+			'post_content' => $content,
+			'post_excerpt' => $excerpt,
+			'menu_order'   => $menu_order,
+			'ping_status'  => $ping_status,
 		);
+		return $this->lifecycle->with_language( $language, static fn(): int => self::factory()->post->create( $args ) );
 	}
 
-	private function language( int $post_id ): ?string {
+	private function post_language( int $post_id ): ?string {
 		global $wpdb;
-
-		$value = $wpdb->get_var(
-			$wpdb->prepare( 'SELECT language FROM %i WHERE ID = %d', $wpdb->posts, $post_id )
-		);
-
+		$value = $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE ID = %d', $wpdb->posts, $post_id ) );
 		return is_string( $value ) ? $value : null;
 	}
 }

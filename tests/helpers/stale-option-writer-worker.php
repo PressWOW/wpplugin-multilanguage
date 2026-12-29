@@ -1,41 +1,34 @@
 <?php
 /**
  * Wait behind the mutation barrier, then attempt one stale option write.
+ *
+ * @package PressWOW\MultiLanguage\Tests
  */
 
 declare( strict_types=1 );
 
-if ( 7 !== $argc ) {
-	exit( 2 );
-}
+use PressWOW\MultiLanguage\Languages\Language_Availability;
+use PressWOW\MultiLanguage\Languages\Language_Mutation_Barrier;
+use PressWOW\MultiLanguage\Options\Option_Value_Repository;
+use PressWOW\MultiLanguage\Options\Settings_Repository;
 
-$wp_root     = $argv[1];
-$plugin_root = $argv[2];
-$language    = $argv[3];
-$prefix      = $argv[4];
-$trigger     = $argv[5];
-$result_file = $argv[6];
+require_once __DIR__ . '/support/worker-barrier.php';
 
+[ , $wp_root, $plugin_root, $language, $prefix, $trigger, $result_file ] = pwmlang_worker_argv( array( 7 ) );
 require rtrim( $wp_root, '/\\' ) . '/wp-load.php';
 require_once rtrim( $plugin_root, '/\\' ) . '/vendor/autoload.php';
 global $wpdb;
 $wpdb->set_prefix( $prefix );
-
-while ( ! file_exists( $trigger ) ) {
-	usleep( 10000 );
-}
+pwmlang_worker_wait_for_file( $trigger, 30.0 );
 
 try {
-	$languages = new PressWOW\MultiLanguage\Languages\Language_Availability(
-		new PressWOW\MultiLanguage\Options\Settings_Repository( $wpdb )
-	);
-	$values = new PressWOW\MultiLanguage\Options\Option_Value_Repository(
+	$values = new Option_Value_Repository(
 		database: $wpdb,
-		barrier: new PressWOW\MultiLanguage\Languages\Language_Mutation_Barrier( $wpdb ),
-		languages: $languages
+		barrier: new Language_Mutation_Barrier( $wpdb ),
+		languages: new Language_Availability( new Settings_Repository( $wpdb ) )
 	);
 	$values->write( $language, 'blogname', '', 'stale' );
-	file_put_contents( $result_file, 'written' );
+	pwmlang_worker_write_file( $result_file, 'written' );
 } catch ( Throwable $error ) {
-	file_put_contents( $result_file, get_class( $error ) );
+	pwmlang_worker_write_file( $result_file, get_class( $error ) );
 }

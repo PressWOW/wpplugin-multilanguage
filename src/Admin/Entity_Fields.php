@@ -5,7 +5,7 @@
  * @package PressWOW\MultiLanguage
  */
 
-declare( strict_types = 1 );
+declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\Admin;
 
@@ -13,15 +13,9 @@ use PressWOW\MultiLanguage\Contracts\Hookable;
 use PressWOW\MultiLanguage\Languages\Language_Catalog;
 use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
 
-/**
- * Registers DataViews `language` entity fields for REST-exposed linked post types.
- */
 final class Entity_Fields implements Hookable {
 
-	public function __construct(
-		private Content_Mode_Registry $types,
-		private Language_Catalog $catalog
-	) {}
+	public function __construct( private Content_Mode_Registry $types, private Language_Catalog $catalog ) {}
 
 	public function register_hooks(): void {
 		add_action( 'wp_entity_fields_api_init', array( $this, 'register_fields' ) );
@@ -35,31 +29,16 @@ final class Entity_Fields implements Hookable {
 				'label' => $language->name,
 			);
 		}
-
-		if ( array() === $elements ) {
-			return;
-		}
-
-		$rest_post_types = array_flip( get_post_types( array( 'show_in_rest' => true ), 'names' ) );
-		foreach ( $this->types->linked_post_types() as $post_type ) {
-			if ( ! isset( $rest_post_types[ $post_type ] ) ) {
-				continue;
-			}
-
-			wp_register_entity_fields(
-				'presswow-multilanguage',
-				'postType',
-				$post_type,
-				array(
-					array(
-						'id'            => 'language',
-						'type'          => 'text',
-						'label'         => __( 'Language', 'presswow-multilanguage' ),
-						'enableSorting' => false,
-						'elements'      => $elements,
-					),
-				)
-			);
+		$post_types = array() === $elements ? array() : array_intersect( $this->types->linked_post_types(), get_post_types( array( 'show_in_rest' => true ), 'names' ) );
+		$field      = array() === $post_types ? array() : array(
+			'id'            => 'language',
+			'type'          => 'text',
+			'label'         => __( 'Language', 'presswow-multilanguage' ),
+			'enableSorting' => false,
+			'elements'      => $elements,
+		);
+		foreach ( $post_types as $post_type ) {
+			wp_register_entity_fields( 'presswow-multilanguage', 'postType', $post_type, array( $field ) );
 		}
 	}
 }

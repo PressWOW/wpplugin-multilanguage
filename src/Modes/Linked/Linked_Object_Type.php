@@ -1,9 +1,5 @@
 <?php
-/**
- * Typed linked-mode object kind and identifier.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
@@ -11,17 +7,12 @@ namespace PressWOW\MultiLanguage\Modes\Linked;
 
 use DomainException;
 
-/** Immutable identity for one post type or taxonomy transition. */
-final class Linked_Object_Type {
+final readonly class Linked_Object_Type {
 
 	private const POST = 'post';
-
 	private const TERM = 'term';
 
-	private function __construct(
-		private string $kind,
-		private string $identifier
-	) {
+	private function __construct( private string $kind, private string $identifier ) {
 		if ( 1 !== preg_match( '/^[a-z0-9_-]+$/D', $identifier ) ) {
 			throw new DomainException( 'The content type identifier is invalid.' );
 		}

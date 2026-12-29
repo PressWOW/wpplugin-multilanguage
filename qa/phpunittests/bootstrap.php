@@ -15,4 +15,4 @@ if ( ! is_readable( $autoload ) ) {
 
 require_once $autoload;
 require_once __DIR__ . '/Support/php-worker-command.php';
-require_once __DIR__ . '/Support/field-registry-factory.php';
+require_once __DIR__ . '/Support/wordpress-stubs.php';

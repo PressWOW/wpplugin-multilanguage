@@ -1,15 +1,10 @@
 <?php
-/**
- * Cross-language reference result.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\Content\Reference;
 
-/** Immutable typed result shared by every protected reference caller. */
 final readonly class Reference_Resolution {
 
 	public const REASON_NONE                    = 'none';
@@ -17,12 +12,7 @@ final readonly class Reference_Resolution {
 	public const REASON_UNAVAILABLE             = 'unavailable';
 	public const REASON_UNKNOWN_TARGET_LANGUAGE = 'unknown_target_language';
 
-	public function __construct(
-		private Reference_Kind $kind,
-		private Reference_Outcome $outcome,
-		private int $object_id,
-		private string $reason
-	) {}
+	public function __construct( public Reference_Kind $kind, public Reference_Outcome $outcome, public int $object_id, public string $reason ) {}
 
 	public function kind(): Reference_Kind {
 		return $this->kind;

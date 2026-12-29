@@ -21,7 +21,6 @@ use PressWOW\MultiLanguage\Languages\Language_Validator;
 use PressWOW\MultiLanguage\Lifecycle\Activation_Service;
 use PressWOW\MultiLanguage\Lifecycle\Deactivation_Service;
 use PressWOW\MultiLanguage\Media\Attachment_Reference_Index;
-use PressWOW\MultiLanguage\Media\Attachment_Reference_Index_Initializer;
 use PressWOW\MultiLanguage\Modes\Configuration\Taxonomy_Registry;
 use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
 use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
@@ -41,16 +40,15 @@ final class Lifecycle_Module {
 		$after_commit          = new After_Commit_Publications( $wpdb, $transaction );
 		$settings              = new Settings_Repository( $wpdb, transaction: $transaction, publications: $after_commit );
 		$schema                = new Schema( $wpdb );
-		$attachment_references = new Attachment_Reference_Index( $wpdb, $schema );
-		$attachment_init       = new Attachment_Reference_Index_Initializer( $wpdb, $attachment_references );
 		$language_validator    = new Language_Validator( new Flag_Registry() );
 		$language_catalog      = new Language_Catalog( $language_validator, $settings );
 		$language_availability = new Language_Availability( $settings );
 		$modes                 = new Content_Mode_Registry( new Type_Registry(), new Taxonomy_Registry(), $settings );
+		$attachment_references = new Attachment_Reference_Index( $wpdb, $schema, $modes );
 		$runner                = new Job_Runner( new Job_Store( $wpdb ), $wpdb );
 		$rewrite_manager       = new Rewrite_Manager( $language_catalog, $modes, $wpdb );
 
-		$this->activation   = new Activation_Service( $schema, $attachment_init, $runner, $rewrite_manager );
+		$this->activation   = new Activation_Service( $schema, $attachment_references, $runner, $rewrite_manager );
 		$this->deactivation = new Deactivation_Service( $wpdb, $language_catalog, $language_availability );
 
 		return $this;

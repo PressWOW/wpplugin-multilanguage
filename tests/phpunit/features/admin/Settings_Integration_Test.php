@@ -7,470 +7,255 @@
 
 declare( strict_types=1 );
 
-require_once dirname( __DIR__, 2 ) . '/support/Settings_Page_Factory.php';
-
 use PressWOW\MultiLanguage\Admin\Admin_Assets;
 use PressWOW\MultiLanguage\Admin\Language_Deletion_Page;
-use PressWOW\MultiLanguage\Admin\Settings\Field_Target_Catalog;
-use PressWOW\MultiLanguage\Admin\Settings_Page;
-use PressWOW\MultiLanguage\Admin\Settings_Validator;
 use PressWOW\MultiLanguage\Admin\Operations_Status;
+use PressWOW\MultiLanguage\Admin\Settings\Fields_Tab;
+use PressWOW\MultiLanguage\Admin\Settings_Page;
 use PressWOW\MultiLanguage\Content\Post_Language_Lifecycle;
-use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
 use PressWOW\MultiLanguage\Database\Cache_Versions;
-use PressWOW\MultiLanguage\Database\Post_Translation_Repository;
-use PressWOW\MultiLanguage\Database\Schema;
 use PressWOW\MultiLanguage\Jobs\Job;
-use PressWOW\MultiLanguage\Jobs\Job_Controller;
 use PressWOW\MultiLanguage\Jobs\Job_Runner;
 use PressWOW\MultiLanguage\Jobs\Job_Store;
-use PressWOW\MultiLanguage\Languages\Flag_Registry;
-use PressWOW\MultiLanguage\Languages\Language_Commands;
-use PressWOW\MultiLanguage\Languages\Language_Validator;
-use PressWOW\MultiLanguage\Media\Attachment_Field_Registry;
-use PressWOW\MultiLanguage\Media\Attachment_Metadata_Synchronizer;
-use PressWOW\MultiLanguage\Media\Attachment_Translator;
-use PressWOW\MultiLanguage\Modes\Content_Mode;
-use PressWOW\MultiLanguage\Options\Settings_Repository;
-use PressWOW\MultiLanguage\Settings\Settings_Authorization;
-use PressWOW\MultiLanguage\Settings\Settings_Commands;
-use PressWOW\MultiLanguage\Sync\Field_Registry;
+use PressWOW\MultiLanguage\Languages\Language_Mutation_Barrier;
 use PressWOW\MultiLanguage\Modes\Configuration\Taxonomy_Registry;
-use PressWOW\MultiLanguage\Translations\Post_Translations;
+use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
+use PressWOW\MultiLanguage\Modes\Content_Mode;
+use PressWOW\MultiLanguage\Settings\Settings_Commands;
 
-final class Settings_Integration_Test extends WP_UnitTestCase {
+final class Settings_Integration_Test extends Integration_Test_Case {
 
 	public function set_up(): void {
 		parent::set_up();
-		delete_option( Test_Language_Runtime::OPTION );
-		delete_option( Job_Store::OPTION );
-		delete_option( Schema::VERSION_OPTION );
-		pwmlang_activate();
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
 	}
 
-	public function test_validator_sanitizes_field_selections_against_registered_capabilities(): void {
-		$validator = new Settings_Validator();
-		$result    = $validator->field_selections(
-			array(
-				'copy' => array( 'title', 'guid', '<script>' ),
-				'link' => array( 'status', 'content' ),
-			),
-			array(
-				'title'  => array(
-					'copy' => true,
-					'link' => false,
-				),
-				'status' => array(
-					'copy' => true,
-					'link' => true,
-				),
-			)
-		);
-
-		self::assertSame( array( 'title' ), $result['copy'] );
-		self::assertSame( array( 'status' ), $result['link'] );
+	public function tear_down(): void {
+		unset( $_GET['tab'], $_GET['language'] );
+		$_POST    = array();
+		$_REQUEST = array();
+		$this->reset_assets();
+		set_current_screen( 'front' );
+		parent::tear_down();
 	}
 
 	public function test_settings_page_has_four_native_tabs_and_no_wizard(): void {
-		$page = Settings_Page_Factory::create(
-			Test_Service_Factory::languages()
-		);
-		$page->register_settings();
-		do_action( 'admin_menu' );
-		ob_start();
-		$page->render_page();
-		$html = (string) ob_get_clean();
-
-		self::assertStringContainsString( 'pwmlang-settings__tabs', $html );
-		foreach ( array( 'Languages', 'Content Types', 'Copy Rules', 'Background Tasks' ) as $label ) {
-			self::assertStringContainsString( $label, $html );
-		}
+		$html = $this->render_settings( Settings_Page_Factory::create( Test_Service_Factory::languages() ) );
+		$this->assert_contains_all( $html, array( 'data-pwmlang-settings', 'data-pwmlang-tabs', 'role="tablist"', '_wpnonce', 'tab=languages', 'tab=content', 'tab=fields', 'tab=operations' ) );
 		self::assertStringNotContainsStringIgnoringCase( 'wizard', $html );
-		self::assertStringContainsString( '_wpnonce', $html );
-		self::assertStringContainsString( 'role="tablist"', $html );
-		self::assertArrayHasKey( 'pwmlang_languages', $GLOBALS['wp_settings_sections'][ Settings_Page::MENU_SLUG . '-languages' ] ?? array() );
-		self::assertNotEmpty( $GLOBALS['wp_settings_fields'][ Settings_Page::MENU_SLUG . '-languages' ]['pwmlang_languages'] ?? array() );
 	}
 
-	public function test_language_actions_use_independent_forms_and_non_add_buttons_skip_blank_required_fields(): void {
-		$languages = Test_Service_Factory::languages();
-		$languages->add( $this->language( 'de', 0 ) );
-		$languages->add( $this->language( 'en', 1 ) );
-		$languages->set_default( 'de' );
-		$page = Settings_Page_Factory::create( $languages );
-		$page->register_settings();
-		$_GET['tab'] = 'languages';
-		ob_start();
-		$page->render_page();
-		$html = (string) ob_get_clean();
-		unset( $_GET['tab'] );
-
-		self::assertSame( 1, substr_count( $html, '<form ' ) );
-		self::assertStringNotContainsString( 'Save languages', $html );
-		self::assertStringNotContainsString( 'language_settings_snapshot', $html );
-		self::assertMatchesRegularExpression( '/class="button button-primary"[^>]*data-pwmlang-save-language="de"[^>]*>Done</', $html );
-		self::assertStringContainsString( '<summary class="button button-primary">Add language</summary>', $html );
-		self::assertStringContainsString( 'data-pwmlang-delete-language="en"', $html );
+	public function test_language_tab_renders_inline_editors_controls_and_add_form(): void {
+		$html = $this->render_settings( Settings_Page_Factory::create( $this->seed_language_runtime( 'de' ) ), 'languages' );
+		$this->assert_contains_all( $html, array( 'data-pwmlang-language-settings', 'data-pwmlang-language-order', 'data-pwmlang-language-row="de"', 'data-pwmlang-language-editor="de"', 'data-pwmlang-drag-handle', 'data-pwmlang-save-language="de"', 'data-pwmlang-delete-language="en"' ) );
 		self::assertMatchesRegularExpression( '/data-pwmlang-delete-language="de"[^>]*hidden/', $html );
-		self::assertStringContainsString( 'Choose another default language before deleting this language.', $html );
-		self::assertStringContainsString( 'data-pwmlang-language-order', $html );
-		self::assertStringContainsString( 'data-pwmlang-language-settings', $html );
-		self::assertStringContainsString( 'data-pwmlang-language-row="de"', $html );
-		self::assertStringContainsString( 'data-pwmlang-language-editor="de"', $html );
-		self::assertStringContainsString( 'name="language_order[]" value="de"', $html );
-		self::assertStringNotContainsString( 'name="positions[de]"', $html );
-		self::assertStringNotContainsString( 'aria-label="DE order"', $html );
-		self::assertStringContainsString( 'class="pwmlang-flag-picker" aria-label="DE flag"', $html );
+		self::assertMatchesRegularExpression( '/data-pwmlang-default-delete-note="en"[^>]*hidden/', $html );
+		self::assertDoesNotMatchRegularExpression( '/data-pwmlang-default-delete-note="de"[^>]*hidden/', $html );
 		self::assertMatchesRegularExpression( '/name="languages\[de\]\[flag\]" value="de"\s+checked/', $html );
 		self::assertStringNotContainsString( '<select name="languages[de][flag]"', $html );
 	}
 
-	public function test_empty_language_page_offers_grouped_presets_without_an_empty_table(): void {
+	public function test_empty_language_page_offers_presets_without_an_empty_table(): void {
 		$languages = Test_Service_Factory::languages();
 		$page      = Settings_Page_Factory::create( $languages );
-		$page->register_settings();
-		ob_start();
-		$page->render_page();
-		$html = (string) ob_get_clean();
-
-		self::assertStringContainsString( 'Add your first language', $html );
+		$html      = $this->render_settings( $page );
 		self::assertStringNotContainsString( 'class="wp-list-table', $html );
-		self::assertStringContainsString( '<optgroup label="German">', $html );
-		self::assertStringContainsString( 'Switzerland', $html );
-		self::assertSame( 12, substr_count( $html, 'type="radio" name="language[flag]"' ) );
-		self::assertStringContainsString( 'class="pwmlang-flag-picker" aria-label="Flag"', $html );
-		self::assertStringContainsString( '/assets/flags/de.svg', $html );
+		$this->assert_contains_all( $html, array( 'data-pwmlang-language-preset', 'value="de_de_ch"', 'type="radio" name="language[flag]"', '/assets/flags/de.svg' ) );
 		self::assertStringNotContainsString( '<select name="language[flag]"', $html );
 
-		$_POST['language'] = array(
-			'preset' => 'de_de_ch',
-			'active' => '1',
-		);
+		$_POST['language'] = array_combine( array( 'preset', 'active' ), array( 'de_de_ch', '1' ) );
 		$page->process_action( 'languages', 'add_language' );
-
-		self::assertSame( 'de_CH', $languages->get( 'de' )?->locale );
-		self::assertSame( 'Deutsch', $languages->get( 'de' )?->native_name );
+		self::assertSame( 'de_CH', $languages->catalog->get( 'de' )?->locale );
+		self::assertSame( 'Deutsch', $languages->catalog->get( 'de' )?->native_name );
 	}
 
-	public function test_language_deletion_page_explains_reassignment_and_stages_the_existing_job(): void {
+	public function test_language_deletion_page_renders_confirmation_stages_job_and_rejects_invalid_targets(): void {
 		[ $page, $languages, $jobs ] = $this->language_deletion_fixture();
 		$_GET['language']            = 'de';
-		ob_start();
-		$page->render();
-		$html = (string) ob_get_clean();
-		unset( $_GET['language'] );
-
-		self::assertStringContainsString( 'Delete language', $html );
-		self::assertStringContainsString( 'Move existing content to', $html );
-		self::assertStringContainsString( 'Posts, pages, media, terms, and comments are preserved.', $html );
-		self::assertStringContainsString( 'detached from that group', $html );
-		self::assertStringContainsString( 'Language-specific option values are removed.', $html );
-		self::assertStringContainsString( 'data-pwmlang-confirm-language-deletion', $html );
-		self::assertMatchesRegularExpression( '/<option value="en">EN<\/option>/', $html );
+		$html                        = $this->capture( static fn() => $page->render() );
+		$this->assert_contains_all( $html, array( 'data-pwmlang-language-deletion-page', 'data-pwmlang-confirm-language-deletion', 'name="replacement"' ) );
+		self::assertMatchesRegularExpression( '/<option value="en">/', $html );
 		self::assertStringNotContainsString( '<option value="de">', $html );
 
-		try {
-			$page->process_deletion( 'de', '' );
-			self::fail( 'Deletion without a replacement was accepted.' );
-		} catch ( DomainException $error ) {
-			self::assertStringContainsString( 'different active language', $error->getMessage() );
-		}
-
+		$this->assert_throws( DomainException::class, static fn() => $page->process_deletion( 'de', '' ) );
 		$page->process_deletion( 'de', 'en' );
 		self::assertSame( 'deleting', $languages->mutations->mutation( 'de' )['state'] ?? null );
 		self::assertFalse( $languages->catalog->get( 'de' )?->active ?? true );
-		self::assertTrue(
-			array_reduce(
-				$jobs->all(),
-				static fn( bool $found, Job $job ): bool => $found || 'language-delete' === $job->type(),
-				false
-			)
-		);
-	}
+		self::assertTrue( array_reduce( $jobs->all(), static fn( bool $found, Job $job ): bool => $found || 'language-delete' === $job->type(), false ) );
 
-	public function test_language_deletion_page_rejects_default_missing_and_reserved_languages(): void {
+		delete_option( Test_Language_Runtime::OPTION );
+		delete_option( Job_Store::OPTION );
 		[ $page, $languages ] = $this->language_deletion_fixture();
-		foreach ( array( 'en', 'zz' ) as $code ) {
+		$languages->commands->add( self::language( 'it', position: 2 ) );
+		$assert_rejected = function ( string $code ) use ( $page ): void {
 			$_GET['language'] = $code;
-			ob_start();
-			$page->render();
-			$html = (string) ob_get_clean();
-			self::assertStringNotContainsString( 'data-pwmlang-confirm-language-deletion', $html );
-			self::assertStringContainsString( 'notice-error', $html );
-		}
-
-		$languages->add( $this->language( 'it', 2 ) );
+			$err_html         = $this->capture( static fn() => $page->render() );
+			self::assertStringNotContainsString( 'data-pwmlang-confirm-language-deletion', $err_html );
+			self::assertStringContainsString( 'data-pwmlang-error="1"', $err_html );
+		};
+		$assert_rejected( 'en' );
+		$assert_rejected( 'zz' );
 		$languages->mutations->plan_delete( 'de', 'it', 'reserved-delete' );
-		$_GET['language'] = 'it';
-		ob_start();
-		$page->render();
-		$html = (string) ob_get_clean();
-		unset( $_GET['language'] );
-
-		self::assertStringContainsString( 'background language operation is running', $html );
-		self::assertStringNotContainsString( 'data-pwmlang-confirm-language-deletion', $html );
+		$assert_rejected( 'it' );
 	}
 
-	public function test_field_page_displays_effective_defaults_and_unchanged_save_preserves_them(): void {
-		[ $page, $types ] = $this->page( true );
-		$types->activator->activate_post_type( 'post' );
-		$types->activator->activate_post_type( 'attachment' );
-		$_GET['tab'] = 'fields';
-		ob_start();
-		$page->render_page();
-		$html = (string) ob_get_clean();
-		unset( $_GET['tab'] );
-
-		self::assertMatchesRegularExpression( '/<input type="checkbox" name="fields\\[post\\]\\[post\\]\\[copy\\]\\[\\]" value="title"(?=[^>]*checked)(?![^>]*disabled)[^>]*>/', $html );
-		self::assertMatchesRegularExpression( '/<input type="checkbox" name="fields\\[post\\]\\[post\\]\\[copy\\]\\[\\]" value="author"(?=[^>]*checked)(?![^>]*disabled)[^>]*>/', $html );
-		self::assertMatchesRegularExpression( '/<input type="checkbox" name="fields\\[post\\]\\[post\\]\\[link\\]\\[\\]" value="author"(?=[^>]*checked)(?![^>]*disabled)[^>]*>/', $html );
-		self::assertMatchesRegularExpression( '/<input type="checkbox" name="fields\\[post\\]\\[post\\]\\[copy\\]\\[\\]" value="status"(?![^>]*checked)[^>]*>/', $html );
-		self::assertMatchesRegularExpression( '/<input type="checkbox" name="fields\\[post\\]\\[post\\]\\[link\\]\\[\\]" value="status"(?![^>]*checked)[^>]*>/', $html );
-		self::assertMatchesRegularExpression( '/<input type="checkbox" name="fields\\[attachment\\]\\[attachment\\]\\[link\\]\\[\\]" value="attached_file"(?=[^>]*checked)(?=[^>]*disabled)[^>]*>/', $html );
-		$settings                                     = get_option( Test_Language_Runtime::OPTION, array() );
-		$settings['field_selections']['post']['page'] = array(
-			'copy' => array( 'title', 'content', 'excerpt' ),
-			'link' => array( 'status' ),
-		);
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
-		$_POST['fields'] = array(
-			'post' => array(
-				'post' => array(
-					'copy' => array( 'title', 'content', 'excerpt' ),
-					'link' => array(),
-				),
-			),
-		);
-		$page->process_action( 'fields', 'save_fields' );
-		$settings = get_option( Test_Language_Runtime::OPTION, array() );
-		self::assertSame( array( 'title', 'content', 'excerpt' ), $settings['field_selections']['post']['post']['copy'] ?? null );
-		self::assertSame( array( 'status' ), $settings['field_selections']['post']['page']['link'] ?? null );
-	}
-
-	public function test_field_target_catalog_owns_order_labels_and_available_definitions(): void {
-		[ , $types ] = $this->page( true );
+	public function test_field_page_displays_effective_defaults_target_order_and_preserves_other_types(): void {
+		[ $page, $types, , , , $commands ] = $this->page( true );
 		$types->activator->activate_post_type( 'post' );
 		$types->activator->activate_post_type( 'attachment' );
 		$types->activator->activate_taxonomy( 'category' );
 
-		$targets = ( new Field_Target_Catalog(
-			$types->modes,
-			Explicit_Dependency_Test_Factory::fields(),
-			new Attachment_Field_Registry()
-		) )->enabled_targets();
-
-		self::assertSame(
-			array(
-				array( 'attachment', 'attachment', 'Media' ),
-				array( 'post', 'post', 'Posts' ),
-				array( 'term', 'category', 'Categories' ),
-			),
-			array_map(
-				static fn( array $target ): array => array( $target['kind'], $target['type'], $target['label'] ),
-				$targets
-			)
-		);
+		$targets = ( new Fields_Tab( $types->modes, Explicit_Dependency_Test_Factory::fields(), Explicit_Dependency_Test_Factory::settings(), $commands ) )->enabled_targets();
+		self::assertSame( array( array( 'attachment', 'attachment' ), array( 'post', 'post' ), array( 'term', 'category' ) ), array_map( static fn( array $t ): array => array( $t['kind'], $t['type'] ), $targets ) );
 		self::assertArrayHasKey( 'attached_file', $targets[0]['definitions'] );
 		self::assertArrayHasKey( 'title', $targets[1]['definitions'] );
 		self::assertArrayHasKey( 'name', $targets[2]['definitions'] );
+
+		$html = $this->render_settings( $page, 'fields' );
+		foreach ( array( array( 'post', 'post', 'copy', 'title', true, false ), array( 'post', 'post', 'copy', 'author', true, false ), array( 'post', 'post', 'link', 'author', true, false ), array( 'post', 'post', 'copy', 'status', false, null ), array( 'post', 'post', 'link', 'status', false, null ), array( 'attachment', 'attachment', 'link', 'attached_file', true, true ) ) as [ $kind, $type, $mode, $field, $checked, $disabled ] ) {
+			$c = $checked ? '(?=[^>]*checked)' : '(?![^>]*checked)';
+			$d = null === $disabled ? '' : ( $disabled ? '(?=[^>]*disabled)' : '(?![^>]*disabled)' );
+			self::assertMatchesRegularExpression( sprintf( '/<input type="checkbox" name="fields\\[%s\\]\\[%s\\]\\[%s\\]\\[\\]" value="%s"%s%s[^>]*>/', $kind, $type, $mode, $field, $c, $d ), $html );
+		}
+
+		$settings                                     = get_option( Test_Language_Runtime::OPTION, array() );
+		$settings['field_selections']['post']['page'] = array_combine( array( 'copy', 'link' ), array( array( 'title', 'content', 'excerpt' ), array( 'status' ) ) );
+		update_option( Test_Language_Runtime::OPTION, $settings, false );
+		$_POST['fields'] = array( 'post' => array( 'post' => array_combine( array( 'copy', 'link' ), array( array( 'title', 'content', 'excerpt' ), array() ) ) ) );
+		$page->process_action( 'fields', 'save_fields' );
+		$saved = get_option( Test_Language_Runtime::OPTION, array() );
+		self::assertSame( array( 'title', 'content', 'excerpt' ), $saved['field_selections']['post']['post']['copy'] ?? null );
+		self::assertSame( array( 'status' ), $saved['field_selections']['post']['page']['link'] ?? null );
 	}
 
-	public function test_settings_actions_cover_language_crud_content_toggles_and_operation_controls(): void {
-		[ $page, $types, $jobs, $controller, $operations ] = $this->page();
-		$_POST['language']                                 = $this->language( 'de', 0 );
-		$page->process_action( 'languages', 'add_language' );
-		$_POST['language'] = $this->language( 'en', 1 );
-		$page->process_action( 'languages', 'add_language' );
-		$_POST['language'] = $this->language( 'it', 2 );
-		$page->process_action( 'languages', 'add_language' );
-		$_POST = array(
-			'languages'                  => array(
-				'de' => array_merge( $this->language( 'de', 0 ), array( 'locale' => 'de_DE' ) ),
-				'en' => $this->language( 'en', 1 ),
-				'it' => $this->language( 'it', 2 ),
-			),
-			'language_order'             => array( 'en', 'de', 'it' ),
-			'active'                     => array( 'de', 'en' ),
-			'default_language'           => 'en',
-			'language_settings_snapshot' => $this->current_language_snapshot(),
-		);
-		$page->process_action( 'languages', 'save_languages' );
-		self::assertSame( 'de_DE', ( Test_Service_Factory::languages() )->get( 'de' )?->locale );
-		self::assertSame( 'en', ( Test_Service_Factory::languages() )->default()?->code );
-		self::assertSame( array( 'en', 'de', 'it' ), array_keys( ( Test_Service_Factory::languages() )->all() ) );
-		self::assertFalse( ( Test_Service_Factory::languages() )->get( 'it' )?->active ?? true );
+	public function test_fields_tab_preserves_colon_and_dot_keys_and_ignores_hostile_nested_arrays(): void {
+		[ $page, $types ] = $this->page( true );
+		$types->activator->activate_post_type( 'post' );
+		$types->activator->activate_taxonomy( 'category' );
 
-		[ $post_modes, $term_modes ] = $this->content_mode_maps(
-			array( 'post', 'page' ),
-			array( 'category', 'post_tag' )
+		$taxonomy_filter = static fn( array $registrations ): array => array_merge(
+			$registrations,
+			array( 'category' => array_combine( array( 'copy', 'link' ), array( true, true ) ) )
 		);
-		$_POST                       = array(
-			'post_type_modes' => $post_modes,
-			'taxonomy_modes'  => $term_modes,
+		$field_filter    = static fn( array $fields ): array => array_merge(
+			$fields,
+			array(
+				'acme.summary:v1' => array(
+					'key'      => 'acme.summary:v1',
+					'label'    => 'Summary',
+					'storage'  => 'post_meta',
+					'meta_key' => 'acme_summary',
+					'copy'     => true,
+					'link'     => true,
+				),
+			)
 		);
-		$page->process_action( 'content', 'save_content_types' );
-		self::assertTrue( $types->modes->is_linked_post_type( 'post' ) );
-		self::assertTrue( $types->modes->is_linked_post_type( 'page' ) );
-		self::assertTrue( $types->modes->is_linked_taxonomy( 'category' ) );
-		self::assertTrue( $types->modes->is_linked_taxonomy( 'post_tag' ) );
+
+		add_filter( 'pwmlang_post_taxonomy_assignments', $taxonomy_filter );
+		add_filter( 'pwmlang_post_fields', $field_filter );
+		try {
+			$_POST['fields'] = array(
+				'post' => array(
+					'post' => array(
+						'copy' => array( 'title', 'taxonomy_assignment:category', 'acme.summary:v1' ),
+						'link' => array( 'taxonomy_assignment:category', 'acme.summary:v1' ),
+					),
+				),
+			);
+			$page->process_action( 'fields', 'save_fields' );
+			$saved = get_option( Test_Language_Runtime::OPTION, array() );
+			self::assertSame( array( 'title', 'taxonomy_assignment:category', 'acme.summary:v1' ), $saved['field_selections']['post']['post']['copy'] ?? null );
+			self::assertSame( array( 'taxonomy_assignment:category', 'acme.summary:v1' ), $saved['field_selections']['post']['post']['link'] ?? null );
+
+			$_POST['fields'] = array(
+				'post' => array(
+					'post' => array(
+						'copy' => array( array( 'nested' ), 'title' ),
+						'link' => array( array( 'deep' => array( 'bad' ) ), 'author' ),
+					),
+				),
+				array( 'nested' ),
+			);
+			$page->process_action( 'fields', 'save_fields' );
+			$saved = get_option( Test_Language_Runtime::OPTION, array() );
+			self::assertSame( array( 'title' ), $saved['field_selections']['post']['post']['copy'] ?? null );
+			self::assertSame( array( 'author' ), $saved['field_selections']['post']['post']['link'] ?? null );
+
+			$_POST['fields'] = array( array( 'nested' ) );
+			$page->process_action( 'fields', 'save_fields' );
+			$saved = get_option( Test_Language_Runtime::OPTION, array() );
+			self::assertSame( array(), $saved['field_selections']['post']['post']['copy'] ?? null );
+			self::assertSame( array(), $saved['field_selections']['post']['post']['link'] ?? null );
+		} finally {
+			remove_filter( 'pwmlang_post_fields', $field_filter );
+			remove_filter( 'pwmlang_post_taxonomy_assignments', $taxonomy_filter );
+		}
+	}
+
+	public function test_settings_actions_cover_language_commands_content_toggles_and_operation_controls(): void {
+		[ $page, $types, $jobs, , $operations, $commands ] = $this->page();
+		foreach ( array( 'de', 'en', 'it' ) as $position => $code ) {
+			$_POST['language'] = self::language( $code, position: $position );
+			$page->process_action( 'languages', 'add_language' );
+		}
+		$commands->update_language( 'de', array( 'locale' => 'de_DE' ) );
+		$commands->set_default_language( 'en' );
+		$commands->reorder_languages( array( 'en', 'de', 'it' ) );
+		$commands->activate_language( 'it', false );
+
+		$fresh = Test_Service_Factory::languages();
+		self::assertSame( array( 'de_DE', 'en', array( 'en', 'de', 'it' ), false ), array( $fresh->catalog->get( 'de' )?->locale, $fresh->catalog->default()?->code, array_keys( $fresh->catalog->all() ), $fresh->catalog->get( 'it' )?->active ?? true ) );
+
+		[ $post_modes, $term_modes ] = $this->content_mode_maps( array( 'post', 'page' ), array( 'category', 'post_tag' ) );
+		$this->submit_content_modes( $page, $post_modes, $term_modes );
+		self::assertTrue( $types->modes->is_linked_post_type( 'post' ) && $types->modes->is_linked_post_type( 'page' ) );
+		self::assertTrue( $types->modes->is_linked_taxonomy( 'category' ) && $types->modes->is_linked_taxonomy( 'post_tag' ) );
 
 		$failed = Job::create( 'synthetic', array(), 'failed-admin-job' )->start()->record_error( 'failed', true );
 		$jobs->save( $failed );
-		ob_start();
-		$operations->render();
-		$failed_html = (string) ob_get_clean();
-		self::assertStringContainsString( 'name="job_id" value="' . $failed->id() . '"', $failed_html );
-		self::assertStringContainsString( 'name="pwmlang_action" value="retry_job"', $failed_html );
+		$this->assert_contains_all( $this->capture( static fn() => $operations->render() ), array( 'name="job_id" value="' . $failed->id() . '"', 'name="pwmlang_action" value="retry_job"' ) );
 		self::assertTrue( $operations->retry( $failed->id() ) );
-		$_POST = array(
-			'languages'                  => array(
-				'en' => $this->language( 'en', 0 ),
-				'de' => array_merge(
-					$this->language( 'de', 1 ),
-					array(
-						'code'   => 'fr',
-						'locale' => 'de_DE',
-					)
-				),
-				'it' => $this->language( 'it', 2 ),
-			),
-			'language_order'             => array( 'en', 'de', 'it' ),
-			'active'                     => array( 'en', 'de' ),
-			'default_language'           => 'en',
-			'language_settings_snapshot' => $this->current_language_snapshot(),
-		);
-		$page->process_action( 'languages', 'save_languages' );
-		$change = '';
-		foreach ( $jobs->all() as $job ) {
-			if ( 'language-code-change' === $job->type() ) {
-				$change = $job->id();
-			}
-		}
-		self::assertNotSame( '', $change );
-		ob_start();
-		$operations->render();
-		$operation_html = (string) ob_get_clean();
-		self::assertStringContainsString( 'name="job_id" value="' . $change . '"', $operation_html );
-		self::assertStringContainsString( 'name="pwmlang_action" value="cancel_job"', $operation_html );
-		self::assertStringContainsString( '_wpnonce', $operation_html );
-		$delete_started = Job::create(
-			'language-delete',
-			array(
-				'language'     => 'it',
-				'replacement'  => 'en',
-				'phase'        => 0,
-				'phase_cursor' => 0,
-			),
-			'started-language-delete'
-		)->start()->advance_with_payload(
-			array(
-				'language'     => 'it',
-				'replacement'  => 'en',
-				'phase'        => 1,
-				'phase_cursor' => 1,
-			),
-			1,
-			1,
-			array(),
-			false,
-			1
-		);
-		$jobs->save( $delete_started );
-		ob_start();
-		$operations->render();
-		$started_html = (string) ob_get_clean();
-		self::assertStringContainsString( 'started-language-delete', $started_html );
-		self::assertMatchesRegularExpression( '/<tr[^>]+data-pwmlang-job-id="started-language-delete"[^>]*>.*?<\/tr>/s', $started_html );
-		preg_match( '/<tr[^>]+data-pwmlang-job-id="started-language-delete"[^>]*>(.*?)<\/tr>/s', $started_html, $started_job );
-		self::assertStringNotContainsString( 'value="cancel_job"', $started_job[1] ?? '' );
-		$_POST = array(
-			'job_id'        => $change,
-			'language_code' => 'de',
-		);
+
+		$change_id = $commands->change_language_code( 'de', 'fr' );
+		$this->assert_contains_all( $this->capture( static fn() => $operations->render() ), array( 'name="job_id" value="' . $change_id . '"', 'name="pwmlang_action" value="cancel_job"', '_wpnonce' ) );
+
+		$payload = array_combine( array( 'language', 'replacement', 'phase', 'phase_cursor' ), array( 'it', 'en', 0, 0 ) );
+		$jobs->save( Job::create( 'language-delete', $payload, 'started-language-delete' )->start()->advance_with_payload( array_merge( $payload, array_combine( array( 'phase', 'phase_cursor' ), array( 1, 1 ) ) ), 1, 1, array(), false, 1 ) );
+		preg_match( '/<tr[^>]+data-pwmlang-job-id="started-language-delete"[^>]*>(.*?)<\/tr>/s', $this->capture( static fn() => $operations->render() ), $started_job );
+		self::assertNotEmpty( $started_job );
+		self::assertStringNotContainsString( 'value="cancel_job"', $started_job[1] );
+
+		$_POST = array_combine( array( 'job_id', 'language_code' ), array( $change_id, 'de' ) );
 		$page->process_action( 'operations', 'cancel_job' );
-		self::assertSame( 'cancelling', ( Test_Service_Factory::languages() )->mutation( 'de' )['state'] ?? null );
-		$_POST = array( 'replacement' => array( 'it' => 'en' ) );
-		$page->process_action( 'languages', 'delete_it' );
-		wp_cache_delete( Test_Language_Runtime::OPTION, 'options' );
-		wp_cache_delete( 'alloptions', 'options' );
-		wp_cache_delete( 'notoptions', 'options' );
-		wp_cache_delete( 'registry', Test_Language_Runtime::CACHE_GROUP );
-		self::assertSame( 'deleting', ( Test_Service_Factory::languages() )->mutation( 'it' )['state'] ?? null );
+		self::assertSame( 'cancelling', Test_Service_Factory::languages()->mutations->mutation( 'de' )['state'] ?? null );
+
+		$commands->delete_language( 'it', 'en' );
+		$this->clear_settings_caches();
+		self::assertSame( 'deleting', Test_Service_Factory::languages()->mutations->mutation( 'it' )['state'] ?? null );
 	}
 
 	public function test_content_mode_form_rejects_incomplete_and_extra_maps_atomically(): void {
 		[ $page, $types ] = $this->page( true );
 		$types->activator->activate_post_type( 'post' );
 		$types->activator->activate_taxonomy( 'category' );
-		$post_registry          = new Type_Registry();
-		$term_registry          = new Taxonomy_Registry();
-		$post_modes             = array_fill_keys(
-			array_values( array_filter( get_post_types( array( 'show_ui' => true ), 'names' ), fn( string $type ): bool => $post_registry->can_enable( $type ) ) ),
-			'off'
-		);
-		$term_modes             = array_fill_keys(
-			array_values( array_filter( get_taxonomies( array( 'show_ui' => true ), 'names' ), fn( string $taxonomy ): bool => $term_registry->can_configure( $taxonomy ) ) ),
-			'off'
-		);
-		$post_modes['post']     = 'linked';
-		$term_modes['category'] = 'linked';
-		$before                 = get_option( Test_Language_Runtime::OPTION );
+		[ $post_modes, $term_modes ] = $this->content_mode_maps( array( 'post' ), array( 'category' ) );
+		$before                      = get_option( Test_Language_Runtime::OPTION );
 
-		$missing_post = $post_modes;
-		unset( $missing_post[ array_key_first( $missing_post ) ] );
-		$missing_term = $term_modes;
-		unset( $missing_term[ array_key_first( $missing_term ) ] );
-		$extra_post                    = $post_modes;
-		$extra_post['pwmlang_unknown'] = 'linked';
-		$extra_term                    = $term_modes;
-		$extra_term['pwmlang_unknown'] = 'linked';
-		$invalid_maps                  = array(
-			array( $missing_post, $term_modes ),
-			array( $post_modes, $missing_term ),
-			array( $extra_post, $term_modes ),
-			array( $post_modes, $extra_term ),
-		);
-
-		foreach ( $invalid_maps as [ $posts, $terms ] ) {
-			$_POST = array(
-				'post_type_modes' => $posts,
-				'taxonomy_modes'  => $terms,
-			);
-			try {
-				$page->process_action( 'content', 'save_content_types' );
-				self::fail( 'An incomplete or extra content-mode map was accepted.' );
-			} catch ( DomainException ) {
-				self::assertSame( $before, get_option( Test_Language_Runtime::OPTION ) );
-			}
+		foreach ( array( array( array_slice( $post_modes, 1, null, true ), $term_modes ), array( $post_modes, array_slice( $term_modes, 1, null, true ) ), array( array_merge( $post_modes, array( 'pwmlang_unknown' => 'linked' ) ), $term_modes ), array( $post_modes, array_merge( $term_modes, array( 'pwmlang_unknown' => 'linked' ) ) ) ) as [ $posts, $terms ] ) {
+			$this->assert_throws( DomainException::class, fn() => $this->submit_content_modes( $page, $posts, $terms ) );
+			self::assertSame( $before, get_option( Test_Language_Runtime::OPTION ) );
 		}
 	}
 
 	public function test_content_mode_batch_prevalidates_every_transition_before_writing(): void {
-		register_post_type(
-			'pwml_classic',
-			array(
-				'show_ui'      => true,
-				'show_in_rest' => false,
-				'supports'     => array( 'editor' ),
-			)
-		);
+		register_post_type( 'pwml_classic', array_combine( array( 'show_ui', 'show_in_rest', 'supports' ), array( true, false, array( 'editor' ) ) ) );
 		try {
 			[ $page, $types ]            = $this->page( true );
 			[ $post_modes, $term_modes ] = $this->content_mode_maps( array( 'post', 'pwml_classic' ), array() );
 			$before                      = get_option( Test_Language_Runtime::OPTION );
-			$_POST                       = array(
-				'post_type_modes' => $post_modes,
-				'taxonomy_modes'  => $term_modes,
-			);
-
-			try {
-				$page->process_action( 'content', 'save_content_types' );
-				self::fail( 'A late invalid content transition was accepted.' );
-			} catch ( DomainException ) {
-				self::assertSame( $before, get_option( Test_Language_Runtime::OPTION ) );
-				self::assertFalse( $types->modes->is_linked_post_type( 'post' ) );
-			}
+			$this->assert_throws( DomainException::class, fn() => $this->submit_content_modes( $page, $post_modes, $term_modes ) );
+			self::assertSame( $before, get_option( Test_Language_Runtime::OPTION ) );
+			self::assertFalse( $types->modes->is_linked_post_type( 'post' ) );
 		} finally {
 			unregister_post_type( 'pwml_classic' );
 		}
@@ -478,807 +263,371 @@ final class Settings_Integration_Test extends WP_UnitTestCase {
 
 	public function test_content_mode_batch_reports_exact_completed_identifiers_on_apply_failure(): void {
 		$languages = Test_Service_Factory::languages();
-		$languages->add( $this->language( 'de', 0 ) );
-		$languages->set_default( 'de' );
+		$languages->commands->add( self::language( 'de', position: 0 ) );
+		$languages->commands->set_default( 'de' );
 		$jobs     = Job_Store_Test_Factory::create();
 		$settings = Explicit_Dependency_Test_Factory::settings();
 		$modes    = Test_Service_Factory::modes( settings_repository: $settings );
-		$linked   = Test_Service_Factory::linked_activator(
-			$languages,
-			$jobs,
-			after_type_lock: static function ( string $kind, string $identifier ): void {
-				if ( 'term' === $kind && 'category' === $identifier ) {
-					throw new RuntimeException( 'Injected taxonomy transition failure.' );
+		$linked   = Test_Service_Factory::linked_activator( $languages, $jobs, after_type_lock: static fn( string $kind, string $id ) => 'term' === $kind && 'category' === $id ? throw new RuntimeException( 'Injected taxonomy transition failure.' ) : null, settings_repository: $settings, modes: $modes );
+		$commands = new Settings_Commands( $languages->commands, Job_Runtime_Factory::create( $languages, $jobs, $modes )->controller, $linked->transitioner(), $settings, static fn(): bool => true );
+
+		$error = $this->assert_throws( DomainException::class, static fn() => $commands->transition_content_modes( array( 'post' => Content_Mode::LINKED ), array( 'category' => Content_Mode::LINKED ) ) );
+		self::assertStringContainsString( 'post:post', $error->getMessage() );
+		self::assertTrue( $modes->is_linked_post_type( 'post' ) );
+		self::assertFalse( $modes->is_linked_taxonomy( 'category' ) );
+	}
+
+	/** @dataProvider job_capacity_rollback_cases */
+	public function test_job_store_capacity_exhaustion_rolls_back_atomically( string $scenario, int $reserve_slots ): void {
+		$this->with_attachment_fixture(
+			function ( Test_Language_Runtime $languages, Test_Mode_Runtime $types, Job_Store $jobs, Job_Test_Runtime $controller ) use ( $scenario, $reserve_slots ): void {
+				$this->fill_job_store( $jobs, Job_Store::JOB_LIMIT - $reserve_slots );
+				if ( 'admin_add_active' === $scenario ) {
+					$_POST = array( 'language' => self::language( 'fr', position: 2 ) );
+					$this->expect_runtime_rollback( fn() => $this->settings_page( $languages, $types, $jobs, $controller )->process_action( 'languages', 'add_language' ) );
+					self::assertNull( $languages->catalog->get( 'fr' ) );
+				} elseif ( 'code_change' === $scenario ) {
+					$this->expect_runtime_rollback( static fn() => $controller->controller->change_code( 'de', 'fr' ) );
+					self::assertNull( $languages->mutations->mutation( 'de' ) );
+				} elseif ( 'enable_attachment' === $scenario ) {
+					$this->expect_runtime_rollback( static fn() => $types->activator->activate_post_type( 'attachment' ) );
+					self::assertFalse( $types->modes->is_linked_post_type( 'attachment' ) );
+				} elseif ( 'rest_activate' === $scenario ) {
+					self::assertSame( 500, $this->rest_settings( array_combine( array( 'action', 'code', 'active' ), array( 'activate_language', 'en', true ) ) )->get_status() );
+					self::assertFalse( $languages->catalog->get( 'en' )?->active ?? true );
+					self::assertCount( Job_Store::JOB_LIMIT, $jobs->all() );
 				}
 			},
-			settings_repository: $settings,
-			modes: $modes
+			'enable_attachment' !== $scenario
 		);
-		$runtime  = Job_Runtime_Factory::create( $languages, $jobs, $modes );
-		$commands = new Settings_Commands(
-			new Settings_Authorization( static fn(): bool => true ),
-			$languages->commands,
-			$runtime->controller,
-			$linked->transitioner(),
-			$settings
-		);
-
-		try {
-			$commands->transition_content_modes(
-				array( 'post' => Content_Mode::LINKED ),
-				array( 'category' => Content_Mode::LINKED )
-			);
-			self::fail( 'An injected content transition failure was ignored.' );
-		} catch ( DomainException $error ) {
-			self::assertStringContainsString( 'Completed: post:post.', $error->getMessage() );
-			self::assertTrue( $modes->is_linked_post_type( 'post' ) );
-			self::assertFalse( $modes->is_linked_taxonomy( 'category' ) );
-		}
 	}
 
-	public function test_language_save_is_all_or_nothing_when_late_validation_fails(): void {
-		[ $page ] = $this->page( true );
-		$before   = get_option( Test_Language_Runtime::OPTION );
-		$_POST    = array(
-			'languages'                  => array(
-				'de' => array_merge( $this->language( 'de', 0 ), array( 'name' => 'Must not persist' ) ),
-				'en' => $this->language( 'en', 1 ),
-			),
-			'language_order'             => array( 'de', 'en' ),
-			'active'                     => array( 'de', 'en' ),
-			'default_language'           => 'xx',
-			'language_settings_snapshot' => $this->current_language_snapshot(),
-		);
-
-		try {
-			$page->process_action( 'languages', 'save_languages' );
-			self::fail( 'An invalid default was accepted.' );
-		} catch ( DomainException ) {
-			self::assertSame( $before, get_option( Test_Language_Runtime::OPTION ) );
-		}
-	}
-
-	public function test_stale_language_form_rejects_disjoint_field_edit_without_changing_settings_or_jobs(): void {
-		[ $page, , $jobs ] = $this->page( true );
-		$stale_snapshot    = $this->current_language_snapshot();
-		$_POST             = array(
-			'languages'                  => array(
-				'de' => $this->language( 'de', 0 ),
-				'en' => array_merge( $this->language( 'en', 1 ), array( 'name' => 'English Concurrent A' ) ),
-			),
-			'language_order'             => array( 'de', 'en' ),
-			'active'                     => array( 'de', 'en' ),
-			'default_language'           => 'de',
-			'language_settings_snapshot' => $stale_snapshot,
-		);
-		$page->process_action( 'languages', 'save_languages' );
-		$after_first_save = get_option( Test_Language_Runtime::OPTION );
-		$jobs_after_first = $jobs->all();
-
-		$_POST = array(
-			'languages'                  => array(
-				'de' => $this->language( 'de', 0 ),
-				'en' => array_merge( $this->language( 'en', 1 ), array( 'native_name' => 'English Concurrent B' ) ),
-			),
-			'language_order'             => array( 'de', 'en' ),
-			'active'                     => array( 'de', 'en' ),
-			'default_language'           => 'de',
-			'language_settings_snapshot' => $stale_snapshot,
-		);
-
-		try {
-			$page->process_action( 'languages', 'save_languages' );
-			self::fail( 'A stale language settings form was accepted.' );
-		} catch ( DomainException $error ) {
-			self::assertStringContainsString( 'Reload the page', $error->getMessage() );
-			self::assertSame( $after_first_save, get_option( Test_Language_Runtime::OPTION ) );
-			self::assertSame( $jobs_after_first, $jobs->all() );
-			self::assertSame( 'English Concurrent A', $after_first_save['languages']['en']['name'] ?? null );
-			self::assertSame( 'EN', $after_first_save['languages']['en']['native_name'] ?? null );
-		}
-	}
-
-	public function test_language_save_rolls_back_registry_and_jobs_when_job_capacity_fails(): void {
-		[ $page, , $jobs ] = $this->page( true );
-		foreach ( range( 1, Job_Store::JOB_LIMIT ) as $index ) {
-			$jobs->save( Job::create( 'capacity', array( 'index' => $index ), 'capacity-' . $index ) );
-		}
-		$before_settings = get_option( Test_Language_Runtime::OPTION );
-		$before_jobs     = get_option( Job_Store::OPTION );
-		$_POST           = array(
-			'languages'                  => array(
-				'de' => array_merge(
-					$this->language( 'de', 0 ),
-					array(
-						'name' => 'Must roll back',
-						'code' => 'fr',
-					)
-				),
-				'en' => $this->language( 'en', 1 ),
-			),
-			'language_order'             => array( 'de', 'en' ),
-			'active'                     => array( 'de', 'en' ),
-			'default_language'           => 'de',
-			'language_settings_snapshot' => $this->current_language_snapshot(),
-		);
-
-		try {
-			$page->process_action( 'languages', 'save_languages' );
-			self::fail( 'A full job store accepted a code-change batch.' );
-		} catch ( RuntimeException ) {
-			self::assertSame( $before_settings, get_option( Test_Language_Runtime::OPTION ) );
-			self::assertSame( $before_jobs, get_option( Job_Store::OPTION ) );
-		}
-	}
-
-	public function test_mixed_code_change_and_activation_reserves_attachment_work_before_committing(): void {
-		[ $languages, $types, $jobs, $controller ] = $this->attachment_job_fixture();
-		foreach ( range( 1, Job_Store::JOB_LIMIT - 1 ) as $index ) {
-			$jobs->save( Job::create( 'capacity', array( 'index' => $index ), 'capacity-' . $index ) );
-		}
-		$before_settings = get_option( Test_Language_Runtime::OPTION );
-		$before_jobs     = get_option( Job_Store::OPTION );
-
-		try {
-			$controller->controller->apply_language_settings(
-				array(
-					'de' => array_merge( $this->language( 'de', 0 ), array( 'code' => 'fr' ) ),
-					'en' => $this->language( 'en', 1 ),
-				),
-				array( 'de', 'en' ),
-				array( 'de', 'en' ),
-				'de',
-				array( 'de' => 'fr' ),
-				$this->current_language_snapshot()
-			);
-			self::fail( 'A settings batch committed before reserving all attachment work.' );
-		} catch ( RuntimeException ) {
-			self::assertSame( $before_settings, get_option( Test_Language_Runtime::OPTION ) );
-			self::assertSame( $before_jobs, get_option( Job_Store::OPTION ) );
-			self::assertFalse( $languages->get( 'en' )?->active ?? true );
-			self::assertNull( $languages->mutation( 'de' ) );
-		} finally {
-			remove_action( 'added_option', array( $controller->scheduler, 'option_added' ), 10 );
-			remove_action( 'updated_option', array( $controller->scheduler, 'option_updated' ), 10 );
-			unset( $types );
-		}
-	}
-
-	public function test_mixed_code_change_and_activation_commits_one_attachment_job(): void {
-		[ , $types, $jobs, $controller ] = $this->attachment_job_fixture();
-
-		$controller->controller->apply_language_settings(
-			array(
-				'de' => array_merge( $this->language( 'de', 0 ), array( 'code' => 'fr' ) ),
-				'en' => $this->language( 'en', 1 ),
-			),
-			array( 'de', 'en' ),
-			array( 'de', 'en' ),
-			'de',
-			array( 'de' => 'fr' ),
-			$this->current_language_snapshot()
-		);
-
-		$type_counts = array_count_values( array_map( static fn( Job $job ): string => $job->type(), $jobs->all() ) );
-		self::assertSame( 1, $type_counts['language-code-change'] ?? 0 );
-		self::assertSame( 1, $type_counts['new-language-attachment'] ?? 0 );
-		self::assertSame( 'en', $jobs->find_active( 'new-language-attachment', 'language', 'en' )?->payload()['language'] ?? null );
-		remove_action( 'added_option', array( $controller->scheduler, 'option_added' ), 10 );
-		remove_action( 'updated_option', array( $controller->scheduler, 'option_updated' ), 10 );
-		unset( $types );
-	}
-
-	public function test_enabling_attachment_preflights_all_active_language_jobs(): void {
-		$languages = Test_Service_Factory::languages();
-		$languages->add( $this->language( 'de', 0 ) );
-		$languages->add( $this->language( 'en', 1 ) );
-		$languages->set_default( 'de' );
-		$jobs       = Job_Store_Test_Factory::create();
-		$types      = Test_Service_Factory::mode_runtime( $languages, $jobs );
-		$controller = $this->attachment_controller( $languages, $types, $jobs );
-		$controller->controller->register_hooks();
-		$controller->scheduler->register_hooks();
-		foreach ( range( 1, Job_Store::JOB_LIMIT - 1 ) as $index ) {
-			$jobs->save( Job::create( 'capacity', array( 'index' => $index ), 'capacity-' . $index ) );
-		}
-		$before_settings = get_option( Test_Language_Runtime::OPTION );
-		$before_jobs     = get_option( Job_Store::OPTION );
-
-		try {
-			$types->activator->activate_post_type( 'attachment' );
-			self::fail( 'Attachment support committed before reserving every active-language job.' );
-		} catch ( RuntimeException ) {
-			self::assertSame( $before_settings, get_option( Test_Language_Runtime::OPTION ) );
-			self::assertSame( $before_jobs, get_option( Job_Store::OPTION ) );
-			self::assertFalse( $types->modes->is_linked_post_type( 'attachment' ) );
-		} finally {
-			remove_action( 'added_option', array( $controller->scheduler, 'option_added' ), 10 );
-			remove_action( 'updated_option', array( $controller->scheduler, 'option_updated' ), 10 );
-		}
-	}
-
-	public function test_admin_active_language_add_rolls_back_when_attachment_job_store_is_full(): void {
-		[ $languages, $types, $jobs, $controller ] = $this->attachment_job_fixture();
-		foreach ( range( 1, Job_Store::JOB_LIMIT ) as $index ) {
-			$jobs->save( Job::create( 'capacity', array( 'index' => $index ), 'capacity-' . $index ) );
-		}
-		$page            = $this->settings_page( $languages, $types, $jobs, $controller );
-		$before_settings = get_option( Test_Language_Runtime::OPTION );
-		$before_jobs     = get_option( Job_Store::OPTION );
-		$_POST           = array( 'language' => $this->language( 'fr', 2 ) );
-
-		try {
-			$page->process_action( 'languages', 'add_language' );
-			self::fail( 'An active language committed without its attachment reservation.' );
-		} catch ( RuntimeException ) {
-			self::assertSame( $before_settings, get_option( Test_Language_Runtime::OPTION ) );
-			self::assertSame( $before_jobs, get_option( Job_Store::OPTION ) );
-			self::assertNull( $languages->get( 'fr' ) );
-		} finally {
-			remove_action( 'added_option', array( $controller->scheduler, 'option_added' ), 10 );
-			remove_action( 'updated_option', array( $controller->scheduler, 'option_updated' ), 10 );
-		}
-	}
-
-	public function test_rest_activation_rolls_back_when_attachment_job_store_is_full(): void {
-		global $wp_rest_server;
-		[ $languages, , $jobs, $controller ] = $this->attachment_job_fixture();
-		foreach ( range( 1, Job_Store::JOB_LIMIT ) as $index ) {
-			$jobs->save( Job::create( 'capacity', array( 'index' => $index ), 'capacity-' . $index ) );
-		}
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
-		$request = new WP_REST_Request( 'POST', '/pwmlang/v1/settings' );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$request->set_body_params(
-			array(
-				'action' => 'activate_language',
-				'code'   => 'en',
-				'active' => true,
-			)
-		);
-		$response = rest_do_request( $request );
-
-		self::assertSame( 500, $response->get_status() );
-		self::assertFalse( $languages->get( 'en' )?->active ?? true );
-		self::assertCount( Job_Store::JOB_LIMIT, $jobs->all() );
-		$wp_rest_server = null;
-		remove_action( 'added_option', array( $controller->scheduler, 'option_added' ), 10 );
-		remove_action( 'updated_option', array( $controller->scheduler, 'option_updated' ), 10 );
+	/** @return array<int, array{string, int}> */
+	public function job_capacity_rollback_cases(): array {
+		return array( array( 'admin_add_active', 0 ), array( 'code_change', 0 ), array( 'rest_activate', 0 ), array( 'enable_attachment', 1 ) );
 	}
 
 	public function test_inactive_admin_add_uses_no_attachment_capacity(): void {
-		[ $languages, $types, $jobs, $controller ] = $this->attachment_job_fixture();
-		foreach ( range( 1, Job_Store::JOB_LIMIT ) as $index ) {
-			$jobs->save( Job::create( 'capacity', array( 'index' => $index ), 'capacity-' . $index ) );
-		}
-		$input           = $this->language( 'fr', 2 );
-		$input['active'] = false;
-		$_POST           = array( 'language' => $input );
-		$this->settings_page( $languages, $types, $jobs, $controller )->process_action( 'languages', 'add_language' );
-
-		self::assertFalse( $languages->get( 'fr' )?->active ?? true );
-		self::assertCount( Job_Store::JOB_LIMIT, $jobs->all() );
-		self::assertNull( $jobs->find_active( 'new-language-attachment', 'language', 'fr' ) );
-		remove_action( 'added_option', array( $controller->scheduler, 'option_added' ), 10 );
-		remove_action( 'updated_option', array( $controller->scheduler, 'option_updated' ), 10 );
+		$this->with_attachment_fixture(
+			function ( Test_Language_Runtime $languages, Test_Mode_Runtime $types, Job_Store $jobs, Job_Test_Runtime $controller ): void {
+				$this->fill_job_store( $jobs, Job_Store::JOB_LIMIT );
+				$_POST = array( 'language' => self::language( 'fr', position: 2, active: false ) );
+				$this->settings_page( $languages, $types, $jobs, $controller )->process_action( 'languages', 'add_language' );
+				self::assertFalse( $languages->catalog->get( 'fr' )?->active ?? true );
+				self::assertCount( Job_Store::JOB_LIMIT, $jobs->all() );
+				self::assertSame( array(), array_values( array_filter( $jobs->all(), static fn( Job $job ): bool => ! $job->is_terminal() && 'new-language-attachment' === $job->type() && 'fr' === ( $job->payload()['language'] ?? null ) ) ) );
+			}
+		);
 	}
 
 	public function test_admin_and_rest_active_language_mutations_each_reserve_exactly_one_job(): void {
-		global $wp_rest_server;
-		[ $languages, $types, $jobs, $controller ] = $this->attachment_job_fixture();
-		$_POST                                     = array( 'language' => $this->language( 'fr', 2 ) );
-		$this->settings_page( $languages, $types, $jobs, $controller )->process_action( 'languages', 'add_language' );
-
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
-		$add = new WP_REST_Request( 'POST', '/pwmlang/v1/settings' );
-		$add->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$add->set_body_params(
-			array(
-				'action'   => 'add_language',
-				'language' => $this->language( 'it', 3 ),
-			)
-		);
-		self::assertSame( 200, rest_do_request( $add )->get_status() );
-
-		$activate = new WP_REST_Request( 'POST', '/pwmlang/v1/settings' );
-		$activate->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$activate->set_body_params(
-			array(
-				'action' => 'activate_language',
-				'code'   => 'en',
-				'active' => true,
-			)
-		);
-		self::assertSame( 200, rest_do_request( $activate )->get_status() );
-
-		foreach ( array( 'fr', 'it', 'en' ) as $code ) {
-			$count = 0;
-			foreach ( $jobs->all() as $job ) {
-				if ( 'new-language-attachment' === $job->type() && ( $job->payload()['language'] ?? '' ) === $code ) {
-					++$count;
+		$this->with_attachment_fixture(
+			function ( Test_Language_Runtime $languages, Test_Mode_Runtime $types, Job_Store $jobs, Job_Test_Runtime $controller ): void {
+				$_POST = array( 'language' => self::language( 'fr', position: 2 ) );
+				$this->settings_page( $languages, $types, $jobs, $controller )->process_action( 'languages', 'add_language' );
+				self::assertSame( 200, $this->rest_settings( array_combine( array( 'action', 'language' ), array( 'add_language', self::language( 'it', position: 3, flag: 'it' ) ) ) )->get_status() );
+				self::assertSame( 200, $this->rest_settings( array_combine( array( 'action', 'code', 'active' ), array( 'activate_language', 'en', true ) ) )->get_status() );
+				foreach ( array( 'fr', 'it', 'en' ) as $code ) {
+					self::assertSame( 1, count( array_filter( $jobs->all(), static fn( Job $job ): bool => 'new-language-attachment' === $job->type() && ( $job->payload()['language'] ?? '' ) === $code ) ), $code );
 				}
 			}
-			self::assertSame( 1, $count, $code );
-		}
-		$wp_rest_server = null;
-		remove_action( 'added_option', array( $controller->scheduler, 'option_added' ), 10 );
-		remove_action( 'updated_option', array( $controller->scheduler, 'option_updated' ), 10 );
+		);
 	}
 
-	public function test_concurrent_active_add_rolls_back_its_attachment_reservation(): void {
-		global $wpdb;
-		$languages = Test_Service_Factory::languages();
-		$languages->add( $this->language( 'de', 0 ) );
-		$languages->set_default( 'de' );
-		$jobs  = Job_Store_Test_Factory::create();
-		$types = Test_Service_Factory::mode_runtime( $languages, $jobs );
-		$types->activator->activate_post_type( 'attachment' );
-		delete_option( Job_Store::OPTION );
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-
-		$other_database = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-		$other_database->set_prefix( $wpdb->prefix );
-		$query              = $other_database->prepare(
-			'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1',
-			$other_database->options,
-			Test_Language_Runtime::OPTION
-		);
-		$concurrent_setting = maybe_unserialize( (string) $other_database->get_var( $query ) );
-		self::assertIsArray( $concurrent_setting );
-		$concurrent_setting['languages']['en'] = $this->language( 'en', 1 );
-		$interleaved                           = false;
-		$writer                                = Test_Service_Factory::languages(
-			$wpdb,
-			function () use ( &$interleaved, $other_database, $concurrent_setting ): void {
-				if ( $interleaved ) {
-					return;
+	/** @dataProvider concurrent_cas_cases */
+	public function test_concurrent_registry_change_aborts_without_orphaning_jobs( string $scenario ): void {
+		$this->with_second_connection(
+			function ( wpdb $other_database ) use ( $scenario ): void {
+				global $wpdb;
+				$seed = Test_Service_Factory::languages();
+				$seed->commands->add( self::language( 'de', position: 0 ) );
+				$seed->commands->set_default( 'de' );
+				$jobs  = Job_Store_Test_Factory::create();
+				$types = Test_Service_Factory::mode_runtime( $seed, $jobs );
+				if ( 'active_add' !== $scenario ) {
+					$seed->commands->add( self::language( 'en', position: 1 ) );
 				}
-				$interleaved = true;
-				$updated     = $other_database->update(
-					$other_database->options,
-					array( 'option_value' => maybe_serialize( $concurrent_setting ) ),
-					array( 'option_name' => Test_Language_Runtime::OPTION )
+				if ( 'activate_with_attachments' === $scenario ) {
+					$seed->commands->activate( 'en', false );
+				}
+				if ( 'code_change' !== $scenario ) {
+					$types->activator->activate_post_type( 'attachment' );
+				}
+				delete_option( Job_Store::OPTION );
+
+				$interleaved = false;
+				$concurrent  = Test_Service_Factory::languages( $other_database );
+				$writer      = Test_Service_Factory::languages(
+					$wpdb,
+					static function () use ( &$interleaved, $concurrent, $scenario ): void {
+						if ( $interleaved ) {
+							return;
+						}
+						$interleaved = true;
+						if ( 'active_add' === $scenario ) {
+							$concurrent->commands->add( self::language( 'en', position: 1 ) );
+						} elseif ( 'code_change' === $scenario ) {
+							$concurrent->mutations->plan_code_change( 'de', 'es', 'concurrent-code-change' );
+						} else {
+							$concurrent->commands->add( self::language( 'fr', position: 2 ) );
+							$concurrent->mutations->plan_delete( 'en', 'de', 'concurrent-delete' );
+						}
+					}
 				);
-				if ( 1 !== $updated ) {
-					throw new RuntimeException( 'The concurrent language writer did not commit.' );
-				}
-			}
-		);
-		$types                                 = Test_Service_Factory::mode_runtime( $writer, $jobs );
-		$controller                            = $this->attachment_controller( $writer, $types, $jobs );
-
-		try {
-			try {
-				$controller->controller->add_language( $this->language( 'en', 1 ) );
-				self::fail( 'A stale active add overwrote the concurrent language.' );
-			} catch ( DomainException ) {
-				wp_cache_delete( Test_Language_Runtime::OPTION, 'options' );
-				wp_cache_delete( 'alloptions', 'options' );
-				wp_cache_delete( 'notoptions', 'options' );
-				wp_cache_delete( 'registry', Test_Language_Runtime::CACHE_GROUP );
+				$controller  = $this->attachment_controller( $writer, Test_Service_Factory::mode_runtime( $writer, $jobs ), $jobs );
+				$before_jobs = get_option( Job_Store::OPTION, array() );
+				$trigger     = static fn() => match ( $scenario ) {
+					'active_add'  => $controller->controller->add_language( self::language( 'en', position: 1 ) ),
+					'code_change' => $controller->controller->change_code( 'de', 'fr' ),
+					default       => $controller->controller->activate_language( 'en', true ),
+				};
+				$this->assert_throws( DomainException::class, $trigger );
+				$this->clear_settings_caches();
 				$fresh = Test_Service_Factory::languages();
 				self::assertTrue( $interleaved );
-				self::assertNotNull( $fresh->get( 'en' ) );
-				self::assertSame( array(), get_option( Job_Store::OPTION, array() ) );
-			}
-		} finally {
-			$other_database->close();
-			delete_option( Test_Language_Runtime::OPTION );
-			delete_option( Job_Store::OPTION );
-			$wpdb->query( 'SET autocommit = 0' );
-			$wpdb->query( 'START TRANSACTION' );
-		}
-	}
-
-	public function test_concurrent_registry_change_aborts_complete_batch_without_orphaning_jobs(): void {
-		global $wpdb;
-		$seed = Test_Service_Factory::languages();
-		$seed->add( $this->language( 'de', 0 ) );
-		$seed->add( $this->language( 'en', 1 ) );
-		$seed->set_default( 'de' );
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-
-		$other_database = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-		$other_database->set_prefix( $wpdb->prefix );
-		$concurrent  = Test_Service_Factory::languages( $other_database );
-		$interleaved = false;
-		$writer      = Test_Service_Factory::languages(
-			$wpdb,
-			function () use ( &$interleaved, $concurrent ): void {
-				if ( $interleaved ) {
-					return;
-				}
-				$interleaved = true;
-				$concurrent->add( $this->language( 'fr', 2 ) );
-			}
-		);
-		$page        = Settings_Page_Factory::create( $writer );
-		$before_jobs = get_option( Job_Store::OPTION, array() );
-		$_POST       = array(
-			'languages'                  => array(
-				'de' => array_merge(
-					$this->language( 'de', 0 ),
-					array(
-						'name' => 'Stale batch',
-						'code' => 'it',
-					)
-				),
-				'en' => $this->language( 'en', 1 ),
-			),
-			'language_order'             => array( 'de', 'en' ),
-			'active'                     => array( 'de', 'en' ),
-			'default_language'           => 'de',
-			'language_settings_snapshot' => $this->current_language_snapshot(),
-		);
-
-		try {
-			try {
-				$page->process_action( 'languages', 'save_languages' );
-				self::fail( 'A stale complete form overwrote a concurrently added language.' );
-			} catch ( DomainException ) {
-				// The simulated second request cannot invalidate this process's non-persistent option cache.
-				wp_cache_delete( Test_Language_Runtime::OPTION, 'options' );
-				wp_cache_delete( 'alloptions', 'options' );
-				wp_cache_delete( 'notoptions', 'options' );
-				wp_cache_delete( 'registry', Test_Language_Runtime::CACHE_GROUP );
-				$fresh = Test_Service_Factory::languages();
-				self::assertTrue( $interleaved );
-				self::assertNotNull( $fresh->get( 'fr' ) );
-				self::assertSame( 'DE', $fresh->get( 'de' )?->name );
-				self::assertNull( $fresh->mutation( 'de' ) );
 				self::assertSame( $before_jobs, get_option( Job_Store::OPTION, array() ) );
-			}
-		} finally {
-			$other_database->close();
-			delete_option( Test_Language_Runtime::OPTION );
-			delete_option( Job_Store::OPTION );
-			$wpdb->query( 'SET autocommit = 0' );
-			$wpdb->query( 'START TRANSACTION' );
-		}
-	}
-
-	public function test_concurrent_registry_change_rolls_back_code_and_attachment_jobs_together(): void {
-		global $wpdb;
-		$seed = Test_Service_Factory::languages();
-		$seed->add( $this->language( 'de', 0 ) );
-		$seed->add( $this->language( 'en', 1 ) );
-		$seed->set_default( 'de' );
-		$seed->activate( 'en', false );
-		$jobs  = Job_Store_Test_Factory::create();
-		$types = Test_Service_Factory::mode_runtime( $seed, $jobs );
-		$types->activator->activate_post_type( 'attachment' );
-		delete_option( Job_Store::OPTION );
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-
-		$other_database = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-		$other_database->set_prefix( $wpdb->prefix );
-		$concurrent  = Test_Service_Factory::languages( $other_database );
-		$interleaved = false;
-		$writer      = Test_Service_Factory::languages(
-			$wpdb,
-			function () use ( &$interleaved, $concurrent ): void {
-				if ( $interleaved ) {
-					return;
+				if ( 'active_add' === $scenario ) {
+					self::assertNotNull( $fresh->catalog->get( 'en' ) );
+				} elseif ( 'code_change' === $scenario ) {
+					self::assertSame( 'es', $fresh->mutations->mutation( 'de' )['target_code'] ?? null );
+				} else {
+					self::assertNotNull( $fresh->catalog->get( 'fr' ) );
+					self::assertFalse( $fresh->catalog->get( 'en' )?->active ?? true );
 				}
-				$interleaved = true;
-				$concurrent->add( $this->language( 'fr', 2 ) );
 			}
 		);
-		$types       = Test_Service_Factory::mode_runtime( $writer, $jobs );
-		$controller  = $this->attachment_controller( $writer, $types, $jobs );
-		$before_jobs = get_option( Job_Store::OPTION, array() );
-
-		try {
-			try {
-				$controller->controller->apply_language_settings(
-					array(
-						'de' => array_merge( $this->language( 'de', 0 ), array( 'code' => 'it' ) ),
-						'en' => $this->language( 'en', 1 ),
-					),
-					array( 'de', 'en' ),
-					array( 'de', 'en' ),
-					'de',
-					array( 'de' => 'it' ),
-					$this->current_language_snapshot()
-				);
-				self::fail( 'A stale mixed job batch overwrote a concurrent registry change.' );
-			} catch ( DomainException ) {
-				// The process-global production observer uses the primary test connection.
-				// Clear its stale request cache before verifying the committed second connection.
-				wp_cache_delete( Test_Language_Runtime::OPTION, 'options' );
-				wp_cache_delete( 'alloptions', 'options' );
-				wp_cache_delete( 'notoptions', 'options' );
-				wp_cache_delete( 'registry', Test_Language_Runtime::CACHE_GROUP );
-				$fresh = Test_Service_Factory::languages();
-				self::assertTrue( $interleaved );
-				self::assertNotNull( $fresh->get( 'fr' ) );
-				self::assertFalse( $fresh->get( 'en' )?->active ?? true );
-				self::assertNull( $fresh->mutation( 'de' ) );
-				self::assertSame( $before_jobs, get_option( Job_Store::OPTION, array() ) );
-			}
-		} finally {
-			$other_database->close();
-			delete_option( Test_Language_Runtime::OPTION );
-			delete_option( Job_Store::OPTION );
-			$wpdb->query( 'SET autocommit = 0' );
-			$wpdb->query( 'START TRANSACTION' );
-		}
 	}
 
-	public function test_settings_save_rejects_missing_capability_and_invalid_nonce(): void {
+	/** @return array<int, array{string}> */
+	public function concurrent_cas_cases(): array {
+		return array( array( 'active_add' ), array( 'code_change' ), array( 'activate_with_attachments' ) );
+	}
+
+	/** @dataProvider invalid_save_requests */
+	public function test_settings_save_rejects_unauthorized_or_invalid_nonce_requests( string $role, string $nonce ): void {
+		[ $page ] = $this->page( true );
 		// phpcs:disable WordPress.Security.NonceVerification -- Deliberately exercises missing and invalid nonce branches.
-		[ $page ]         = $this->page( true );
-		$original_post    = $_POST;
-		$original_request = $_REQUEST;
-		try {
-			$_POST    = array(
-				'tab'            => 'content',
-				'pwmlang_action' => 'save_content_types',
-			);
-			$_REQUEST = $_POST;
-			wp_set_current_user( self::factory()->user->create( array( 'role' => 'subscriber' ) ) );
-			try {
-				$page->handle_save();
-				self::fail( 'A subscriber saved multilingual settings.' );
-			} catch ( WPDieException ) {
-				self::assertTrue( true );
-			}
-
-			wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-			$_REQUEST['_wpnonce'] = 'invalid';
-			$_POST['_wpnonce']    = 'invalid';
-			try {
-				$page->handle_save();
-				self::fail( 'An invalid settings nonce was accepted.' );
-			} catch ( WPDieException ) {
-				self::assertTrue( true );
-			}
-		} finally {
-			$_POST    = $original_post;
-			$_REQUEST = $original_request;
+		$_POST = array_combine( array( 'tab', 'pwmlang_action' ), array( 'content', 'save_content_types' ) );
+		if ( '' !== $nonce ) {
+			$_POST['_wpnonce'] = $nonce;
 		}
+		$_REQUEST = $_POST;
 		// phpcs:enable WordPress.Security.NonceVerification
+		wp_set_current_user( self::factory()->user->create( array( 'role' => $role ) ) );
+		$this->expectException( WPDieException::class );
+		$page->handle_save();
 	}
 
-	public function test_settings_assets_are_scoped_to_plugin_page(): void {
+	/** @return array<int, array{string, string}> */
+	public function invalid_save_requests(): array {
+		return array( array( 'subscriber', '' ), array( 'administrator', 'invalid' ) );
+	}
+
+	public function test_settings_assets_use_vanilla_bundle_and_are_scoped_to_plugin_pages(): void {
 		$assets = new Admin_Assets( Test_Service_Factory::modes() );
 		$assets->enqueue( 'settings_page_other' );
-		self::assertFalse( wp_style_is( 'pwmlang-admin', 'enqueued' ) );
+		$this->assert_assets( 'pwmlang-settings', false );
 
+		$manifest = require PWMLANG_PATH . 'build/settings.asset.php';
 		$assets->enqueue( 'settings_page_pwmlang-settings' );
-		self::assertTrue( wp_style_is( 'pwmlang-admin', 'enqueued' ) );
-		self::assertTrue( wp_script_is( 'pwmlang-settings', 'enqueued' ) );
-		self::assertContains( 'jquery-ui-sortable', wp_scripts()->registered['pwmlang-settings']->deps );
-		$data = (string) wp_scripts()->get_data( 'pwmlang-settings', 'data' );
-		self::assertStringContainsString( 'settingsPath', $data );
-		self::assertStringContainsString( 'deleteConfirmMessage', $data );
+		$this->assert_assets( 'pwmlang-settings', true );
+		$deps = wp_scripts()->registered['pwmlang-settings']->deps;
+		self::assertSame( $manifest['dependencies'], $deps );
+		self::assertNotContains( 'jquery', $deps );
+		self::assertNotContains( 'jquery-ui-sortable', $deps );
+		$this->assert_contains_all( implode( "\n", wp_scripts()->registered['pwmlang-settings']->extra['before'] ?? array() ), array( 'window.pwmlangSettings', 'settingsPath', 'nonce' ) );
 
-		wp_dequeue_style( 'pwmlang-admin' );
-		wp_dequeue_script( 'pwmlang-settings' );
+		$this->reset_assets();
 		$assets->enqueue( 'admin_page_pwmlang-delete-language' );
-		self::assertTrue( wp_style_is( 'pwmlang-admin', 'enqueued' ) );
-		self::assertTrue( wp_script_is( 'pwmlang-settings', 'enqueued' ) );
+		$this->assert_assets( 'pwmlang-settings', true );
 	}
 
-	public function test_list_assets_are_scoped_to_enabled_post_term_media_and_comment_screens(): void {
+	public function test_list_assets_are_scoped_to_enabled_post_term_and_media_screens(): void {
 		[ , $types ] = $this->page( true );
 		$assets      = new Admin_Assets( $types->modes );
 		$types->activator->activate_post_type( 'post' );
 		$types->activator->activate_taxonomy( 'category' );
 		set_current_screen( 'edit-post' );
 		$assets->enqueue( 'edit.php' );
-		self::assertTrue( wp_style_is( 'pwmlang-admin', 'enqueued' ) );
-		self::assertTrue( wp_script_is( 'pwmlang-admin-list', 'enqueued' ) );
-		$script = wp_scripts()->registered['pwmlang-admin-list'];
-		self::assertContains( 'inline-edit-post', $script->deps );
-		$data = (string) wp_scripts()->get_data( 'pwmlang-admin-list', 'data' );
-		self::assertStringContainsString( 'linkedTaxonomies', $data );
-		self::assertStringContainsString( 'category', $data );
-		self::assertStringContainsString( 'selected posts use different languages', $data );
-		self::assertStringContainsString( 'post language could not be determined', $data );
+		$this->assert_assets( 'pwmlang-admin-list', true );
+		$deps = wp_scripts()->registered['pwmlang-admin-list']->deps;
+		self::assertContains( 'inline-edit-post', $deps );
+		self::assertNotContains( 'jquery', $deps );
+		$this->assert_contains_all( implode( "\n", wp_scripts()->registered['pwmlang-admin-list']->extra['before'] ?? array() ), array( 'window.pwmlangAdminList', 'linkedTaxonomies', 'category' ) );
 		self::assertStringContainsString( 'pwmlang-list-screen', $assets->admin_body_class( 'wp-admin' ) );
 
-		wp_dequeue_style( 'pwmlang-admin' );
-		wp_dequeue_script( 'pwmlang-admin-list' );
-		set_current_screen( 'edit-category' );
-		$assets->enqueue( 'edit-tags.php' );
-		self::assertTrue( wp_style_is( 'pwmlang-admin', 'enqueued' ) );
-		self::assertTrue( wp_script_is( 'pwmlang-admin-list', 'enqueued' ) );
-
-		wp_dequeue_style( 'pwmlang-admin' );
-		wp_dequeue_script( 'pwmlang-admin-list' );
 		$types->activator->activate_post_type( 'attachment' );
-		set_current_screen( 'upload' );
-		$assets->enqueue( 'upload.php' );
-		self::assertTrue( wp_style_is( 'pwmlang-admin', 'enqueued' ) );
-		self::assertTrue( wp_script_is( 'pwmlang-admin-list', 'enqueued' ) );
-
-		wp_dequeue_style( 'pwmlang-admin' );
-		wp_dequeue_script( 'pwmlang-admin-list' );
-		set_current_screen( 'dashboard' );
-		$assets->enqueue( 'index.php' );
-		self::assertFalse( wp_style_is( 'pwmlang-admin', 'enqueued' ) );
-		self::assertFalse( wp_script_is( 'pwmlang-admin-list', 'enqueued' ) );
-	}
-
-	/** @return array{Settings_Page, Test_Mode_Runtime, Job_Store, Job_Test_Runtime, Operations_Status} */
-	private function page( bool $seed_languages = false ): array {
-		$languages = Test_Service_Factory::languages();
-		if ( $seed_languages ) {
-			$languages->add( $this->language( 'de', 0 ) );
-			$languages->add( $this->language( 'en', 1 ) );
-			$languages->set_default( 'de' );
+		foreach ( array( array( 'edit-category', 'edit-tags.php', true ), array( 'upload', 'upload.php', true ), array( 'dashboard', 'index.php', false ) ) as [ $screen, $hook, $expected ] ) {
+			$this->reset_assets();
+			set_current_screen( $screen );
+			$assets->enqueue( $hook );
+			$this->assert_assets( 'pwmlang-admin-list', $expected, $screen );
 		}
-		$jobs       = Job_Store_Test_Factory::create();
-		$runner     = new Job_Runner( $jobs, Test_Service_Factory::database() );
-		$types      = Test_Service_Factory::mode_runtime( $languages, $jobs );
-		$controller = Job_Runtime_Factory::create( $languages, $jobs, $types->modes, null, $runner );
-		$operations = new Operations_Status( $jobs, $runner );
+	}
+
+	private function reset_assets(): void {
+		wp_dequeue_style( 'pwmlang-admin' );
+		wp_dequeue_script( 'pwmlang-settings' );
+		wp_dequeue_script( 'pwmlang-admin-list' );
+	}
+
+	private function render_settings( Settings_Page $page, ?string $tab = null ): string {
+		if ( null !== $tab ) {
+			$_GET['tab'] = $tab;
+		}
+		return $this->capture( static fn() => $page->render_page() );
+	}
+
+	private function capture( callable $render ): string {
+		ob_start();
+		$render();
+		return (string) ob_get_clean();
+	}
+
+	private function assert_contains_all( string $haystack, array $needles ): void {
+		foreach ( $needles as $needle ) {
+			self::assertStringContainsString( $needle, $haystack );
+		}
+	}
+
+	private function assert_assets( string $script, bool $expected, string $label = '' ): void {
+		self::assertSame( $expected, wp_style_is( 'pwmlang-admin', 'enqueued' ), $label );
+		self::assertSame( $expected, wp_script_is( $script, 'enqueued' ), $label );
+	}
+
+	private function assert_throws( string $expected, callable $operation ): Throwable {
+		try {
+			$operation();
+		} catch ( Throwable $error ) {
+			self::assertInstanceOf( $expected, $error );
+			return $error;
+		}
+		self::fail( 'Expected exception ' . $expected . ' was not thrown.' );
+	}
+
+	private function submit_content_modes( Settings_Page $page, array $post_modes, array $term_modes ): void {
+		$_POST = array_combine( array( 'post_type_modes', 'taxonomy_modes' ), array( $post_modes, $term_modes ) );
+		$page->process_action( 'content', 'save_content_types' );
+	}
+
+	private function rest_settings( array $payload ): WP_REST_Response {
+		return $this->rest_json( 'POST', '/pwmlang/v1/settings', $payload );
+	}
+
+	private function seed_language_runtime( string $default_code ): Test_Language_Runtime {
+		$languages = Test_Service_Factory::languages();
+		$languages->commands->add( self::language( 'de', position: 0 ) );
+		$languages->commands->add( self::language( 'en', position: 1 ) );
+		$languages->commands->set_default( $default_code );
+		return $languages;
+	}
+
+	private function page( bool $seed_languages = false ): array {
+		$languages                        = $seed_languages ? $this->seed_language_runtime( 'de' ) : Test_Service_Factory::languages();
+		$jobs                             = Job_Store_Test_Factory::create();
+		$types                            = Test_Service_Factory::mode_runtime( $languages, $jobs );
+		$controller                       = Job_Runtime_Factory::create( $languages, $jobs, $types->modes, null, new Job_Runner( $jobs, Test_Service_Factory::database() ) );
+		[ $page, $operations, $commands ] = $this->assemble_page( $languages, $types, $jobs, $controller );
+		return array( $page, $types, $jobs, $controller, $operations, $commands );
+	}
+
+	private function settings_page( Test_Language_Runtime $languages, Test_Mode_Runtime $types, Job_Store $jobs, Job_Test_Runtime $controller ): Settings_Page {
+		return $this->assemble_page( $languages, $types, $jobs, $controller )[0];
+	}
+
+	private function assemble_page( Test_Language_Runtime $languages, Test_Mode_Runtime $types, Job_Store $jobs, Job_Test_Runtime $controller ): array {
 		$settings   = Explicit_Dependency_Test_Factory::settings();
-		$commands   = new Settings_Commands(
-			new Settings_Authorization( static fn(): bool => true ),
-			$languages->commands,
-			$controller->controller,
-			$types->activator->transitioner(),
-			$settings
-		);
-		$page       = Settings_Page_Factory::assemble(
-			$languages->catalog,
-			$types->modes,
-			$commands,
-			new Type_Registry(),
-			new Taxonomy_Registry(),
-			Explicit_Dependency_Test_Factory::fields(),
-			new Attachment_Field_Registry(),
-			$operations,
-			$controller->controller,
-			$settings
-		);
-
-		return array( $page, $types, $jobs, $controller, $operations );
+		$operations = new Operations_Status( $jobs, $controller->runner );
+		$commands   = new Settings_Commands( $languages->commands, $controller->controller, $types->activator->transitioner(), $settings, static fn(): bool => true );
+		$page       = Settings_Page_Factory::assemble( $languages->catalog, $types->modes, $commands, new Type_Registry(), new Taxonomy_Registry(), Explicit_Dependency_Test_Factory::fields(), $operations, $controller->controller, $settings );
+		return array( $page, $operations, $commands );
 	}
 
-	/** @return array{Language_Deletion_Page, Test_Language_Runtime, Job_Store} */
 	private function language_deletion_fixture(): array {
-		$languages = Test_Service_Factory::languages();
-		$languages->add( $this->language( 'de', 0 ) );
-		$languages->add( $this->language( 'en', 1 ) );
-		$languages->set_default( 'en' );
+		$languages  = $this->seed_language_runtime( 'en' );
 		$jobs       = Job_Store_Test_Factory::create();
-		$runner     = new Job_Runner( $jobs, Test_Service_Factory::database() );
 		$types      = Test_Service_Factory::mode_runtime( $languages, $jobs );
-		$controller = Job_Runtime_Factory::create( $languages, $jobs, $types->modes, null, $runner );
-		$commands   = new Settings_Commands(
-			new Settings_Authorization( static fn(): bool => true ),
-			$languages->commands,
-			$controller->controller,
-			$types->activator->transitioner(),
-			$languages->settings
-		);
-
-		return array(
-			new Language_Deletion_Page( $languages->catalog, $languages->mutations, $commands ),
-			$languages,
-			$jobs,
-		);
+		$controller = Job_Runtime_Factory::create( $languages, $jobs, $types->modes, null, new Job_Runner( $jobs, Test_Service_Factory::database() ) );
+		$commands   = new Settings_Commands( $languages->commands, $controller->controller, $types->activator->transitioner(), $languages->settings, static fn(): bool => true );
+		return array( new Language_Deletion_Page( $languages->catalog, $languages->mutations, $commands ), $languages, $jobs );
 	}
 
-	/**
-	 * @return array{Test_Language_Runtime, Test_Mode_Runtime, Job_Store, Job_Test_Runtime}
-	 */
-	private function attachment_job_fixture(): array {
-		$languages = Test_Service_Factory::languages();
-		$languages->add( $this->language( 'de', 0 ) );
-		$languages->add( $this->language( 'en', 1 ) );
-		$languages->set_default( 'de' );
-		$languages->activate( 'en', false );
-		$jobs  = Job_Store_Test_Factory::create();
-		$types = Test_Service_Factory::mode_runtime( $languages, $jobs );
-		$types->activator->activate_post_type( 'attachment' );
-		delete_option( Job_Store::OPTION );
-
+	private function with_attachment_fixture( callable $callback, bool $enable_attachment = true ): void {
+		$languages = $this->seed_language_runtime( 'de' );
+		$jobs      = Job_Store_Test_Factory::create();
+		$types     = Test_Service_Factory::mode_runtime( $languages, $jobs );
+		if ( $enable_attachment ) {
+			$languages->commands->activate( 'en', false );
+			$types->activator->activate_post_type( 'attachment' );
+			delete_option( Job_Store::OPTION );
+		}
 		$controller = $this->attachment_controller( $languages, $types, $jobs );
 		$controller->controller->register_hooks();
 		$controller->scheduler->register_hooks();
-
-		return array( $languages, $types, $jobs, $controller );
+		try {
+			$callback( $languages, $types, $jobs, $controller );
+		} finally {
+			remove_action( 'added_option', array( $controller->scheduler, 'option_added' ), 10 );
+			remove_action( 'updated_option', array( $controller->scheduler, 'option_updated' ), 10 );
+		}
 	}
 
-	private function attachment_controller(
-		Test_Language_Runtime $languages,
-		Test_Mode_Runtime $types,
-		Job_Store $jobs
-	): Job_Test_Runtime {
+	private function attachment_controller( Test_Language_Runtime $languages, Test_Mode_Runtime $types, Job_Store $jobs ): Job_Test_Runtime {
 		$translations = Translation_Service_Test_Factory::posts( Explicit_Dependency_Test_Factory::posts(), $languages->catalog, $languages->availability, new Cache_Versions() );
-		$metadata     = Explicit_Dependency_Test_Factory::attachment_metadata( $translations, new Attachment_Field_Registry() );
-		$attachments  = Explicit_Dependency_Test_Factory::attachment_translator(
-			$types->modes,
-			$languages->catalog,
-			$languages->availability,
-			$translations,
-			new Post_Language_Lifecycle( $types->modes, $languages->catalog, $languages->availability, Test_Service_Factory::database(), new \PressWOW\MultiLanguage\Languages\Language_Mutation_Barrier( Test_Service_Factory::database() ) ),
-			$metadata
-		);
-
+		$lifecycle    = new Post_Language_Lifecycle( $types->modes, $languages->catalog, $languages->availability, Test_Service_Factory::database(), new Language_Mutation_Barrier( Test_Service_Factory::database() ) );
+		$attachments  = Explicit_Dependency_Test_Factory::attachment_translator( $types->modes, $languages->catalog, $languages->availability, $translations, $lifecycle, Explicit_Dependency_Test_Factory::attachment_metadata( $translations ) );
 		return Job_Runtime_Factory::create( $languages, $jobs, $types->modes, $attachments );
 	}
 
-	private function settings_page(
-		Test_Language_Runtime $languages,
-		Test_Mode_Runtime $types,
-		Job_Store $jobs,
-		Job_Test_Runtime $controller
-	): Settings_Page {
-		$settings = Explicit_Dependency_Test_Factory::settings();
-		$commands = new Settings_Commands(
-			new Settings_Authorization( static fn(): bool => true ),
-			$languages->commands,
-			$controller->controller,
-			$types->activator->transitioner(),
-			$settings
-		);
-		return Settings_Page_Factory::assemble(
-			$languages->catalog,
-			$types->modes,
-			$commands,
-			new Type_Registry(),
-			new Taxonomy_Registry(),
-			Explicit_Dependency_Test_Factory::fields(),
-			new Attachment_Field_Registry(),
-			new Operations_Status( $jobs, $controller->runner ),
-			$controller->controller,
-			$settings
-		);
+	private function fill_job_store( Job_Store $jobs, int $count ): void {
+		for ( $index = 1; $index <= $count; ++$index ) {
+			$jobs->save( Job::create( 'capacity', array( 'index' => $index ), 'capacity-' . $index ) );
+		}
 	}
 
-	/**
-	 * @param array<int,string> $linked_posts Linked post types.
-	 * @param array<int,string> $linked_terms Linked taxonomies.
-	 * @return array{array<string,string>,array<string,string>}
-	 */
+	private function expect_runtime_rollback( callable $operation ): void {
+		$before_settings = get_option( Test_Language_Runtime::OPTION );
+		$before_jobs     = get_option( Job_Store::OPTION );
+		$this->assert_throws( RuntimeException::class, $operation );
+		self::assertSame( $before_settings, get_option( Test_Language_Runtime::OPTION ) );
+		self::assertSame( $before_jobs, get_option( Job_Store::OPTION ) );
+	}
+
+	private function with_second_connection( callable $callback ): void {
+		global $wpdb;
+		$other_database = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$other_database->set_prefix( $wpdb->prefix );
+		try {
+			$this->without_test_transaction(
+				static fn() => $callback( $other_database ),
+				function (): void {
+					delete_option( Test_Language_Runtime::OPTION );
+					delete_option( Job_Store::OPTION );
+					$this->clear_settings_caches();
+				}
+			);
+		} finally {
+			$other_database->close();
+		}
+	}
+
+	private function clear_settings_caches(): void {
+		foreach ( array( array( Test_Language_Runtime::OPTION, 'options' ), array( 'alloptions', 'options' ), array( 'notoptions', 'options' ), array( 'registry', Test_Language_Runtime::CACHE_GROUP ) ) as [ $key, $group ] ) {
+			wp_cache_delete( $key, $group );
+		}
+	}
+
 	private function content_mode_maps( array $linked_posts, array $linked_terms ): array {
 		$post_registry = new Type_Registry();
 		$term_registry = new Taxonomy_Registry();
-		$post_modes    = array_fill_keys(
-			array_values( array_filter( get_post_types( array( 'show_ui' => true ), 'names' ), fn( string $type ): bool => $post_registry->can_enable( $type ) ) ),
-			'off'
-		);
-		$term_modes    = array_fill_keys(
-			array_values( array_filter( get_taxonomies( array( 'show_ui' => true ), 'names' ), fn( string $taxonomy ): bool => $term_registry->can_configure( $taxonomy ) ) ),
-			'off'
-		);
+		$post_modes    = array_fill_keys( array_values( array_filter( get_post_types( array( 'show_ui' => true ), 'names' ), static fn( string $type ): bool => $post_registry->can_enable( $type ) ) ), 'off' );
+		$term_modes    = array_fill_keys( array_values( array_filter( get_taxonomies( array( 'show_ui' => true ), 'names' ), static fn( string $taxonomy ): bool => $term_registry->can_configure( $taxonomy ) ) ), 'off' );
 		foreach ( $linked_posts as $type ) {
 			$post_modes[ $type ] = 'linked';
 		}
 		foreach ( $linked_terms as $taxonomy ) {
 			$term_modes[ $taxonomy ] = 'linked';
 		}
-
 		return array( $post_modes, $term_modes );
-	}
-
-	/** @return array<string, mixed> */
-	private function language( string $code, int $position ): array {
-		return array(
-			'code'        => $code,
-			'locale'      => $code . '_CH',
-			'name'        => strtoupper( $code ),
-			'native_name' => strtoupper( $code ),
-			'direction'   => 'ltr',
-			'position'    => $position,
-			'active'      => true,
-			'flag'        => $code,
-		);
-	}
-
-	private function current_language_snapshot(): string {
-		return Language_Commands::snapshot_token(
-			Explicit_Dependency_Test_Factory::settings()->read_fresh()
-		);
 	}
 }

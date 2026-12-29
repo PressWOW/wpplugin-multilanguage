@@ -10,53 +10,30 @@ declare( strict_types=1 );
 namespace PressWOW\MultiLanguage\Media;
 
 use PressWOW\MultiLanguage\Contracts\Hookable;
-use Throwable;
+use PressWOW\MultiLanguage\Database\{After_Commit_Publications, Named_Lock};
+use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
 use WP_Post;
 use wpdb;
 
-/** Coordinates WordPress deletion hooks, path locks, and final shared-file unlinks. */
 final class Attachment_Deletion_Protector implements Hookable {
 
+	private Named_Lock $locks;
+	private ?int $reference_context = null;
 	/** @var array<string, int> */
 	private array $occurrences = array();
-
-	/** @var array<string, true> */
-	private array $held = array();
-
-	/** @var array<int, true> */
-	private array $prepared = array();
-
-	/** @var array<int, array<int, string>> */
-	private array $explicit_paths = array();
-
-	/** @var array<int, array<string, int>> */
-	private array $core_occurrences = array();
-
-	/** @var array<int, string> */
-	private array $main_paths = array();
-
 	/** @var array<int, int> */
 	private array $core_queue = array();
+	/** @var array<int, array{0: bool, 1: array<int, string>, 2: array<int, string>|null, 3: array<string, bool>|null, 4: array<string, int>, 5: string|null}> */
+	private array $sessions = array();
 
-	/** @var array<int, array<int, string>> */
-	private array $reference_paths = array();
-
-	/** @var array<int, array<string, bool>> */
-	private array $reference_snapshots = array();
-
-	private ?int $reference_context = null;
-
-	public function __construct(
-		private wpdb $database,
-		private Attachment_Reference_Index $references
-	) {
-		register_shutdown_function( array( $this, 'release_all' ) );
+	public function __construct( private wpdb $database, private Attachment_Reference_Index $references, private ?Content_Mode_Registry $modes = null ) {
+		$this->locks = new Named_Lock( $database, 5 );
 	}
 
 	public function register_hooks(): void {
 		add_filter( 'pre_delete_attachment', array( $this, 'prepare_deletion' ), PHP_INT_MIN, 3 );
 		add_action( 'delete_attachment', array( $this, 'capture_deletion' ), 1, 2 );
-		$this->references->register_hooks();
+		$this->references->register_index_hooks();
 		add_action( 'deleted_post', array( $this, 'finalize_deletion' ), PHP_INT_MAX, 2 );
 		add_filter( 'wp_delete_file', array( $this, 'delete_or_preserve' ), PHP_INT_MIN );
 	}
@@ -66,21 +43,10 @@ final class Attachment_Deletion_Protector implements Hookable {
 	}
 
 	public function retain_path( string $path, int $occurrences = 1 ): bool {
-		$occurrences = max( 1, $occurrences );
-		if ( isset( $this->held[ $path ] ) ) {
-			$this->occurrences[ $path ] = ( $this->occurrences[ $path ] ?? 0 ) + $occurrences;
-			return true;
-		}
-
-		$lock  = self::lock_name( $this->database->prefix, $path );
-		$query = $this->database->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, 5 );
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		if ( 1 !== (int) $this->database->get_var( $query ) ) {
+		if ( ! isset( $this->occurrences[ $path ] ) && ! $this->locks->acquire( self::lock_name( $this->database->prefix, $path ) ) ) {
 			return false;
 		}
-		$this->held[ $path ]        = true;
-		$this->occurrences[ $path ] = $occurrences;
-
+		$this->occurrences[ $path ] = ( $this->occurrences[ $path ] ?? 0 ) + max( 1, $occurrences );
 		return true;
 	}
 
@@ -89,87 +55,78 @@ final class Attachment_Deletion_Protector implements Hookable {
 	}
 
 	public function release_path( string $path ): void {
-		$remaining = max( 0, ( $this->occurrences[ $path ] ?? 1 ) - 1 );
-		if ( 0 < $remaining ) {
-			$this->occurrences[ $path ] = $remaining;
+		if ( ! isset( $this->occurrences[ $path ] ) || 0 < --$this->occurrences[ $path ] ) {
 			return;
 		}
 		unset( $this->occurrences[ $path ] );
-		if ( ! isset( $this->held[ $path ] ) ) {
-			return;
-		}
-		unset( $this->held[ $path ] );
-		$lock    = self::lock_name( $this->database->prefix, $path );
-		$release = $this->database->prepare( 'SELECT RELEASE_LOCK(%s)', $lock );
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		$this->database->get_var( $release );
+		$this->locks->release( self::lock_name( $this->database->prefix, $path ) );
 	}
 
 	public function prepare_deletion( mixed $delete, mixed $post = null, mixed $force_delete = false ): mixed {
 		unset( $force_delete );
-		if ( null !== $delete || ! $post instanceof WP_Post || isset( $this->prepared[ $post->ID ] ) ) {
-			return $delete;
-		}
-
-		return $this->prepare_session( $post->ID ) ? $delete : false;
+		return ! $this->is_active() || null !== $delete || ! $post instanceof WP_Post || ( $this->sessions[ $post->ID ][0] ?? false ) ? $delete : ( $this->acquire_session( $post->ID, true ) ? $delete : false );
 	}
 
 	public function capture_deletion( mixed $attachment_id, mixed $post = null ): void {
 		unset( $post );
-		if ( is_numeric( $attachment_id ) ) {
-			$attachment_id = (int) $attachment_id;
-			if ( ! isset( $this->prepared[ $attachment_id ] ) ) {
-				$this->capture_session( $attachment_id );
-			}
+		if ( $this->is_active() && is_numeric( $attachment_id ) && ! ( $this->sessions[ (int) $attachment_id ][0] ?? false ) ) {
+			$this->acquire_session( (int) $attachment_id, false );
 		}
 	}
 
 	public function finalize_deletion( mixed $post_id, mixed $post = null ): void {
-		if ( ! is_numeric( $post_id ) || ! $post instanceof WP_Post || 'attachment' !== $post->post_type ) {
+		if ( ! $this->is_active() || ! is_numeric( $post_id ) || ! $post instanceof WP_Post || 'attachment' !== $post->post_type ) {
 			return;
 		}
-		$post_id                 = (int) $post_id;
+		$id                      = (int) $post_id;
 		$previous_context        = $this->reference_context;
-		$this->reference_context = $post_id;
+		$this->reference_context = $id;
 		try {
-			$explicit = $this->explicit_paths[ $post_id ] ?? array();
-			unset( $this->explicit_paths[ $post_id ] );
-			foreach ( $explicit as $path ) {
-				$this->delete_or_preserve( $path );
+			$explicit = $this->sessions[ $id ][1] ?? array();
+			if ( isset( $this->sessions[ $id ] ) ) {
+				$this->sessions[ $id ][1] = array();
+				if ( ! $this->sessions[ $id ][0] && null === $this->sessions[ $id ][2] ) {
+					unset( $this->sessions[ $id ] );
+				}
 			}
+			array_map( array( $this, 'delete_or_preserve' ), $explicit );
 		} finally {
 			$this->reference_context = $previous_context;
 		}
 	}
 
-	/**
-	 * Atomically recheck attachment metadata and delete under the path lock.
-	 *
-	 * Core receives an empty path because this protector owns the unlink while
-	 * holding the same lock as competing deletion requests.
-	 */
 	public function delete_or_preserve( mixed $file ): mixed {
-		if ( ! is_string( $file ) ) {
-			return $file;
-		}
-		$path = $this->references->normalize( $file );
+		$path = array() !== $this->occurrences && $this->is_active() && is_string( $file ) ? $this->references->normalize( $file ) : null;
 		if ( null === $path || 1 > $this->reservation_count( $path ) ) {
 			return $file;
 		}
-
-		$previous_context = $this->reference_context;
-		$attachment_id    = $this->current_attachment();
-		if ( null !== $attachment_id ) {
-			$this->reference_context = $attachment_id;
-		}
+		$previous_context        = $this->reference_context;
+		$id                      = $this->core_queue[0] ?? null;
+		$this->reference_context = $id ?? $previous_context;
 		try {
-			$this->reconcile_before_main_callback( $path );
-			$finished = $this->consume_core_callback( $path );
-			$result   = $this->resolve_occurrence( $path );
-			if ( null !== $finished ) {
-				unset( $this->reference_paths[ $finished ], $this->reference_snapshots[ $finished ] );
+			$finished = null;
+			if ( null !== $id && isset( $this->sessions[ $id ] ) ) {
+				if ( $this->sessions[ $id ][5] === $path ) {
+					foreach ( $this->sessions[ $id ][4] as $candidate => $remaining ) {
+						while ( $candidate !== $path && 0 < $remaining && 0 < $this->reservation_count( $candidate ) ) {
+							$this->resolve_occurrence( $candidate );
+							--$remaining;
+						}
+					}
+					array_shift( $this->core_queue );
+					$this->sessions[ $id ][0] = false;
+					$this->sessions[ $id ][4] = array();
+					$this->sessions[ $id ][5] = null;
+					$finished                 = $id;
+				} elseif ( 0 < ( $this->sessions[ $id ][4][ $path ] ?? 0 ) ) {
+					--$this->sessions[ $id ][4][ $path ];
+				}
 			}
-
+			$result = $this->resolve_occurrence( $path );
+			if ( null !== $finished ) {
+				$this->sessions[ $finished ][2] = null;
+				$this->sessions[ $finished ][3] = null;
+			}
 			return $result;
 		} finally {
 			$this->reference_context = $previous_context;
@@ -177,29 +134,23 @@ final class Attachment_Deletion_Protector implements Hookable {
 	}
 
 	public function release_all(): void {
-		foreach ( array_keys( $this->held ) as $path ) {
-			$this->occurrences[ $path ] = 1;
-			$this->release_path( $path );
-		}
-		$this->prepared            = array();
-		$this->explicit_paths      = array();
-		$this->core_occurrences    = array();
-		$this->main_paths          = array();
-		$this->core_queue          = array();
-		$this->reference_paths     = array();
-		$this->reference_snapshots = array();
-		$this->reference_context   = null;
+		$this->locks->release_all();
+		$this->occurrences       = array();
+		$this->core_queue        = array();
+		$this->sessions          = array();
+		$this->reference_context = null;
 	}
 
-	/** Exact indexed reference lookup includes ungrouped and damaged groups. */
 	public function path_is_referenced( string $path ): bool {
-		$attachment_id   = $this->reference_context;
-		$reference_paths = null === $attachment_id ? null : ( $this->reference_paths[ $attachment_id ] ?? null );
-
-		return $this->is_path_referenced( $path, $attachment_id, $reference_paths );
+		$id = $this->reference_context;
+		return $this->is_path_referenced( $path, $id, null === $id ? null : ( $this->sessions[ $id ][2] ?? null ) );
 	}
 
-	private function prepare_session( int $attachment_id ): bool {
+	private function is_active(): bool {
+		return null === $this->modes || $this->modes->is_linked_post_type( 'attachment' );
+	}
+
+	private function acquire_session( int $attachment_id, bool $abort_on_lock_failure ): bool {
 		$core     = $this->references->deletion_path_occurrences( $attachment_id );
 		$explicit = $this->references->explicit_deletion_paths( $attachment_id, $core );
 		$all      = $core;
@@ -207,189 +158,52 @@ final class Attachment_Deletion_Protector implements Hookable {
 			$all[ $path ] = ( $all[ $path ] ?? 0 ) + 1;
 		}
 		ksort( $all );
-
 		$retained = array();
 		foreach ( $all as $path => $occurrences ) {
-			if ( ! $this->retain_path( $path, $occurrences ) ) {
-				$this->release_retained( $retained );
+			if ( $this->retain_path( $path, $occurrences ) ) {
+				$retained[ $path ] = $occurrences;
+			} elseif ( $abort_on_lock_failure ) {
+				foreach ( $retained as $held => $count ) {
+					for ( $i = 0; $i < $count; ++$i ) {
+						$this->release_path( $held );
+					}
+				}
 				return false;
 			}
-			$retained[ $path ] = $occurrences;
 		}
-		$this->remember( $attachment_id, $core, $explicit, array_keys( $all ) );
-
+		$main                             = $this->references->normalize( (string) get_post_meta( $attachment_id, '_wp_attached_file', true ) );
+		$this->sessions[ $attachment_id ] = array( true, $explicit, array_keys( $all ), null, null === $main ? array() : $core, $main );
+		if ( null !== $main ) {
+			$this->core_queue[] = $attachment_id;
+		}
 		return true;
 	}
 
-	private function capture_session( int $attachment_id ): void {
-		$core     = $this->references->deletion_path_occurrences( $attachment_id );
-		$explicit = $this->references->explicit_deletion_paths( $attachment_id, $core );
-		$all      = $core;
-		foreach ( $explicit as $path ) {
-			$all[ $path ] = ( $all[ $path ] ?? 0 ) + 1;
-		}
-		foreach ( $all as $path => $occurrences ) {
-			$this->retain_path( $path, $occurrences );
-		}
-		$this->remember( $attachment_id, $core, $explicit, array_keys( $all ) );
-	}
-
-	private function current_attachment(): ?int {
-		$attachment_id = $this->core_queue[0] ?? null;
-
-		return is_int( $attachment_id ) ? $attachment_id : null;
-	}
-
-	private function reconcile_before_main_callback( string $path ): void {
-		$attachment_id = $this->current_attachment();
-		if ( null === $attachment_id || ( $this->main_paths[ $attachment_id ] ?? null ) !== $path ) {
-			return;
-		}
-		foreach ( $this->core_occurrences[ $attachment_id ] ?? array() as $candidate => $remaining ) {
-			if ( $candidate === $path ) {
-				continue;
-			}
-			for ( $index = 0; $index < $remaining; ++$index ) {
-				if ( 1 > $this->reservation_count( $candidate ) ) {
-					break;
-				}
-				$this->resolve_occurrence( $candidate );
-			}
-			$this->core_occurrences[ $attachment_id ][ $candidate ] = 0;
-		}
-	}
-
-	private function consume_core_callback( string $path ): ?int {
-		$attachment_id = $this->current_attachment();
-		if ( null === $attachment_id ) {
-			return null;
-		}
-		$remaining = $this->core_occurrences[ $attachment_id ][ $path ] ?? 0;
-		if ( 0 < $remaining ) {
-			$this->core_occurrences[ $attachment_id ][ $path ] = $remaining - 1;
-		}
-		if ( ( $this->main_paths[ $attachment_id ] ?? null ) !== $path ) {
-			return null;
-		}
-		array_shift( $this->core_queue );
-		unset(
-			$this->core_occurrences[ $attachment_id ],
-			$this->main_paths[ $attachment_id ],
-			$this->prepared[ $attachment_id ]
-		);
-
-		return $attachment_id;
-	}
-
 	private function resolve_occurrence( string $path ): string {
-		$attachment_id   = $this->reference_context;
-		$reference_paths = null === $attachment_id ? null : ( $this->reference_paths[ $attachment_id ] ?? null );
-
+		$id = $this->reference_context;
 		try {
 			if ( 1 < $this->reservation_count( $path ) ) {
 				return '';
 			}
-			if ( $this->is_path_referenced( $path, $attachment_id, $reference_paths ) ) {
-				$this->publish( 'pwmlang_attachment_file_preserved', $path );
-				return '';
-			}
-
-			$deleted = true;
-			if ( is_file( $path ) || is_link( $path ) ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Exact, locked, upload-confined final reference.
-				$deleted = unlink( $path );
-			}
-			if ( ! $deleted ) {
-				$this->publish( 'pwmlang_attachment_file_preserved', $path );
-				return '';
-			}
-			$this->publish( 'pwmlang_attachment_file_deleted', $path );
-
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Exact, locked, upload-confined final reference.
+			$deleted = ! $this->is_path_referenced( $path, $id, null === $id ? null : ( $this->sessions[ $id ][2] ?? null ) ) && ( ( ! is_file( $path ) && ! is_link( $path ) ) || unlink( $path ) );
+			After_Commit_Publications::dispatch_action( $deleted ? 'pwmlang_attachment_file_deleted' : 'pwmlang_attachment_file_preserved', array( $path ) );
 			return '';
 		} finally {
 			$this->release_path( $path );
 		}
 	}
 
-	/**
-	 * @param array<int, string>|null $reference_paths Reference paths captured before deletion.
-	 */
+	/** @param array<int, string>|null $reference_paths */
 	private function is_path_referenced( string $path, ?int $attachment_id = null, ?array $reference_paths = null ): bool {
 		$normalized = $this->references->normalize( $path );
-		if ( null === $normalized ) {
+		if ( null === $normalized || Attachment_Reference_Index::VERSION !== get_option( Attachment_Reference_Index::VERSION_OPTION ) ) {
 			return true;
 		}
-		if ( Attachment_Reference_Index::VERSION !== get_option( Attachment_Reference_Index::VERSION_OPTION ) ) {
-			return true;
+		if ( null !== $attachment_id && null !== $reference_paths && isset( $this->sessions[ $attachment_id ] ) ) {
+			$this->sessions[ $attachment_id ][3] ??= $this->references->referenced_paths( $reference_paths, $attachment_id );
+			return $this->sessions[ $attachment_id ][3][ $normalized ] ?? false;
 		}
-		if ( null !== $attachment_id && null !== $reference_paths ) {
-			if ( ! isset( $this->reference_snapshots[ $attachment_id ] ) ) {
-				$this->reference_snapshots[ $attachment_id ] = $this->references->referenced_paths(
-					$reference_paths,
-					$attachment_id
-				);
-			}
-
-			return $this->reference_snapshots[ $attachment_id ][ $normalized ] ?? false;
-		}
-
-		$snapshot = $this->references->referenced_paths( array( $normalized ) );
-
-		return $snapshot[ $normalized ] ?? false;
-	}
-
-	/** @param array<string, int> $retained */
-	private function release_retained( array $retained ): void {
-		foreach ( $retained as $path => $occurrences ) {
-			for ( $index = 0; $index < $occurrences; ++$index ) {
-				$this->release_path( $path );
-			}
-		}
-	}
-
-	/**
-	 * @param array<string, int> $core Core callback occurrences.
-	 * @param array<int, string> $explicit Paths core never deletes.
-	 * @param array<int, string> $references All paths protected by the deletion.
-	 */
-	private function remember( int $attachment_id, array $core, array $explicit, array $references ): void {
-		$this->prepared[ $attachment_id ]        = true;
-		$this->explicit_paths[ $attachment_id ]  = $explicit;
-		$this->reference_paths[ $attachment_id ] = $references;
-
-		$attached = (string) get_post_meta( $attachment_id, '_wp_attached_file', true );
-		$main     = $this->references->normalize( $attached );
-		if ( null === $main ) {
-			return;
-		}
-		$this->core_occurrences[ $attachment_id ] = $core;
-		$this->main_paths[ $attachment_id ]       = $main;
-		$this->core_queue[]                       = $attachment_id;
-	}
-
-	private function publish( string $hook, string $path ): void {
-		try {
-			/**
-			 * Fires after a shared attachment path receives its final deletion decision.
-			 *
-			 * The hook is `pwmlang_attachment_file_preserved` or
-			 * `pwmlang_attachment_file_deleted`.
-			 *
-			 * @param string $path Normalized upload path.
-			 */
-			do_action( $hook, $path );
-		} catch ( Throwable $error ) {
-			try {
-				/**
-				 * Fires when a lifecycle observer throws after a durable mutation.
-				 *
-				 * @param string    $hook  Failed lifecycle hook.
-				 * @param Throwable $error Observer failure.
-				 */
-				do_action( 'pwmlang_lifecycle_observer_failed', $hook, $error );
-			} catch ( Throwable ) {
-				return;
-			}
-		}
+		return $this->references->referenced_paths( array( $normalized ) )[ $normalized ] ?? false;
 	}
 }

@@ -1,9 +1,5 @@
 <?php
-/**
- * Content mode value.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 

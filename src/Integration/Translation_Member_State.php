@@ -1,15 +1,10 @@
 <?php
-/**
- * Derived translation-member lifecycle state.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\Integration;
 
-/** Projects storage, lifecycle, visibility, and capability facts to one stable state. */
 final class Translation_Member_State {
 
 	public const ACTIVE_EDITABLE      = 'active_editable';
@@ -19,17 +14,10 @@ final class Translation_Member_State {
 	public const STALE_MISSING_OBJECT = 'stale_missing_object';
 
 	public static function project( bool $exists, bool $trashed, bool $editable, bool $viewable ): string {
-		if ( ! $exists ) {
-			return self::STALE_MISSING_OBJECT;
+		if ( ! $exists || $trashed ) {
+			return ! $exists ? self::STALE_MISSING_OBJECT : self::TRASHED;
 		}
-		if ( $trashed ) {
-			return self::TRASHED;
-		}
-		if ( $editable ) {
-			return self::ACTIVE_EDITABLE;
-		}
-
-		return $viewable ? self::ACTIVE_VIEWABLE : self::OCCUPIED_HIDDEN;
+		return $editable ? self::ACTIVE_EDITABLE : ( $viewable ? self::ACTIVE_VIEWABLE : self::OCCUPIED_HIDDEN );
 	}
 
 	public static function allows_mutation( string $state ): bool {
@@ -37,6 +25,6 @@ final class Translation_Member_State {
 	}
 
 	public static function discloses_object( string $state ): bool {
-		return in_array( $state, array( self::ACTIVE_EDITABLE, self::ACTIVE_VIEWABLE ), true );
+		return self::ACTIVE_EDITABLE === $state || self::ACTIVE_VIEWABLE === $state;
 	}
 }

@@ -19,6 +19,9 @@ while ( have_posts() ) {
 		<div data-pwmlang-test-meta><?php echo esc_html( (string) get_post_meta( get_the_ID(), 'pwmlang_e2e_linked_value', true ) ); ?></div>
 	</article>
 	<?php
+	if ( comments_open() || get_comments_number() ) {
+		comments_template();
+	}
 }
 
 pwmlang_e2e_theme_footer();

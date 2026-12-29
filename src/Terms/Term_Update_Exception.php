@@ -12,9 +12,6 @@ namespace PressWOW\MultiLanguage\Terms;
 use RuntimeException;
 use WP_Error;
 
-/**
- * Carries a WordPress error across core's non-error-aware pre-update hooks.
- */
 final class Term_Update_Exception extends RuntimeException {
 
 	public function __construct( private WP_Error $error ) {

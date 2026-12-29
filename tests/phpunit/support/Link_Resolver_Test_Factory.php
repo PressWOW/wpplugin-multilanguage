@@ -8,12 +8,12 @@
 declare( strict_types=1 );
 
 use PressWOW\MultiLanguage\Context\Scoped_Context;
+use PressWOW\MultiLanguage\Database\Cache_Versions;
 use PressWOW\MultiLanguage\Database\Term_Identity_Reader;
 use PressWOW\MultiLanguage\Database\Term_Language_Reader;
 use PressWOW\MultiLanguage\Languages\Language_Availability;
 use PressWOW\MultiLanguage\Languages\Language_Catalog;
 use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
-use PressWOW\MultiLanguage\Modes\Integrated\Integrated_Link_Projector;
 use PressWOW\MultiLanguage\Routing\Canonical_Redirect_Policy;
 use PressWOW\MultiLanguage\Routing\Language_Path;
 use PressWOW\MultiLanguage\Routing\Link_Resolver;
@@ -32,9 +32,11 @@ final class Link_Resolver_Test_Factory {
 		Scoped_Context $context,
 		Language_Path $paths,
 		Canonical_Redirect_Policy $public_origin,
-		Integrated_Link_Projector $integrated_links,
-		wpdb $wpdb
+		?wpdb $wpdb = null,
+		?Cache_Versions $cache_versions = null
 	): Link_Resolver {
+		$wpdb ??= Test_Service_Factory::database();
+
 		return new Link_Resolver(
 			$languages,
 			$availability,
@@ -44,9 +46,9 @@ final class Link_Resolver_Test_Factory {
 			$context,
 			$paths,
 			$public_origin,
-			$integrated_links,
 			new Term_Language_Reader( $wpdb ),
-			new Term_Identity_Reader( $wpdb )
+			new Term_Identity_Reader( $wpdb ),
+			$cache_versions
 		);
 	}
 }

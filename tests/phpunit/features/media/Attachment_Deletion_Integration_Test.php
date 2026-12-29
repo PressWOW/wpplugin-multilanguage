@@ -1,198 +1,118 @@
 <?php
-/**
- * Attachment file deletion integration tests.
- *
- * @package PressWOW\MultiLanguage\Tests
- */
-
 declare( strict_types=1 );
 
+use PressWOW\MultiLanguage\Database\Schema;
+use PressWOW\MultiLanguage\Jobs\Job;
 use PressWOW\MultiLanguage\Media\Attachment_Deletion_Protector;
 use PressWOW\MultiLanguage\Media\Attachment_Reference_Index;
-use PressWOW\MultiLanguage\Database\Schema;
-use PressWOW\MultiLanguage\Media\Attachment_Reference_Index_Initializer;
-use PressWOW\MultiLanguage\Jobs\Attachment_Reference_Backfill_Handler;
-use PressWOW\MultiLanguage\Jobs\Job;
-use PressWOW\MultiLanguage\Jobs\Job_Store;
 
-/**
- * Verifies exact-path shared-file retention independent of healthy groups.
- */
-final class Attachment_Deletion_Integration_Test extends WP_UnitTestCase {
+final class Attachment_Deletion_Integration_Test extends Integration_Test_Case {
+
+	use After_Commit_Assertion_Trait;
+	use Process_Race_Test_Trait;
 
 	private Attachment_Deletion_Protector $protector;
-
 	private Attachment_Reference_Index $paths;
-
-	/**
-	 * @var array<int, string>
-	 */
+	/** @var array<int, string> */
 	private array $files = array();
 
 	public function set_up(): void {
 		global $wpdb;
+
 		parent::set_up();
-		remove_all_filters( 'pre_delete_attachment' );
-		remove_all_actions( 'delete_attachment' );
-		remove_all_actions( 'deleted_post' );
-		remove_all_filters( 'wp_delete_file' );
-		update_option(
-			Attachment_Reference_Index::VERSION_OPTION,
-			Attachment_Reference_Index::VERSION,
-			false
-		);
+		array_map( 'remove_all_filters', array( 'pre_delete_attachment', 'delete_attachment', 'deleted_post', 'wp_delete_file' ) );
+		update_option( Attachment_Reference_Index::VERSION_OPTION, Attachment_Reference_Index::VERSION, false );
 		$this->paths     = new Attachment_Reference_Index( $wpdb, new Schema( $wpdb ) );
 		$this->protector = new Attachment_Deletion_Protector( $wpdb, $this->paths );
 		$this->protector->register_hooks();
 	}
 
 	public function tear_down(): void {
-		remove_filter( 'pre_delete_attachment', array( $this->protector, 'prepare_deletion' ), PHP_INT_MIN );
-		remove_action( 'delete_attachment', array( $this->protector, 'capture_deletion' ), 1 );
-		remove_filter( 'wp_delete_file', array( $this->protector, 'delete_or_preserve' ), PHP_INT_MIN );
-		remove_action( 'deleted_post', array( $this->protector, 'finalize_deletion' ), PHP_INT_MAX );
+		array_map( 'remove_all_filters', array( 'pre_delete_attachment', 'delete_attachment', 'deleted_post', 'wp_delete_file' ) );
 		$this->protector->release_all();
-		foreach ( $this->files as $file ) {
-			if ( is_file( $file ) ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Test fixture cleanup.
-				unlink( $file );
-			}
-		}
+		array_map( static fn( string $f ) => is_file( $f ) ? wp_delete_file( $f ) : null, $this->files );
 		parent::tear_down();
 	}
 
-	public function test_ungrouped_shared_original_survives_until_final_reference(): void {
-		$file   = $this->file( 'shared-delete.txt' );
-		$first  = $this->attachment( $file );
-		$second = $this->attachment( $file );
+	/** @dataProvider provide_shared_retention_cases */
+	public function test_shared_files_survive_until_final_reference( string $scenario ): void {
+		$file       = $this->file( $scenario . '-main.jpg' );
+		$metadata   = array();
+		$backups    = array();
+		$standalone = '';
+		$tracked    = array( $file );
+		if ( 'full_matrix' === $scenario ) {
+			list( $derivative, $original, $backup ) = array( $this->file( 'matrix-100x100.jpg' ), $this->file( 'matrix-original.jpg' ), $this->file( 'matrix-backup.jpg' ) );
+			$metadata                               = $this->build_metadata( $file, array( 'thumbnail' => $derivative ), array( 'original_image' => basename( $original ) ) );
+			$backups                                = array( 'full-orig' => array_combine( array( 'file', 'width', 'height' ), array( basename( $backup ), 400, 300 ) ) );
+			$tracked                                = array( $file, $derivative, $original, $backup );
+		} elseif ( 'standalone_original_image' === $scenario ) {
+			$standalone = $this->file( 'standalone-original.jpg' );
+			$tracked    = array( $standalone );
+		} elseif ( 'skipped_thumb_and_duplicates' === $scenario ) {
+			list( $thumb, $derivative ) = array( $this->file( 'callback-accounting-thumb.jpg' ), $this->file( 'callback-accounting-size.jpg' ) );
+			$metadata                   = $this->build_metadata( $file, self::dup_sizes( $derivative ), array( 'thumb' => basename( $thumb ) ) );
+			$tracked                    = array( $thumb, $derivative );
+		}
+		$pair = array( $this->attachment( $file, $metadata, $backups ), $this->attachment( $file, $metadata, $backups ) );
+		if ( '' !== $standalone ) {
+			array_map( static fn( int $id ): int|bool => update_post_meta( $id, '_wp_original_image', basename( $standalone ) ), $pair );
+		}
+		foreach ( array( true, false ) as $idx => $should_exist ) {
+			self::assertInstanceOf( WP_Post::class, wp_delete_attachment( $pair[ $idx ], true ) );
+			foreach ( $tracked as $path ) {
+				$should_exist ? self::assertFileExists( $path ) : self::assertFileDoesNotExist( $path );
+				if ( 'skipped_thumb_and_duplicates' === $scenario ) {
+					$this->with_held_path_lock( $path, static function (): void {} );
+				}
+			}
+		}
+	}
 
-		self::assertInstanceOf( WP_Post::class, wp_delete_attachment( $first, true ) );
-		self::assertFileExists( $file, 'A detached attachment metadata reference must protect the file.' );
-		self::assertInstanceOf( WP_Post::class, wp_delete_attachment( $second, true ) );
-		self::assertFileDoesNotExist( $file );
+	/** @return array<string, array{0: string}> */
+	public static function provide_shared_retention_cases(): array {
+		return array(
+			'ungrouped_original_only'        => array( 'original_only' ),
+			'original_derivative_and_backup' => array( 'full_matrix' ),
+			'standalone_original_image_meta' => array( 'standalone_original_image' ),
+			'skipped_thumb_duplicate_sizes'  => array( 'skipped_thumb_and_duplicates' ),
+		);
 	}
 
 	public function test_preserved_and_deleted_actions_have_exact_paths_and_contain_observers(): void {
-		$file      = $this->file( 'lifecycle-delete.txt' );
-		$first     = $this->attachment( $file );
-		$second    = $this->attachment( $file );
-		$events    = array();
-		$failures  = array();
-		$preserved = static function ( string $path ) use ( &$events ): void {
-			$events[] = array( 'preserved', $path );
-		};
-		$deleted   = static function ( string $path ) use ( &$events ): void {
-			$events[] = array( 'deleted', $path );
-		};
-		$throwing  = static function (): void {
-			throw new RuntimeException( 'synthetic file observer failure' );
-		};
-		$failed    = static function ( string $hook, Throwable $error ) use ( &$failures ): void {
-			$failures[] = array( $hook, $error->getMessage() );
-		};
-		add_action( 'pwmlang_attachment_file_preserved', $preserved, 10, 1 );
-		add_action( 'pwmlang_attachment_file_deleted', $deleted, 10, 1 );
-		add_action( 'pwmlang_attachment_file_deleted', $throwing, 20, 1 );
-		add_action( 'pwmlang_lifecycle_observer_failed', $failed, 10, 2 );
-		try {
-			wp_delete_attachment( $first, true );
-			wp_delete_attachment( $second, true );
-			$path = wp_normalize_path( $file );
-			self::assertSame( array( array( 'preserved', $path ), array( 'deleted', $path ) ), $events );
-			self::assertSame(
-				array( array( 'pwmlang_attachment_file_deleted', 'synthetic file observer failure' ) ),
-				$failures
-			);
-		} finally {
-			remove_action( 'pwmlang_attachment_file_preserved', $preserved, 10 );
-			remove_action( 'pwmlang_attachment_file_deleted', $deleted, 10 );
-			remove_action( 'pwmlang_attachment_file_deleted', $throwing, 20 );
-			remove_action( 'pwmlang_lifecycle_observer_failed', $failed, 10 );
-		}
-	}
-
-	public function test_original_derivative_original_image_and_backup_paths_are_all_reference_aware(): void {
-		$file       = $this->file( 'matrix.jpg' );
-		$derivative = $this->file( 'matrix-100x100.jpg' );
-		$original   = $this->file( 'matrix-original.jpg' );
-		$backup     = $this->file( 'matrix-backup.jpg' );
-		$metadata   = array(
-			'file'           => basename( $file ),
-			'width'          => 400,
-			'height'         => 300,
-			'original_image' => basename( $original ),
-			'sizes'          => array(
-				'thumbnail' => array(
-					'file'   => basename( $derivative ),
-					'width'  => 100,
-					'height' => 100,
-				),
+		$file     = $this->file( 'lifecycle-delete.txt' );
+		$pair     = array( $this->attachment( $file ), $this->attachment( $file ) );
+		$events   = $this->with_filter(
+			'pwmlang_attachment_file_deleted',
+			static function (): void {
+				throw new RuntimeException( 'synthetic file observer failure' );
+			},
+			fn(): array => $this->record_actions(
+				array( 'pwmlang_attachment_file_preserved', 'pwmlang_attachment_file_deleted', 'pwmlang_lifecycle_observer_failed' ),
+				static fn() => array_map( static fn( int $id ): mixed => wp_delete_attachment( $id, true ), $pair )
 			),
+			20
 		);
-		$backups    = array(
-			'full-orig' => array(
-				'file'   => basename( $backup ),
-				'width'  => 400,
-				'height' => 300,
-			),
-		);
-		$first      = $this->attachment( $file, $metadata, $backups );
-		$second     = $this->attachment( $file, $metadata, $backups );
-
-		wp_delete_attachment( $first, true );
-		foreach ( array( $file, $derivative, $original, $backup ) as $path ) {
-			self::assertFileExists( $path );
-		}
-
-		wp_delete_attachment( $second, true );
-		foreach ( array( $file, $derivative, $original, $backup ) as $path ) {
-			self::assertFileDoesNotExist( $path );
-		}
+		$path     = wp_normalize_path( $file );
+		$failures = array_values( array_map( static fn( array $e ): array => array( $e['args'][0], $e['args'][1]->getMessage() ), array_filter( $events, static fn( array $e ): bool => 'pwmlang_lifecycle_observer_failed' === $e['hook'] ) ) );
+		$file_log = array_values( array_map( static fn( array $e ): array => array( $e['hook'], $e['args'][0] ), array_filter( $events, static fn( array $e ): bool => 'pwmlang_lifecycle_observer_failed' !== $e['hook'] ) ) );
+		self::assertSame( array( array( 'pwmlang_attachment_file_preserved', $path ), array( 'pwmlang_attachment_file_deleted', $path ) ), $file_log );
+		self::assertSame( array( array( 'pwmlang_attachment_file_deleted', 'synthetic file observer failure' ) ), $failures );
 	}
 
 	public function test_normalization_rejects_traversal_and_paths_outside_uploads(): void {
-		$uploads = wp_get_upload_dir();
-
-		self::assertNull( $this->paths->normalize( $uploads['basedir'] . '/../outside.txt' ) );
+		self::assertNull( $this->paths->normalize( wp_get_upload_dir()['basedir'] . '/../outside.txt' ) );
 		self::assertNull( $this->paths->normalize( '/tmp/not-an-upload.txt' ) );
 	}
 
 	public function test_path_resolver_keeps_core_occurrences_and_explicit_paths_distinct(): void {
-		$file       = $this->file( 'resolver-main.jpg' );
-		$derivative = $this->file( 'resolver-size.jpg' );
-		$thumb      = $this->file( 'resolver-thumb.jpg' );
-		$standalone = $this->file( 'resolver-original.jpg' );
-		$attachment = $this->attachment(
-			$file,
-			array(
-				'file'  => basename( $file ),
-				'thumb' => basename( $thumb ),
-				'sizes' => array(
-					'one' => array( 'file' => basename( $derivative ) ),
-					'two' => array( 'file' => basename( $derivative ) ),
-				),
-			)
-		);
+		list( $file, $derivative, $thumb, $standalone ) = array( $this->file( 'resolver-main.jpg' ), $this->file( 'resolver-size.jpg' ), $this->file( 'resolver-thumb.jpg' ), $this->file( 'resolver-original.jpg' ) );
+		$attachment                                     = $this->attachment( $file, $this->build_metadata( $file, self::dup_sizes( $derivative ), array( 'thumb' => basename( $thumb ) ) ) );
 		update_post_meta( $attachment, '_wp_original_image', basename( $standalone ) );
-		$resolver    = $this->paths;
-		$occurrences = $resolver->deletion_path_occurrences( $attachment );
-		$explicit    = $resolver->explicit_deletion_paths( $attachment, $occurrences );
-
-		self::assertSame( 1, $occurrences[ wp_normalize_path( $file ) ] );
-		self::assertSame( 2, $occurrences[ wp_normalize_path( $derivative ) ] );
-		self::assertEqualsCanonicalizing(
-			array( wp_normalize_path( $thumb ), wp_normalize_path( $standalone ) ),
-			$explicit
-		);
-		self::assertEqualsCanonicalizing(
-			array(
-				wp_normalize_path( $file ),
-				wp_normalize_path( $derivative ),
-				wp_normalize_path( $thumb ),
-				wp_normalize_path( $standalone ),
-			),
-			$resolver->paths_for_attachment( $attachment )
-		);
+		$occurrences = $this->paths->deletion_path_occurrences( $attachment );
+		self::assertSame( array( 1, 2 ), array( $occurrences[ wp_normalize_path( $file ) ], $occurrences[ wp_normalize_path( $derivative ) ] ) );
+		self::assertEqualsCanonicalizing( array( wp_normalize_path( $thumb ), wp_normalize_path( $standalone ) ), $this->paths->explicit_deletion_paths( $attachment, $occurrences ) );
+		self::assertEqualsCanonicalizing( array_map( 'wp_normalize_path', array( $file, $derivative, $thumb, $standalone ) ), $this->paths->paths_for_attachment( $attachment ) );
 	}
 
 	public function test_explicit_collaborators_preserve_facade_index_queries(): void {
@@ -204,501 +124,282 @@ final class Attachment_Deletion_Integration_Test extends WP_UnitTestCase {
 		$protector  = new Attachment_Deletion_Protector( $wpdb, $references );
 		$normalized = $references->normalize( $file );
 		self::assertIsString( $normalized );
-
 		self::assertTrue( $references->index_attachment( $attachment ) );
-		self::assertSame( $normalized, $references->normalize( $file ) );
-		self::assertSame( array( $normalized ), $references->paths_for_attachment( $attachment ) );
-		self::assertTrue( $protector->path_is_referenced( $file ) );
-
+		self::assertSame( array( $normalized, array( $normalized ), true ), array( $references->normalize( $file ), $references->paths_for_attachment( $attachment ), $protector->path_is_referenced( $file ) ) );
 		$references->delete_attachment( $attachment );
 		self::assertFalse( $protector->path_is_referenced( $file ) );
 	}
 
-	public function test_competing_path_owner_fails_closed_without_unlinking(): void {
-		global $wpdb;
-		$file       = $this->file( 'concurrent-delete.txt' );
-		$attachment = $this->attachment( $file );
-		$post       = get_post( $attachment );
+	/** @dataProvider provide_lock_fail_closed_cases */
+	public function test_competing_path_lock_fails_closed_and_releases_partial_reservations( bool $multi_path, int $timeout ): void {
+		$busy     = $this->file( $multi_path ? 'z-busy-reservation.jpg' : 'concurrent-delete.txt' );
+		$released = $multi_path ? array( $this->file( 'a-duplicate-reservation.jpg' ), $this->file( 'm-partial-main.jpg' ) ) : array();
+		$id       = $multi_path ? $this->attachment( $released[1], $this->build_metadata( $released[1], self::dup_sizes( $released[0] ) ), array( 'full-orig' => array( 'file' => basename( $busy ) ) ) ) : $this->attachment( $busy );
+		$post     = get_post( $id );
 		self::assertInstanceOf( WP_Post::class, $post );
 
-		$normalized = $this->paths->normalize( $file );
-		self::assertIsString( $normalized );
-		$lock   = 'pwmlang_media_delete_' . md5( $wpdb->prefix . '|' . $normalized );
-		$locker = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-		self::assertSame( 1, (int) $locker->get_var( $locker->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, 5 ) ) );
-		try {
-			self::assertFalse( $this->protector->prepare_deletion( null, $post, true ) );
-			self::assertFileExists( $file );
-			self::assertNotNull( get_post( $attachment ) );
-		} finally {
-			$locker->get_var( $locker->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
-			$locker->close();
+		$this->with_held_path_lock(
+			$busy,
+			function () use ( $post, $busy, $id, $released ): void {
+				self::assertFalse( $this->protector->prepare_deletion( null, $post, true ) );
+				self::assertFileExists( $busy );
+				self::assertNotNull( get_post( $id ) );
+				foreach ( $released as $path ) {
+					$this->with_held_path_lock( $path, static function (): void {} );
+				}
+			},
+			$timeout
+		);
+	}
+
+	/** @return array<string, array{0: bool, 1: int}> */
+	public static function provide_lock_fail_closed_cases(): array {
+		return array(
+			'competing_single_path_owner'        => array( false, 5 ),
+			'partial_multi_path_drains_bookings' => array( true, 0 ),
+		);
+	}
+
+	/** @dataProvider provide_repeated_callback_cases */
+	public function test_repeated_deletion_callbacks_release_path_and_emit_event_only_on_final_callback( bool $nested_two_posts ): void {
+		global $wpdb;
+
+		$target = $this->file( $nested_two_posts ? 'nested-delete.txt' : 'duplicate-callback-100x100.jpg' );
+		if ( $nested_two_posts ) {
+			$ids = array( $this->attachment( $target ), $this->attachment( $target ) );
+		} else {
+			$file = $this->file( 'duplicate-callback.jpg' );
+			$ids  = array( $this->attachment( $file, $this->build_metadata( $file, self::dup_sizes( $target ) ) ) );
 		}
-	}
-
-	public function test_partial_multi_path_lock_failure_drains_duplicate_reservations(): void {
-		global $wpdb;
-		$reserved   = $this->file( 'a-duplicate-reservation.jpg' );
-		$main       = $this->file( 'm-partial-main.jpg' );
-		$busy       = $this->file( 'z-busy-reservation.jpg' );
-		$attachment = $this->attachment(
-			$main,
-			array(
-				'file'  => basename( $main ),
-				'sizes' => array(
-					'one' => array( 'file' => basename( $reserved ) ),
-					'two' => array( 'file' => basename( $reserved ) ),
-				),
-			),
-			array(
-				'full-orig' => array( 'file' => basename( $busy ) ),
-			)
-		);
-		$post       = get_post( $attachment );
-		self::assertInstanceOf( WP_Post::class, $post );
-		$busy_path = $this->paths->normalize( $busy );
-		self::assertIsString( $busy_path );
-		$busy_lock = Attachment_Deletion_Protector::lock_name( $wpdb->prefix, $busy_path );
-		$locker    = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-		self::assertSame( 1, (int) $locker->get_var( $locker->prepare( 'SELECT GET_LOCK(%s, %d)', $busy_lock, 0 ) ) );
-		try {
-			self::assertFalse( $this->protector->prepare_deletion( null, $post, true ) );
-			$this->assert_path_lock_is_released( $reserved );
-			$this->assert_path_lock_is_released( $main );
-		} finally {
-			$locker->get_var( $locker->prepare( 'SELECT RELEASE_LOCK(%s)', $busy_lock ) );
-			$locker->close();
-		}
-	}
-
-	public function test_nested_deletions_release_the_shared_path_only_after_final_callback(): void {
-		global $wpdb;
-		$file   = $this->file( 'nested-delete.txt' );
-		$first  = $this->attachment( $file );
-		$second = $this->attachment( $file );
-		$post_1 = get_post( $first );
-		$post_2 = get_post( $second );
-		self::assertInstanceOf( WP_Post::class, $post_1 );
-		self::assertInstanceOf( WP_Post::class, $post_2 );
-		self::assertNull( $this->protector->prepare_deletion( null, $post_1, true ) );
-		self::assertNull( $this->protector->prepare_deletion( null, $post_2, true ) );
-		$wpdb->delete( $wpdb->posts, array( 'ID' => $first ), array( '%d' ) );
-		$wpdb->delete( $wpdb->posts, array( 'ID' => $second ), array( '%d' ) );
-
-		self::assertSame( '', $this->protector->delete_or_preserve( $file ) );
-		self::assertFileExists( $file );
-		self::assertSame( '', $this->protector->delete_or_preserve( $file ) );
-		self::assertFileDoesNotExist( $file );
-	}
-
-	public function test_duplicate_normalized_metadata_paths_never_bypass_the_reservation(): void {
-		global $wpdb;
-		$file       = $this->file( 'duplicate-callback.jpg' );
-		$derivative = $this->file( 'duplicate-callback-100x100.jpg' );
-		$metadata   = array(
-			'file'   => basename( $file ),
-			'width'  => 400,
-			'height' => 300,
-			'sizes'  => array(
-				'one' => array(
-					'file'   => basename( $derivative ),
-					'width'  => 100,
-					'height' => 100,
-				),
-				'two' => array(
-					'file'   => basename( $derivative ),
-					'width'  => 100,
-					'height' => 100,
-				),
-			),
-		);
-		$id         = $this->attachment( $file, $metadata );
-		$post       = get_post( $id );
-		self::assertInstanceOf( WP_Post::class, $post );
-		self::assertNull( $this->protector->prepare_deletion( null, $post, true ) );
-		$wpdb->delete( $wpdb->posts, array( 'ID' => $id ), array( '%d' ) );
-
-		self::assertSame( '', $this->protector->delete_or_preserve( $derivative ) );
-		self::assertFileExists( $derivative );
-		self::assertSame( '', $this->protector->delete_or_preserve( $derivative ) );
-		self::assertFileDoesNotExist( $derivative );
-	}
-
-	public function test_standalone_original_image_meta_is_explicitly_deleted_after_final_reference(): void {
-		$file       = $this->file( 'standalone-main.jpg' );
-		$standalone = $this->file( 'standalone-original.jpg' );
-		$first      = $this->attachment( $file );
-		$second     = $this->attachment( $file );
-		update_post_meta( $first, '_wp_original_image', basename( $standalone ) );
-		update_post_meta( $second, '_wp_original_image', basename( $standalone ) );
-
-		wp_delete_attachment( $first, true );
-		self::assertFileExists( $standalone );
-		wp_delete_attachment( $second, true );
-		self::assertFileDoesNotExist( $standalone );
-	}
-
-	public function test_sequential_shared_deletes_finalize_core_skipped_thumb_and_duplicate_size_callbacks(): void {
-		global $wpdb;
-		$file       = $this->file( 'callback-accounting-main.jpg' );
-		$thumb      = $this->file( 'callback-accounting-thumb.jpg' );
-		$derivative = $this->file( 'callback-accounting-size.jpg' );
-		$metadata   = array(
-			'file'   => basename( $file ),
-			'thumb'  => basename( $thumb ),
-			'width'  => 400,
-			'height' => 300,
-			'sizes'  => array(
-				'one' => array(
-					'file'   => basename( $derivative ),
-					'width'  => 10,
-					'height' => 10,
-				),
-				'two' => array(
-					'file'   => basename( $derivative ),
-					'width'  => 20,
-					'height' => 20,
-				),
-			),
-		);
-		$first      = $this->attachment( $file, $metadata );
-		$second     = $this->attachment( $file, $metadata );
-
-		wp_delete_attachment( $first, true );
-		self::assertFileExists( $thumb );
-		self::assertFileExists( $derivative );
-		$this->assert_path_lock_is_released( $thumb );
-		$this->assert_path_lock_is_released( $derivative );
-
-		wp_delete_attachment( $second, true );
-		self::assertFileDoesNotExist( $thumb );
-		self::assertFileDoesNotExist( $derivative );
-		$this->assert_path_lock_is_released( $thumb );
-		$this->assert_path_lock_is_released( $derivative );
-	}
-
-	public function test_duplicate_callbacks_emit_only_one_truthful_final_event(): void {
-		global $wpdb;
-		$file       = $this->file( 'event-main.jpg' );
-		$derivative = $this->file( 'event-duplicate.jpg' );
-		$id         = $this->attachment(
-			$file,
-			array(
-				'file'   => basename( $file ),
-				'width'  => 400,
-				'height' => 300,
-				'sizes'  => array(
-					'one' => array(
-						'file'   => basename( $derivative ),
-						'width'  => 10,
-						'height' => 10,
-					),
-					'two' => array(
-						'file'   => basename( $derivative ),
-						'width'  => 10,
-						'height' => 10,
-					),
-				),
-			)
-		);
-		$events     = array();
-		$preserved  = static function ( string $path ) use ( &$events ): void {
-			$events[] = array( 'preserved', $path );
-		};
-		$deleted    = static function ( string $path ) use ( &$events ): void {
-			$events[] = array( 'deleted', $path );
-		};
-		add_action( 'pwmlang_attachment_file_preserved', $preserved );
-		add_action( 'pwmlang_attachment_file_deleted', $deleted );
-		try {
+		foreach ( $ids as $id ) {
 			$post = get_post( $id );
 			self::assertInstanceOf( WP_Post::class, $post );
-			$this->protector->prepare_deletion( null, $post, true );
-			$wpdb->delete( $wpdb->posts, array( 'ID' => $id ), array( '%d' ) );
-			$this->protector->delete_or_preserve( $derivative );
-			self::assertSame( array(), $events );
-			$this->protector->delete_or_preserve( $derivative );
-			self::assertSame( array( array( 'deleted', wp_normalize_path( $derivative ) ) ), $events );
-		} finally {
-			remove_action( 'pwmlang_attachment_file_preserved', $preserved );
-			remove_action( 'pwmlang_attachment_file_deleted', $deleted );
+			self::assertNull( $this->protector->prepare_deletion( null, $post, true ) );
 		}
+		foreach ( $ids as $id ) {
+			$wpdb->delete( $wpdb->posts, array( 'ID' => $id ), array( '%d' ) );
+		}
+
+		$hooks    = array( 'pwmlang_attachment_file_preserved', 'pwmlang_attachment_file_deleted' );
+		$run      = function () use ( $target, $hooks ): array {
+			$ret    = null;
+			$events = $this->record_actions(
+				$hooks,
+				function () use ( $target, &$ret ): void {
+					$ret = $this->protector->delete_or_preserve( $target );
+				}
+			);
+			self::assertSame( '', $ret );
+			return $events;
+		};
+		$first_ev = $run();
+		self::assertFileExists( $target );
+		$second_ev = $run();
+		self::assertFileDoesNotExist( $target );
+		if ( ! $nested_two_posts ) {
+			self::assertSame( array(), $first_ev );
+			self::assertSame( array( array_combine( array( 'hook', 'args' ), array( 'pwmlang_attachment_file_deleted', array( wp_normalize_path( $target ) ) ) ) ), $second_ev );
+		}
+	}
+
+	/** @return array<string, array{0: bool}> */
+	public static function provide_repeated_callback_cases(): array {
+		return array(
+			'nested_two_attachments'        => array( true ),
+			'duplicate_metadata_size_paths' => array( false ),
+		);
 	}
 
 	public function test_many_derivatives_use_one_bounded_reference_candidate_query(): void {
-		global $wpdb;
 		$file  = $this->file( 'query-budget-main.jpg' );
 		$sizes = array();
-		for ( $index = 0; $index < 40; ++$index ) {
-			$name = 'query-budget-' . $index . '.jpg';
-			$this->file( $name );
-			$sizes[ 'size-' . $index ] = array(
-				'file'   => $name,
-				'width'  => 10 + $index,
-				'height' => 10 + $index,
-			);
+		for ( $i = 0; $i < 40; ++$i ) {
+			$sizes[ 'size-' . $i ] = $this->file( 'query-budget-' . $i . '.jpg' );
 		}
-		$attachment = $this->attachment(
-			$file,
-			array(
-				'file'  => basename( $file ),
-				'sizes' => $sizes,
-			)
-		);
-		$unrelated  = wp_insert_attachment(
-			array(
-				'post_title'  => 'unrelated reference corpus',
-				'post_status' => 'inherit',
-			)
-		);
-		for ( $index = 0; $index < 200; ++$index ) {
-			add_post_meta(
-				(int) $unrelated,
-				'_wp_attachment_metadata',
-				array(
-					'file'  => 'unrelated-' . $index . '.jpg',
-					'sizes' => array(
-						'thumbnail' => array( 'file' => 'unrelated-thumb-' . $index . '.jpg' ),
-					),
-				)
-			);
+		$attachment = $this->attachment( $file, $this->build_metadata( $file, $sizes ) );
+		$unrelated  = $this->insert_raw_attachment( 'unrelated reference corpus' );
+		for ( $i = 0; $i < 200; ++$i ) {
+			add_post_meta( $unrelated, '_wp_attachment_metadata', array_combine( array( 'file', 'sizes' ), array( 'unrelated-' . $i . '.jpg', array( 'thumbnail' => array( 'file' => 'unrelated-thumb-' . $i . '.jpg' ) ) ) ) );
 		}
-
-		$reference_queries = 0;
-		$wildcard_queries  = 0;
-		$counter           = static function ( string $query ) use ( &$reference_queries, &$wildcard_queries ): string {
-			if ( str_contains( $query, 'pwmlang_attachment_file_references' ) && str_contains( $query, 'path_hash IN' ) ) {
-				++$reference_queries;
-			}
-			if ( str_contains( $query, 'meta_value LIKE' ) ) {
-				++$wildcard_queries;
-			}
-			return $query;
-		};
-		add_filter( 'query', $counter );
-		try {
-			self::assertInstanceOf( WP_Post::class, wp_delete_attachment( $attachment, true ) );
-		} finally {
-			remove_filter( 'query', $counter );
-		}
-
-		self::assertSame( 1, $reference_queries, 'All candidate paths must share one exact reference snapshot.' );
-		self::assertSame( 0, $wildcard_queries, 'Deletion must never scan wildcard metadata under its file locks.' );
+		$captured = $this->count_queries( static fn(): mixed => wp_delete_attachment( $attachment, true ) );
+		self::assertInstanceOf( WP_Post::class, $captured['result'] );
+		self::assertCount( 1, array_filter( $captured['queries'], static fn( string $q ): bool => str_contains( $q, 'pwmlang_attachment_file_references' ) && str_contains( $q, 'path_hash IN' ) ), 'All candidate paths must share one exact reference snapshot.' );
+		self::assertCount( 0, array_filter( $captured['queries'], static fn( string $q ): bool => str_contains( $q, 'meta_value LIKE' ) ), 'Deletion must never scan wildcard metadata under its file locks.' );
 	}
 
-	public function test_incomplete_reference_index_fails_closed_until_bounded_backfill_finishes(): void {
+	/** @dataProvider provide_reference_backfill_cases */
+	public function test_reference_index_backfill_completion_and_stale_generation_rejection( bool $invalidate_before_run ): void {
 		global $wpdb;
 
-		$file       = $this->file( 'reference-backfill.jpg' );
-		$attachment = $this->attachment( $file );
-		$table      = $wpdb->prefix . 'pwmlang_attachment_file_references';
-		$wpdb->delete( $table, array( 'attachment_id' => $attachment ), array( '%d' ) );
-		delete_option( Attachment_Reference_Index::VERSION_OPTION );
-
-		self::assertTrue( $this->protector->path_is_referenced( $file ) );
-
-		$store   = Job_Store_Test_Factory::create( $wpdb );
 		$index   = new Attachment_Reference_Index( $wpdb, new Schema( $wpdb ) );
-		$handler = Explicit_Dependency_Test_Factory::attachment_reference_backfill( $index, $store, $wpdb );
-		$job     = Job::create(
-			'attachment-reference-backfill',
-			array(
-				'index_version'    => Attachment_Reference_Index::VERSION,
-				'index_generation' => $index->generation(),
-			),
-			'reference-backfill-test'
-		);
+		$handler = Explicit_Dependency_Test_Factory::attachment_reference_backfill( $index, Job_Store_Test_Factory::create( $wpdb ), $wpdb );
+		$table   = $wpdb->prefix . 'pwmlang_attachment_file_references';
+		if ( ! $invalidate_before_run ) {
+			$file       = $this->file( 'reference-backfill.jpg' );
+			$attachment = $this->attachment( $file );
+			$wpdb->delete( $table, array( 'attachment_id' => $attachment ), array( '%d' ) );
+			delete_option( Attachment_Reference_Index::VERSION_OPTION );
+			self::assertTrue( $this->protector->path_is_referenced( $file ) );
+		}
+		$generation = $index->generation();
+		if ( $invalidate_before_run ) {
+			$index->mark_incomplete();
+		}
+		$job = Job::create( 'attachment-reference-backfill', array_combine( array( 'index_version', 'index_generation' ), array( Attachment_Reference_Index::VERSION, $generation ) ), $invalidate_before_run ? 'reference-backfill-stale-generation-test' : 'reference-backfill-test' );
 		do {
 			$job = $handler->process( $job->start(), 500 );
 		} while ( ! $job->is_terminal() );
+		if ( $invalidate_before_run ) {
+			self::assertTrue( $job->is_terminal() );
+			self::assertNotSame( Attachment_Reference_Index::VERSION, get_option( Attachment_Reference_Index::VERSION_OPTION ) );
+		} else {
+			self::assertSame( array( 'complete', Attachment_Reference_Index::VERSION, 1 ), array( $job->status(), get_option( Attachment_Reference_Index::VERSION_OPTION ), (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE attachment_id = %d', $table, $attachment ) ) ) );
+		}
+	}
 
-		self::assertSame( 'complete', $job->status() );
-		self::assertSame(
-			Attachment_Reference_Index::VERSION,
-			get_option( Attachment_Reference_Index::VERSION_OPTION )
-		);
-		self::assertSame(
-			1,
-			(int) $wpdb->get_var(
-				$wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE attachment_id = %d', $table, $attachment )
-			)
+	/** @return array<string, array{0: bool}> */
+	public static function provide_reference_backfill_cases(): array {
+		return array(
+			'incomplete_fails_closed_then_completes' => array( false ),
+			'stale_generation_cannot_publish'        => array( true ),
 		);
 	}
 
-	public function test_backfill_cannot_publish_completeness_after_concurrent_invalidation(): void {
+	/** @dataProvider provide_initializer_cases */
+	public function test_reference_index_initializer_versioning_boundaries( string $mode ): void {
 		global $wpdb;
 
-		$index      = new Attachment_Reference_Index( $wpdb, new Schema( $wpdb ) );
-		$generation = $index->generation();
+		$index = new Attachment_Reference_Index( $wpdb, new Schema( $wpdb ) );
+		if ( 'non_empty' === $mode ) {
+			self::assertIsInt( $this->insert_raw_attachment( 'Unindexed attachment' ) );
+		}
+		delete_option( Attachment_Reference_Index::VERSION_OPTION );
+		'concurrent_invalidation' === $mode ? $index->initialize( static fn() => $index->mark_incomplete() ) : $index->initialize();
+		self::assertSame( 'empty' === $mode ? Attachment_Reference_Index::VERSION : false, get_option( Attachment_Reference_Index::VERSION_OPTION, false ) );
+	}
+
+	public function test_complete_generation_rejects_concurrent_generation_bump_even_when_version_option_already_deleted(): void {
+		global $wpdb;
+
+		$index = new Attachment_Reference_Index( $wpdb, new Schema( $wpdb ) );
+
+		delete_option( Attachment_Reference_Index::VERSION_OPTION );
+		$pre_bumped = $index->generation();
 		$index->mark_incomplete();
-		$handler = Explicit_Dependency_Test_Factory::attachment_reference_backfill( $index, Job_Store_Test_Factory::create( $wpdb ), $wpdb );
-		$job     = Job::create(
-			'attachment-reference-backfill',
-			array(
-				'index_version'    => Attachment_Reference_Index::VERSION,
-				'index_generation' => $generation,
-			),
-			'reference-backfill-stale-generation-test'
-		);
+		self::assertFalse( $index->complete_generation( $pre_bumped ) );
+		self::assertSame( $pre_bumped + 1, $index->generation() );
+		self::assertFalse( get_option( Attachment_Reference_Index::VERSION_OPTION, false ) );
 
-		$completed = $handler->process( $job->start(), 500 );
+		foreach ( array( true, false ) as $delete_before_return ) {
+			delete_option( Attachment_Reference_Index::VERSION_OPTION );
+			$stale  = $index->generation();
+			$bumped = false;
+			$race   = static function ( string $option ) use ( $stale, $delete_before_return, &$bumped ): void {
+				if ( Attachment_Reference_Index::VERSION_OPTION !== $option || $bumped ) {
+					return;
+				}
+				$bumped = true;
+				update_option( Attachment_Reference_Index::GENERATION_OPTION, $stale + 1, false );
+				if ( $delete_before_return ) {
+					delete_option( Attachment_Reference_Index::VERSION_OPTION );
+				}
+			};
 
-		self::assertTrue( $completed->is_terminal() );
-		self::assertNotSame(
-			Attachment_Reference_Index::VERSION,
-			get_option( Attachment_Reference_Index::VERSION_OPTION )
-		);
+			$completed = $this->with_filter( 'added_option', $race, static fn(): bool => $index->complete_generation( $stale ) );
+			self::assertTrue( $bumped );
+			self::assertFalse( $completed );
+			self::assertSame( $stale + 1, $index->generation() );
+			self::assertFalse( get_option( Attachment_Reference_Index::VERSION_OPTION, false ) );
+		}
 	}
 
-	public function test_reference_index_initializer_only_versions_an_empty_attachment_set(): void {
-		global $wpdb;
-
-		$index       = new Attachment_Reference_Index( $wpdb, new Schema( $wpdb ) );
-		$initializer = new Attachment_Reference_Index_Initializer( $wpdb, $index );
-		delete_option( Attachment_Reference_Index::VERSION_OPTION );
-		$initializer->initialize();
-		self::assertSame(
-			Attachment_Reference_Index::VERSION,
-			get_option( Attachment_Reference_Index::VERSION_OPTION )
+	/** @return array<string, array{0: string}> */
+	public static function provide_initializer_cases(): array {
+		return array(
+			'empty_set_versions'                  => array( 'empty' ),
+			'non_empty_set_skips_versioning'      => array( 'non_empty' ),
+			'concurrent_invalidation_blocks_mark' => array( 'concurrent_invalidation' ),
 		);
-
-		$attachment_id = wp_insert_attachment(
-			array(
-				'post_title'  => 'Unindexed attachment',
-				'post_status' => 'inherit',
-			)
-		);
-		self::assertIsInt( $attachment_id );
-		delete_option( Attachment_Reference_Index::VERSION_OPTION );
-		$initializer->initialize();
-		self::assertFalse( get_option( Attachment_Reference_Index::VERSION_OPTION, false ) );
-	}
-
-	public function test_reference_index_initializer_cannot_overwrite_concurrent_invalidation(): void {
-		global $wpdb;
-
-		$index       = new Attachment_Reference_Index( $wpdb, new Schema( $wpdb ) );
-		$initializer = new Attachment_Reference_Index_Initializer(
-			$wpdb,
-			$index,
-			static function () use ( $index ): void {
-				$index->mark_incomplete();
-			}
-		);
-		delete_option( Attachment_Reference_Index::VERSION_OPTION );
-
-		$initializer->initialize();
-
-		self::assertFalse( get_option( Attachment_Reference_Index::VERSION_OPTION, false ) );
 	}
 
 	public function test_reference_index_tracks_attachment_metadata_replacement(): void {
 		global $wpdb;
 
-		$old        = $this->file( 'reference-old.jpg' );
 		$new        = $this->file( 'reference-new.jpg' );
-		$attachment = $this->attachment( $old );
-		$table      = $wpdb->prefix . 'pwmlang_attachment_file_references';
-
+		$attachment = $this->attachment( $this->file( 'reference-old.jpg' ) );
 		update_attached_file( $attachment, $new );
-		$paths = $wpdb->get_col( $wpdb->prepare( 'SELECT path FROM %i WHERE attachment_id = %d', $table, $attachment ) );
+		$paths = $wpdb->get_col( $wpdb->prepare( 'SELECT path FROM %i WHERE attachment_id = %d', $wpdb->prefix . 'pwmlang_attachment_file_references', $attachment ) );
 		self::assertCount( 1, $paths );
 		self::assertStringEndsWith( basename( $new ), (string) $paths[0] );
 	}
 
 	public function test_reference_scan_rejects_objects_from_serialized_metadata(): void {
 		global $wpdb;
+
 		$file        = $this->file( 'unsafe-serialized-reference.jpg' );
-		$attachment  = wp_insert_attachment(
-			array(
-				'post_title'  => 'unsafe metadata reference',
-				'post_status' => 'inherit',
-			)
-		);
 		$value       = new stdClass();
 		$value->file = basename( $file );
-		$wpdb->insert(
-			$wpdb->postmeta,
-			array(
-				'post_id'    => $attachment,
-				'meta_key'   => '_wp_attachment_metadata',
-				// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Deliberately hostile legacy database fixture.
-				'meta_value' => serialize( $value ),
-			),
-			array( '%d', '%s', '%s' )
-		);
-
+		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Deliberately hostile legacy database fixture.
+		$wpdb->insert( $wpdb->postmeta, array_combine( array( 'post_id', 'meta_key', 'meta_value' ), array( $this->insert_raw_attachment( 'unsafe metadata reference' ), '_wp_attachment_metadata', serialize( $value ) ) ), array( '%d', '%s', '%s' ) );
 		self::assertFalse( $this->protector->path_is_referenced( $file ) );
 	}
 
 	public function test_true_concurrent_final_deletions_remove_the_file_exactly_once(): void {
-		// phpcs:disable -- This integration test requires real local process and filesystem IPC.
 		global $wpdb;
-		self::assertTrue( function_exists( 'proc_open' ) );
-		$file   = $this->file( 'concurrent-final.txt' );
-		$first  = $this->attachment( $file );
-		$second = $this->attachment( $file );
-		$dir    = sys_get_temp_dir() . '/pwmlang-media-' . wp_generate_uuid4();
-		mkdir( $dir );
-		$start   = $dir . '/start';
-		$results = array( $dir . '/first.json', $dir . '/second.json' );
 
-		$wpdb->query( 'COMMIT' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-		$processes = array();
-		try {
-			foreach ( array( $first, $second ) as $index => $attachment_id ) {
-				$command     = array(
-					...pwmlang_php_worker_prefix(),
-					dirname( __DIR__, 3 ) . '/helpers/concurrent-attachment-delete-worker.php',
-					ABSPATH,
-					(string) $attachment_id,
-					$start,
-					$results[ $index ],
+		$file   = $this->file( 'concurrent-final.txt' );
+		$pair   = array( $this->attachment( $file ), $this->attachment( $file ) );
+		$script = dirname( __DIR__, 3 ) . '/helpers/concurrent-attachment-delete-worker.php';
+		$this->without_test_transaction(
+			function () use ( $file, $pair, $script ): void {
+				$this->with_temp_files(
+					3,
+					function ( string $start, string $r1, string $r2 ) use ( $file, $pair, $script ): void {
+						$workers = array();
+						try {
+							foreach ( array( array( $pair[0], $r1 ), array( $pair[1], $r2 ) ) as $spec ) {
+								$workers[] = $this->start_worker( $script, array( ABSPATH, $spec[0], $start, $spec[1] ) );
+							}
+							// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Worker barrier file.
+							file_put_contents( $start, 'go' );
+							foreach ( $workers as $idx => $worker ) {
+								$outcome = $this->finish_worker( $worker );
+								unset( $workers[ $idx ] );
+								self::assertSame( 0, $outcome['exit_code'], $outcome['stderr'] );
+							}
+							foreach ( array( $r1, $r2 ) as $result_file ) {
+								// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Worker result file.
+								$result = json_decode( (string) file_get_contents( $result_file ), true, 512, JSON_THROW_ON_ERROR );
+								self::assertSame( array( true, false ), array( $result['deleted'], $result['exists'] ) );
+							}
+							self::assertFileDoesNotExist( $file );
+						} finally {
+							array_map( fn( array $w ) => $this->terminate_worker( $w ), $workers );
+						}
+					}
 				);
-				$processes[] = proc_open( $command, array(), $pipes );
-				self::assertIsResource( $processes[ $index ] );
-			}
-			file_put_contents( $start, 'go' );
-			foreach ( $processes as $process ) {
-				self::assertSame( 0, proc_close( $process ) );
-			}
-			foreach ( $results as $result_file ) {
-				$result = json_decode( (string) file_get_contents( $result_file ), true, 512, JSON_THROW_ON_ERROR );
-				self::assertTrue( $result['deleted'] );
-				self::assertFalse( $result['exists'] );
-			}
-			self::assertFileDoesNotExist( $file );
-		} finally {
-			foreach ( array_merge( array( $start ), $results ) as $temporary ) {
-				if ( is_file( $temporary ) ) {
-					unlink( $temporary );
-				}
-			}
-			if ( is_dir( $dir ) ) {
-				rmdir( $dir );
-			}
-			$wpdb->delete( $wpdb->posts, array( 'ID' => $first ), array( '%d' ) );
-			$wpdb->delete( $wpdb->posts, array( 'ID' => $second ), array( '%d' ) );
-			$wpdb->query( 'SET autocommit = 0' );
-			$wpdb->query( 'START TRANSACTION' );
-		}
-		// phpcs:enable
+			},
+			static fn() => array_map( static fn( int $id ): int|false => $wpdb->delete( $wpdb->posts, array( 'ID' => $id ), array( '%d' ) ), $pair )
+		);
 	}
 
-	/**
-	 * @param array<string, mixed> $metadata Metadata.
-	 * @param array<string, mixed> $backups Backup sizes.
-	 */
+	/** @return array<string, string> */
+	private static function dup_sizes( string $path ): array {
+		return array_combine( array( 'one', 'two' ), array( $path, $path ) );
+	}
+
+	/** @return array<string, mixed> */
+	private function build_metadata( string $file, array $sizes = array(), array $extra = array() ): array {
+		$entries = array_map( static fn( string $f ): array => array_combine( array( 'file', 'width', 'height' ), array( basename( $f ), 100, 100 ) ), $sizes );
+		return array_merge( array_combine( array( 'file', 'width', 'height', 'sizes' ), array( basename( $file ), 400, 300, $entries ) ), $extra );
+	}
+
+	private function insert_raw_attachment( string $title ): int {
+		return (int) wp_insert_attachment( array_combine( array( 'post_title', 'post_status' ), array( $title, 'inherit' ) ) );
+	}
+
 	private function attachment( string $file, array $metadata = array(), array $backups = array() ): int {
-		$id = wp_insert_attachment(
-			array(
-				'post_title'     => basename( $file ),
-				'post_status'    => 'inherit',
-				'post_mime_type' => 'image/jpeg',
-			),
-			$file
-		);
+		$id = wp_insert_attachment( array_combine( array( 'post_title', 'post_status', 'post_mime_type' ), array( basename( $file ), 'inherit', 'image/jpeg' ) ), $file );
 		update_attached_file( $id, $file );
 		if ( array() !== $metadata ) {
 			$metadata['file'] = get_post_meta( $id, '_wp_attached_file', true );
@@ -707,7 +408,6 @@ final class Attachment_Deletion_Integration_Test extends WP_UnitTestCase {
 		if ( array() !== $backups ) {
 			update_post_meta( $id, '_wp_attachment_backup_sizes', $backups );
 		}
-
 		return $id;
 	}
 
@@ -717,18 +417,22 @@ final class Attachment_Deletion_Integration_Test extends WP_UnitTestCase {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Test fixture setup.
 		file_put_contents( $file, 'file deletion fixture' );
 		$this->files[] = $file;
-
 		return $file;
 	}
 
-	private function assert_path_lock_is_released( string $file ): void {
+	private function with_held_path_lock( string $file, callable $callback, int $timeout = 0 ): void {
 		global $wpdb;
-		$path = $this->paths->normalize( $file );
-		self::assertIsString( $path );
-		$lock   = Attachment_Deletion_Protector::lock_name( $wpdb->prefix, $path );
+
+		$normalized = $this->paths->normalize( $file );
+		self::assertIsString( $normalized );
+		$lock   = Attachment_Deletion_Protector::lock_name( $wpdb->prefix, $normalized );
 		$locker = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-		self::assertSame( 1, (int) $locker->get_var( $locker->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, 0 ) ) );
-		$locker->get_var( $locker->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
-		$locker->close();
+		self::assertSame( 1, (int) $locker->get_var( $locker->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, $timeout ) ) );
+		try {
+			$callback();
+		} finally {
+			$locker->get_var( $locker->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+			$locker->close();
+		}
 	}
 }

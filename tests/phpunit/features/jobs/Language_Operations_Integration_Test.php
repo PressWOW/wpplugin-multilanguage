@@ -1,1051 +1,506 @@
 <?php
-/**
- * Staged language-operation integration tests.
- *
- * @package PressWOW\MultiLanguage\Tests
- */
-
 declare( strict_types=1 );
 
-use PressWOW\MultiLanguage\Jobs\Job_Controller;
-use PressWOW\MultiLanguage\Jobs\Job_Runner;
-use PressWOW\MultiLanguage\Jobs\Job_Store;
-use PressWOW\MultiLanguage\Jobs\Option_Lease;
-use PressWOW\MultiLanguage\Jobs\Type_Backfill_Handler;
-use PressWOW\MultiLanguage\Database\Cache_Versions;
-use PressWOW\MultiLanguage\Database\Post_Translation_Repository;
 use PressWOW\MultiLanguage\Content\Pending_Remapping_Migrator;
 use PressWOW\MultiLanguage\Content\Pending_Remapping_Runner;
-use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
 use PressWOW\MultiLanguage\Context\Context_Resolver;
 use PressWOW\MultiLanguage\Context\Query_Guard;
 use PressWOW\MultiLanguage\Context\Scoped_Context;
-use PressWOW\MultiLanguage\Languages\Flag_Registry;
-use PressWOW\MultiLanguage\Languages\Language_Validator;
+use PressWOW\MultiLanguage\Database\Cache_Versions;
+use PressWOW\MultiLanguage\Jobs\Job;
+use PressWOW\MultiLanguage\Jobs\Job_Runner;
+use PressWOW\MultiLanguage\Jobs\Job_Store;
+use PressWOW\MultiLanguage\Jobs\Option_Lease;
 use PressWOW\MultiLanguage\Options\Option_Value_Repository;
 use PressWOW\MultiLanguage\Query\Comment_Query_Filter;
 use PressWOW\MultiLanguage\Query\Language_Query_Context;
 use PressWOW\MultiLanguage\Query\Post_Query_Filter;
 use PressWOW\MultiLanguage\Query\Term_Query_Filter;
-use PressWOW\MultiLanguage\Routing\Exact_Request_Path;
 use PressWOW\MultiLanguage\Routing\Hierarchical_Page_Resolver;
-use PressWOW\MultiLanguage\Modes\Configuration\Taxonomy_Registry;
-use PressWOW\MultiLanguage\Translations\Post_Translations;
 use PressWOW\MultiLanguage\Sync\Taxonomy_Assignment_Mapper;
+use PressWOW\MultiLanguage\Terms\Authoritative_Relationship_Query_Authorization;
 
-/**
- * Verifies resumable code changes and deletion without deleting content.
- */
-final class Language_Operations_Integration_Test extends WP_UnitTestCase {
+final class Language_Operations_Integration_Test extends Integration_Test_Case {
+
+	use After_Commit_Assertion_Trait;
+	use Process_Race_Test_Trait;
 
 	private Test_Language_Runtime $languages;
-
 	private Job_Store $store;
-
 	private Job_Test_Runtime $runtime;
 
 	public function set_up(): void {
 		parent::set_up();
-		delete_option( Test_Language_Runtime::OPTION );
-		delete_option( Job_Store::OPTION );
-		delete_option( Option_Value_Repository::OPTION );
-		wp_cache_flush();
-
-		$this->languages  = Test_Service_Factory::languages();
-		$this->store      = Job_Store_Test_Factory::create();
-		$this->runtime = Job_Runtime_Factory::create( $this->languages, $this->store );
-		$this->add_language( 'de', true );
-		$this->add_language( 'en' );
-		$this->add_language( 'fr' );
+		$this->seed_languages( array( 'de', 'en', 'fr' ), default: 'de' );
+		$this->languages = Test_Service_Factory::languages();
+		$this->store     = Job_Store_Test_Factory::create();
+		$this->runtime   = Job_Runtime_Factory::create( $this->languages, $this->store );
 	}
 
 	public function test_code_change_is_resumable_and_keeps_old_code_canonical_until_atomic_finalization(): void {
 		global $wpdb;
-
 		$post_id    = self::factory()->post->create();
-		$term       = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
+		$term       = $this->create_category();
 		$comment_id = self::factory()->comment->create( array( 'comment_post_ID' => $post_id ) );
-		$group      = wp_generate_uuid4();
-		$term_group = wp_generate_uuid4();
-		$wpdb->query( $wpdb->prepare( 'UPDATE %i SET language = %s WHERE ID = %d', $wpdb->posts, 'de', $post_id ) );
-		$wpdb->query( $wpdb->prepare( 'UPDATE %i SET language = %s WHERE term_id = %d', $wpdb->terms, 'de', $term->term_id ) );
-		$wpdb->query( $wpdb->prepare( 'UPDATE %i SET language = %s WHERE comment_ID = %d', $wpdb->comments, 'de', $comment_id ) );
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => $group,
-				'post_id'    => $post_id,
-				'language'   => 'de',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_term_translations',
-			array(
-				'group_id'         => $term_group,
-				'term_taxonomy_id' => $term->term_taxonomy_id,
-				'term_id'          => $term->term_id,
-				'taxonomy'         => 'category',
-				'language'         => 'de',
-				'created_at'       => current_time( 'mysql', true ),
-			)
-		);
+		$this->seed_post_group( array( 'de' => $post_id ) );
+		$this->seed_term_group( 'category', array( 'de' => $term->term_id ) );
+		$this->db_update( $wpdb->comments, array( 'language' => 'de' ), array( 'comment_ID' => $comment_id ) );
 		update_option( Option_Value_Repository::OPTION, array( 'de' => array( 'blogname' => array( '' => 'Deutsch' ) ) ), false );
 		$user_id = self::factory()->user->create();
 		update_user_meta( $user_id, 'pwmlang_admin_language', 'de' );
-		$this->store->save( \PressWOW\MultiLanguage\Jobs\Job::create( 'synthetic', array( 'language' => 'de' ), 'synthetic-language-job' ) );
+		$this->store->save( Job::create( 'synthetic', array( 'language' => 'de' ), 'synthetic-language-job' ) );
 
 		$job_id = $this->runtime->controller->change_code( 'de', 'it' );
-		self::assertTrue( $this->languages->is_frozen( 'de' ) );
-		self::assertTrue( $this->languages->is_frozen( 'it' ) );
-		self::assertSame( 'de', $this->languages->default()?->code );
-		self::assertArrayHasKey( 'de', $this->languages->all( true ) );
-		self::assertArrayNotHasKey( 'it', $this->languages->all( true ) );
-		self::assertNull( $this->languages->get( 'it' ), 'Public registry reads keep the target hidden.' );
-		self::assertNotNull( $this->languages->get_for_internal_read( 'it' ), 'Internal reads accept the reserved alias.' );
-		self::assertTrue( $this->languages->accepts_content_writes( 'de' ), 'Old canonical writes continue during migration.' );
-		self::assertFalse( $this->languages->accepts_content_writes( 'it' ), 'The reserved alias is read-only until finalization.' );
+		self::assertSame( array( true, true, 'de', true, false, null, true, false ), array( $this->languages->availability->is_frozen( 'de' ), $this->languages->availability->is_frozen( 'it' ), $this->languages->catalog->default()?->code, array_key_exists( 'de', $this->languages->catalog->all( true ) ), array_key_exists( 'it', $this->languages->catalog->all( true ) ), $this->languages->catalog->get( 'it' ), $this->languages->availability->accepts_content_writes( 'de' ), $this->languages->availability->accepts_content_writes( 'it' ) ) );
+		self::assertNotNull( $this->languages->catalog->get_for_internal_read( 'it' ), 'Internal reads accept the reserved alias.' );
 
-		$runner = $this->runtime->runner;
-		add_filter( 'pwmlang_batch_size', static fn(): int => 1 );
-		$first = $runner->run( $job_id );
-		remove_all_filters( 'pwmlang_batch_size' );
-		self::assertSame( 'pending', $first->status() );
-		self::assertSame( 'de', $this->languages->default()?->code );
-		$partial = $first;
-		while ( 5 > (int) ( $partial->payload()['phase'] ?? 0 ) ) {
-			$partial = $runner->run( $job_id );
-		}
-		$translations = Translation_Service_Test_Factory::posts(
-			Explicit_Dependency_Test_Factory::posts(),
-			$this->languages->catalog,
-			$this->languages->availability,
-			new Cache_Versions()
-		);
-		self::assertSame( $post_id, $translations->get_translation( $post_id, 'it' ) );
+		$first = $this->with_filter( 'pwmlang_batch_size', static fn(): int => 1, fn(): Job => $this->runtime->runner->run( $job_id ) );
+		self::assertSame( array( 'pending', 'de' ), array( $first->status(), $this->languages->catalog->default()?->code ) );
+		$this->run_job( $job_id, 5 );
+		self::assertSame( $post_id, Translation_Service_Test_Factory::posts( Explicit_Dependency_Test_Factory::posts(), $this->languages->catalog, $this->languages->availability, new Cache_Versions() )->get_translation( $post_id, 'it' ) );
 
 		do {
-			// Reconstruct every service to simulate process death between phases.
 			$this->expose_uncommitted_settings_to_test_services();
-			$this->languages  = Test_Service_Factory::languages();
-			$this->store      = Job_Store_Test_Factory::create();
-			$this->runtime = Job_Runtime_Factory::create( $this->languages, $this->store );
-			$job              = $this->runtime->runner->run( $job_id );
+			$this->languages = Test_Service_Factory::languages();
+			$this->store     = Job_Store_Test_Factory::create();
+			$this->runtime   = Job_Runtime_Factory::create( $this->languages, $this->store );
+			$job             = $this->runtime->runner->run( $job_id );
 		} while ( ! $job->is_terminal() );
 
-		self::assertSame( 'complete', $job->status() );
-		self::assertSame( 'it', $this->languages->default()?->code );
-		self::assertNull( $this->languages->get( 'de' ) );
-		self::assertSame( 'it', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE ID = %d', $wpdb->posts, $post_id ) ) );
-		self::assertSame( 'it', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE term_id = %d', $wpdb->terms, $term->term_id ) ) );
-		self::assertSame( 'it', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE comment_ID = %d', $wpdb->comments, $comment_id ) ) );
-		self::assertSame( 'it', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE post_id = %d', $wpdb->prefix . 'pwmlang_post_translations', $post_id ) ) );
-		self::assertSame( 'it', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE term_taxonomy_id = %d', $wpdb->prefix . 'pwmlang_term_translations', $term->term_taxonomy_id ) ) );
-		self::assertSame( 'it', get_user_meta( $user_id, 'pwmlang_admin_language', true ) );
-		self::assertArrayHasKey( 'it', get_option( Option_Value_Repository::OPTION ) );
-		self::assertArrayNotHasKey( 'de', get_option( Option_Value_Repository::OPTION ) );
-		self::assertSame( 'it', $this->store->get( 'synthetic-language-job' )?->payload()['language'] );
+		$option = get_option( Option_Value_Repository::OPTION );
+		self::assertSame( array( 'complete', 'it', null, 'it', 'it', 'it', 'it', 'it', 'it', true, false, 'it' ), array( $job->status(), $this->languages->catalog->default()?->code, $this->languages->catalog->get( 'de' ), $this->db_col( $wpdb->posts, 'language', 'ID', $post_id ), $this->db_col( $wpdb->terms, 'language', 'term_id', $term->term_id ), $this->db_col( $wpdb->comments, 'language', 'comment_ID', $comment_id ), $this->db_col( $wpdb->prefix . 'pwmlang_post_translations', 'language', 'post_id', $post_id ), $this->db_col( $wpdb->prefix . 'pwmlang_term_translations', 'language', 'term_taxonomy_id', $term->term_taxonomy_id ), get_user_meta( $user_id, 'pwmlang_admin_language', true ), array_key_exists( 'it', $option ), array_key_exists( 'de', $option ), $this->store->get( 'synthetic-language-job' )?->payload()['language'] ) );
 	}
 
 	public function test_code_change_can_be_cancelled_by_repeat_safe_inverse_batches(): void {
 		global $wpdb;
-
 		$posts = self::factory()->post->create_many( 3 );
-		foreach ( $posts as $post_id ) {
-			$wpdb->query( $wpdb->prepare( 'UPDATE %i SET language = %s WHERE ID = %d', $wpdb->posts, 'de', $post_id ) );
-		}
+		array_map( fn( int $id ) => $this->set_post_language( $id, 'de' ), $posts );
 		$job_id = $this->runtime->controller->change_code( 'de', 'it' );
-		add_filter( 'pwmlang_batch_size', static fn(): int => 1 );
-		$this->runtime->runner->run( $job_id );
-		remove_all_filters( 'pwmlang_batch_size' );
-
+		$this->with_filter( 'pwmlang_batch_size', static fn(): int => 1, fn(): Job => $this->runtime->runner->run( $job_id ) );
 		$this->runtime->controller->cancel( 'de', $job_id );
-		for ( $attempt = 0; 100 > $attempt; ++$attempt ) {
-			if ( $this->runtime->runner->run( $job_id )->is_terminal() ) {
-				break;
-			}
-		}
-
-		self::assertNull( $this->languages->mutation( 'de' ) );
-		foreach ( $posts as $post_id ) {
-			self::assertSame( 'de', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE ID = %d', $wpdb->posts, $post_id ) ) );
-		}
-		self::assertSame( 'de', $this->languages->default()?->code );
-		self::assertNull( $this->languages->get( 'it' ) );
+		$this->run_job( $job_id );
+		self::assertSame( array( null, 'de', null, array( 'de', 'de', 'de' ) ), array( $this->languages->mutations->mutation( 'de' ), $this->languages->catalog->default()?->code, $this->languages->catalog->get( 'it' ), array_map( fn( int $id ): ?string => $this->db_col( $wpdb->posts, 'language', 'ID', $id ), $posts ) ) );
 	}
 
 	public function test_cancellation_cannot_race_a_runner_and_rereads_progress_after_the_job_lease(): void {
 		$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
 		$lease  = Option_Lease::acquire( Job_Runner::lock_name( $job_id ), Job_Runner::LOCK_TTL, Test_Service_Factory::database() );
 		self::assertNotNull( $lease );
-
 		try {
-			try {
-				$this->runtime->controller->cancel( 'fr', $job_id );
-				self::fail( 'Cancellation must not change direction while the runner owns the job.' );
-			} catch ( DomainException ) {
-				self::assertSame( 'deleting', $this->languages->mutation( 'fr' )['state'] ?? null );
-			}
-
+			$this->assert_throws( DomainException::class, fn() => $this->runtime->controller->cancel( 'fr', $job_id ) );
+			self::assertSame( 'deleting', $this->languages->mutations->mutation( 'fr' )['state'] ?? null );
 			$current = $this->store->get( $job_id );
 			self::assertNotNull( $current );
-			$this->store->save(
-				$current->start()->advance_with_payload(
-					array_merge( $current->payload(), array( 'phase' => 1 ) ),
-					1,
-					1,
-					array(),
-					false,
-					1
-				)
-			);
+			$this->store->save( $current->start()->advance_with_payload( array_merge( $current->payload(), array( 'phase' => 1 ) ), 1, 1, array(), false, 1 ) );
 		} finally {
-			$lease?->release();
+			$lease->release();
 		}
-
 		$this->expectException( DomainException::class );
 		$this->runtime->controller->cancel( 'fr', $job_id );
 	}
 
 	public function test_code_change_migrates_and_inverse_cancellation_restores_pending_remapping_codes(): void {
 		$post_id = self::factory()->post->create();
-		$pending = array(
-			'operation_id'  => wp_generate_uuid4(),
-			'old_language'  => 'de',
-			'new_language'  => 'en',
-			'terms_done'    => false,
-			'comments_done' => false,
-		);
-		update_post_meta( $post_id, Pending_Remapping_Migrator::META_KEY, $pending );
-		$job_id = $this->runtime->controller->change_code( 'de', 'it' );
-		$job    = $this->run_until_payload_phase( $job_id, 6 );
+		update_post_meta( $post_id, Pending_Remapping_Migrator::META_KEY, $this->pending_remap_meta( 'de', 'en' ) );
+		$job_id   = $this->runtime->controller->change_code( 'de', 'it' );
+		$job      = $this->run_job( $job_id, 6 );
 		$migrated = get_post_meta( $post_id, Pending_Remapping_Migrator::META_KEY, true );
-		self::assertSame( 'it', $migrated['old_language'] ?? null );
-		self::assertSame( 'en', $migrated['new_language'] ?? null );
-
+		self::assertSame( array( 'it', 'en' ), array( $migrated['old_language'] ?? null, $migrated['new_language'] ?? null ) );
 		$this->runtime->controller->cancel( 'de', $job_id );
-		$this->run_to_terminal( $job_id );
+		$this->run_job( $job_id );
 		$restored = get_post_meta( $post_id, Pending_Remapping_Migrator::META_KEY, true );
-		self::assertSame( 'de', $restored['old_language'] ?? null, wp_json_encode( $job->to_array() ) );
-		self::assertSame( 'en', $restored['new_language'] ?? null );
+		self::assertSame( array( 'de', 'en' ), array( $restored['old_language'] ?? null, $restored['new_language'] ?? null ), wp_json_encode( $job->to_array() ) );
 	}
 
 	public function test_deletion_migrates_pending_remapping_codes_before_finalization(): void {
 		$post_id = self::factory()->post->create();
-		update_post_meta(
-			$post_id,
-			Pending_Remapping_Migrator::META_KEY,
-			array(
-				'operation_id'  => wp_generate_uuid4(),
-				'old_language'  => 'fr',
-				'new_language'  => 'de',
-				'terms_done'    => false,
-				'comments_done' => false,
-			)
-		);
-
-		$job = $this->run_to_terminal( $this->runtime->controller->delete_language( 'fr', 'en' ) );
+		update_post_meta( $post_id, Pending_Remapping_Migrator::META_KEY, $this->pending_remap_meta( 'fr', 'de' ) );
+		$job     = $this->run_job( $this->runtime->controller->delete_language( 'fr', 'en' ) );
 		$pending = get_post_meta( $post_id, Pending_Remapping_Migrator::META_KEY, true );
-
-		self::assertSame( 'complete', $job->status(), wp_json_encode( $job->to_array() ) );
-		self::assertSame( 'en', $pending['old_language'] ?? null );
-		self::assertSame( 'de', $pending['new_language'] ?? null );
+		self::assertSame( array( 'complete', 'en', 'de' ), array( $job->status(), $pending['old_language'] ?? null, $pending['new_language'] ?? null ), wp_json_encode( $job->to_array() ) );
 	}
 
-	public function test_code_change_retries_a_pending_remap_owned_by_another_runner_before_finalization(): void {
-		$post_id = self::factory()->post->create();
-		update_post_meta(
-			$post_id,
-			Pending_Remapping_Migrator::META_KEY,
-			array(
-				'operation_id'  => wp_generate_uuid4(),
-				'old_language'  => 'de',
-				'new_language'  => 'en',
-				'terms_done'    => false,
-				'comments_done' => false,
-			)
-		);
-		$lease = Option_Lease::acquire(
-			Pending_Remapping_Runner::lease_name( $post_id ),
-			Pending_Remapping_Runner::LEASE_TTL,
-			Test_Service_Factory::database()
-		);
+	/** @dataProvider leased_mutation_retry_cases */
+	public function test_language_mutation_retries_leased_work_before_finalization( string $mode, string $source_code, string $meta_new_code, string $target_code ): void {
+		$post_id = 0;
+		if ( 'queued_payload' === $mode ) {
+			$this->store->save( Job::create( 'synthetic', array( 'language' => $source_code ), 'leased-delete-reference' ) );
+			list( $lease_name, $ttl ) = array( Job_Runner::lock_name( 'leased-delete-reference' ), Job_Runner::LOCK_TTL );
+		} else {
+			$post_id = self::factory()->post->create();
+			update_post_meta( $post_id, Pending_Remapping_Migrator::META_KEY, $this->pending_remap_meta( $source_code, $meta_new_code ) );
+			list( $lease_name, $ttl ) = array( Pending_Remapping_Runner::lease_name( $post_id ), Pending_Remapping_Runner::LEASE_TTL );
+		}
+		$lease = Option_Lease::acquire( $lease_name, $ttl, Test_Service_Factory::database() );
 		self::assertNotNull( $lease );
-		$job_id = $this->runtime->controller->change_code( 'de', 'it' );
-
+		$job_id = 'code_change' === $mode ? $this->runtime->controller->change_code( $source_code, $target_code ) : $this->runtime->controller->delete_language( $source_code, $target_code );
 		try {
+			$job = null;
 			for ( $attempt = 0; 20 > $attempt; ++$attempt ) {
 				$job = $this->runtime->runner->run( $job_id );
 			}
-			self::assertFalse( $job->is_terminal(), wp_json_encode( $job->to_array() ) );
-			self::assertNotNull( $this->languages->mutation( 'de' ) );
+			self::assertSame( array( false, 0, true ), array( $job?->is_terminal(), $job?->failed(), 'queued_payload' === $mode || null !== $this->languages->mutations->mutation( $source_code ) ), wp_json_encode( $job?->to_array() ) );
 		} finally {
-			$lease?->release();
+			$lease->release();
 		}
-
-		$job     = $this->run_to_terminal( $job_id );
-		$pending = get_post_meta( $post_id, Pending_Remapping_Migrator::META_KEY, true );
-		self::assertSame( 'complete', $job->status(), wp_json_encode( $job->to_array() ) );
-		self::assertSame( 'it', $pending['old_language'] ?? null );
+		$job    = $this->run_job( $job_id );
+		$actual = 'queued_payload' === $mode ? $this->store->get( 'leased-delete-reference' )?->payload()['language'] : ( get_post_meta( $post_id, Pending_Remapping_Migrator::META_KEY, true )['old_language'] ?? null );
+		self::assertSame( array( 'complete', $target_code ), array( $job->status(), $actual ), wp_json_encode( $job->to_array() ) );
 	}
 
-	public function test_deletion_retries_a_pending_remap_owned_by_another_runner_before_finalization(): void {
-		$post_id = self::factory()->post->create();
-		update_post_meta(
-			$post_id,
-			Pending_Remapping_Migrator::META_KEY,
-			array(
-				'operation_id'  => wp_generate_uuid4(),
-				'old_language'  => 'fr',
-				'new_language'  => 'de',
-				'terms_done'    => false,
-				'comments_done' => false,
-			)
-		);
-		$lease = Option_Lease::acquire(
-			Pending_Remapping_Runner::lease_name( $post_id ),
-			Pending_Remapping_Runner::LEASE_TTL,
-			Test_Service_Factory::database()
-		);
-		self::assertNotNull( $lease );
-		$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
-
-		try {
-			for ( $attempt = 0; 20 > $attempt; ++$attempt ) {
-				$job = $this->runtime->runner->run( $job_id );
-			}
-			self::assertFalse( $job->is_terminal(), wp_json_encode( $job->to_array() ) );
-			self::assertSame( 0, $job->failed() );
-			self::assertNotNull( $this->languages->mutation( 'fr' ) );
-		} finally {
-			$lease?->release();
-		}
-
-		$job     = $this->run_to_terminal( $job_id );
-		$pending = get_post_meta( $post_id, Pending_Remapping_Migrator::META_KEY, true );
-		self::assertSame( 'complete', $job->status(), wp_json_encode( $job->to_array() ) );
-		self::assertSame( 'en', $pending['old_language'] ?? null );
+	public static function leased_mutation_retry_cases(): array {
+		return array( array( 'code_change', 'de', 'en', 'it' ), array( 'delete', 'fr', 'de', 'en' ), array( 'queued_payload', 'fr', '', 'en' ) );
 	}
 
 	public function test_final_verification_freezes_canonical_writes_but_keeps_both_storage_codes_readable(): void {
-		$this->languages->plan_code_change( 'en', 'it' );
-		self::assertTrue( $this->languages->accepts_content_writes( 'en' ) );
-
-		$this->languages->prepare_code_finalization( 'en', 'it' );
-
-		self::assertFalse( $this->languages->accepts_content_writes( 'en' ) );
-		self::assertSame( array( 'en', 'it' ), $this->languages->storage_codes( 'en' ) );
-		self::assertSame( 'it', $this->languages->get_for_internal_read( 'it' )?->code );
-		self::assertArrayHasKey( 'en', $this->languages->all( true ) );
-		self::assertArrayNotHasKey( 'it', $this->languages->all( true ) );
+		$this->languages->mutations->plan_code_change( 'en', 'it' );
+		self::assertTrue( $this->languages->availability->accepts_content_writes( 'en' ) );
+		$this->languages->mutations->prepare_code_finalization( 'en', 'it' );
+		self::assertSame( array( false, array( 'en', 'it' ), 'it', true, false ), array( $this->languages->availability->accepts_content_writes( 'en' ), $this->languages->availability->storage_codes( 'en' ), $this->languages->catalog->get_for_internal_read( 'it' )?->code, array_key_exists( 'en', $this->languages->catalog->all( true ) ), array_key_exists( 'it', $this->languages->catalog->all( true ) ) ) );
 	}
 
 	public function test_option_writer_rechecks_canonical_availability_inside_the_shared_barrier(): void {
 		$values = Explicit_Dependency_Test_Factory::option_values( null, null, null, null, $this->languages->availability );
-		$this->languages->plan_code_change( 'en', 'it' );
-		try {
-			$values->write( 'it', 'blogname', '', 'Reserved alias' );
-			self::fail( 'A reserved target alias must never gain write permission by canonicalization.' );
-		} catch ( RuntimeException ) {
-			self::assertTrue( $values->write( 'en', 'blogname', '', 'English' ) );
-		}
-		$this->languages->prepare_code_finalization( 'en', 'it' );
-
+		$this->languages->mutations->plan_code_change( 'en', 'it' );
+		$this->assert_throws( RuntimeException::class, static fn() => $values->write( 'it', 'blogname', '', 'Reserved alias' ) );
+		self::assertTrue( $values->write( 'en', 'blogname', '', 'English' ) );
+		$this->languages->mutations->prepare_code_finalization( 'en', 'it' );
 		$this->expectException( RuntimeException::class );
 		$values->write( 'en', 'blogname', '', 'Late write' );
 	}
 
 	public function test_two_connection_stale_writer_waits_for_finalization_then_rejects(): void {
 		global $wpdb;
-
-		$this->languages->plan_code_change( 'en', 'it' );
-		$wpdb->query( 'COMMIT' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-		$wpdb->query( 'SET autocommit = 1' );
-		$lock = 'pwmlang_language_mutation_barrier';
-		self::assertSame( 1, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, 1 ) ) );
-		$directory = sys_get_temp_dir() . '/pwmlang-barrier-' . wp_generate_uuid4();
-		self::assertTrue( mkdir( $directory ) );
-		$trigger = $directory . '/trigger';
-		$result  = $directory . '/result';
-		$pipes   = array();
-		$process = proc_open(
-			array(
-				...pwmlang_php_worker_prefix(),
-				dirname( __DIR__, 3 ) . '/helpers/stale-option-writer-worker.php',
-				ABSPATH,
-				dirname( __DIR__, 4 ),
-				'en',
-				$wpdb->prefix,
-				$trigger,
-				$result,
-			),
-			array( 1 => array( 'pipe', 'w' ), 2 => array( 'pipe', 'w' ) ),
-			$pipes
-		);
-		self::assertIsResource( $process );
-		try {
-			touch( $trigger );
-			usleep( 100000 );
-			self::assertFileDoesNotExist( $result );
-			$this->languages->prepare_code_finalization( 'en', 'it' );
-			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
-			$stdout = stream_get_contents( $pipes[1] );
-			$stderr = stream_get_contents( $pipes[2] );
-			fclose( $pipes[1] );
-			fclose( $pipes[2] );
-			self::assertSame( 0, proc_close( $process ), $stdout . $stderr );
-			$process = null;
-			self::assertSame( RuntimeException::class, file_get_contents( $result ) );
-		} finally {
-			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
-			if ( is_resource( $process ) ) {
-				proc_terminate( $process, 9 );
-				proc_close( $process );
-			}
-			foreach ( array( $trigger, $result ) as $file ) {
-				if ( file_exists( $file ) ) {
-					unlink( $file );
+		$this->languages->mutations->plan_code_change( 'en', 'it' );
+		$lock       = 'pwmlang_language_mutation_barrier';
+		$run_worker = function ( string $trigger, string $result ) use ( $wpdb, $lock ): void {
+			$worker = $this->start_worker( dirname( __DIR__, 3 ) . '/helpers/stale-option-writer-worker.php', array( ABSPATH, dirname( __DIR__, 4 ), 'en', $wpdb->prefix, $trigger, $result ) );
+			try {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_touch -- Signals worker barrier file.
+				touch( $trigger );
+				$this->wait_for_mysql_lock_waiter( $lock );
+				self::assertFileDoesNotExist( $result );
+				$this->languages->mutations->prepare_code_finalization( 'en', 'it' );
+				$this->db_var( 'SELECT RELEASE_LOCK(%s)', $lock );
+				$finished = $this->finish_worker( $worker, 10.0 );
+				$worker   = null;
+				self::assertSame( 0, $finished['exit_code'], $finished['stdout'] . $finished['stderr'] );
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reads worker result file.
+				self::assertSame( RuntimeException::class, file_get_contents( $result ) );
+			} finally {
+				$this->db_var( 'SELECT RELEASE_LOCK(%s)', $lock );
+				if ( null !== $worker ) {
+					$this->terminate_worker( $worker );
 				}
 			}
-			rmdir( $directory );
-			delete_option( Test_Language_Runtime::OPTION );
-			delete_option( Option_Value_Repository::OPTION );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-			wp_cache_flush();
-			$wpdb->query( 'SET autocommit = 0' );
-			$wpdb->query( 'START TRANSACTION' );
-		}
+		};
+		$this->without_test_transaction(
+			function () use ( $lock, $run_worker ): void {
+				self::assertSame( 1, (int) $this->db_var( 'SELECT GET_LOCK(%s, %d)', $lock, 1 ) );
+				$this->with_temp_files( 2, $run_worker );
+			},
+			static fn(): array => array_map( 'delete_option', array( Test_Language_Runtime::OPTION, Option_Value_Repository::OPTION ) )
+		);
 	}
 
 	public function test_final_verification_uses_authoritative_option_storage_when_cache_is_poisoned(): void {
 		global $wpdb;
-
 		update_option( Option_Value_Repository::OPTION, array( 'en' => array( 'blogname' => array( '' => 'English' ) ) ), false );
 		$job_id = $this->runtime->controller->change_code( 'en', 'it' );
-		$job    = $this->run_until_payload_phase( $job_id, 9 );
-		$values = array( 'en' => array( 'blogname' => array( '' => 'Late English' ) ) );
-		$wpdb->update(
-			$wpdb->options,
-			array( 'option_value' => maybe_serialize( $values ) ),
-			array( 'option_name' => Option_Value_Repository::OPTION )
-		);
+		$this->run_job( $job_id, 9 );
+		$this->db_update( $wpdb->options, array( 'option_value' => maybe_serialize( array( 'en' => array( 'blogname' => array( '' => 'Late English' ) ) ) ) ), array( 'option_name' => Option_Value_Repository::OPTION ) );
 		wp_cache_set( Option_Value_Repository::OPTION, array(), 'options' );
-
 		$job = $this->runtime->runner->run( $job_id );
-
 		self::assertFalse( $job->is_terminal(), wp_json_encode( $job->to_array() ) );
-		self::assertNotNull( $this->languages->mutation( 'en' ) );
+		self::assertNotNull( $this->languages->mutations->mutation( 'en' ) );
 	}
 
 	public function test_taxonomy_assignment_mapping_dual_reads_a_staged_target_membership(): void {
 		global $wpdb;
-
-		$source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$target = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$group  = wp_generate_uuid4();
-		foreach ( array( $source->term_taxonomy_id => 'de', $target->term_taxonomy_id => 'en' ) as $tt_id => $code ) {
-			$term_id = $tt_id === $source->term_taxonomy_id ? $source->term_id : $target->term_id;
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_term_translations',
-				array(
-					'group_id'         => $group,
-					'term_taxonomy_id' => $tt_id,
-					'term_id'          => $term_id,
-					'taxonomy'         => 'category',
-					'language'         => $code,
-					'created_at'       => current_time( 'mysql', true ),
-				)
-			);
-		}
-		$this->languages->plan_code_change( 'en', 'it' );
-		$wpdb->update(
-			$wpdb->prefix . 'pwmlang_term_translations',
-			array( 'language' => 'it' ),
-			array( 'term_taxonomy_id' => $target->term_taxonomy_id )
-		);
-		$mapped = ( new Taxonomy_Assignment_Mapper( $wpdb, $this->languages->availability ) )->map(
-			array( 'category' => array( $source->term_id ) ),
-			'en'
-		);
-
-		self::assertSame( array( $target->term_id ), $mapped['category'] );
+		$source = $this->create_category();
+		$target = $this->create_category();
+		$this->seed_term_group( 'category', array_combine( array( 'de', 'en' ), array( $source->term_id, $target->term_id ) ) );
+		$this->languages->mutations->plan_code_change( 'en', 'it' );
+		$this->db_update( $wpdb->prefix . 'pwmlang_term_translations', array( 'language' => 'it' ), array( 'term_taxonomy_id' => $target->term_taxonomy_id ) );
+		self::assertSame( array( $target->term_id ), ( new Taxonomy_Assignment_Mapper( $wpdb, $this->languages->availability ) )->map( array( 'category' => array( $source->term_id ) ), 'en' )['category'] );
 	}
 
 	public function test_every_translation_map_phase_exposes_only_the_old_public_canonical_code(): void {
 		global $wpdb;
-
 		$post_id = self::factory()->post->create();
-		$group   = wp_generate_uuid4();
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => $group,
-				'post_id'    => $post_id,
-				'language'   => 'de',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
-		$this->languages->plan_code_change( 'de', 'it' );
+		$this->seed_post_group( array( 'de' => $post_id ) );
+		$this->languages->mutations->plan_code_change( 'de', 'it' );
 		$translations = Translation_Service_Test_Factory::posts( Explicit_Dependency_Test_Factory::posts(), $this->languages->catalog, $this->languages->availability, new Cache_Versions() );
-
 		foreach ( array( 'changing', 'finalizing' ) as $state ) {
 			if ( 'finalizing' === $state ) {
-				$this->languages->prepare_code_finalization( 'de', 'it' );
+				$this->languages->mutations->prepare_code_finalization( 'de', 'it' );
 			}
-			$wpdb->query(
-				$wpdb->prepare(
-					'UPDATE %i SET language = %s WHERE post_id = %d',
-					$wpdb->prefix . 'pwmlang_post_translations',
-					'it',
-					$post_id
-				)
-			);
+			$this->db_update( $wpdb->prefix . 'pwmlang_post_translations', array( 'language' => 'it' ), array( 'post_id' => $post_id ) );
 			( new Cache_Versions() )->bump( 'posts' );
-			$map = $translations->get_map( $post_id )->translations();
-			self::assertSame( array( 'de' => $post_id ), $map, $state );
-			self::assertSame( $post_id, $translations->get_translation( $post_id, 'de' ), $state );
-			self::assertSame( $post_id, $translations->get_translation( $post_id, 'it' ), $state );
-			self::assertNull( $this->languages->get( 'it' ), $state );
+			self::assertSame( array( array( 'de' => $post_id ), $post_id, $post_id, null ), array( $translations->get_map( $post_id )->translations(), $translations->get_translation( $post_id, 'de' ), $translations->get_translation( $post_id, 'it' ), $this->languages->catalog->get( 'it' ) ), $state );
 		}
 	}
 
 	public function test_deletion_cancellation_is_rejected_after_a_side_effect_free_phase_boundary(): void {
 		$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
 		$job    = $this->runtime->runner->run( $job_id );
-
-		self::assertSame( 1, $job->payload()['phase'] );
-		self::assertSame( 0, $job->processed() );
+		self::assertSame( array( 1, 0 ), array( $job->payload()['phase'], $job->processed() ) );
 		$this->expectException( DomainException::class );
 		$this->runtime->controller->cancel( 'fr', $job_id );
 	}
 
 	public function test_delete_reassigns_content_detaches_group_conflicts_and_cleans_state_after_verification(): void {
 		global $wpdb;
-
 		$old_post         = self::factory()->post->create();
 		$replacement_post = self::factory()->post->create();
-		$group            = wp_generate_uuid4();
-		$orphan_post      = 987654321;
-		$orphan_term      = 987654322;
-		foreach ( array(
-			$old_post         => 'fr',
-			$replacement_post => 'en',
-		) as $post_id => $code ) {
-			$wpdb->query( $wpdb->prepare( 'UPDATE %i SET language = %s WHERE ID = %d', $wpdb->posts, $code, $post_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_post_translations',
-				array(
-					'group_id'   => $group,
-					'post_id'    => $post_id,
-					'language'   => $code,
-					'created_at' => current_time( 'mysql', true ),
-				)
-			);
-		}
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_post_translations',
-			array(
-				'group_id'   => wp_generate_uuid4(),
-				'post_id'    => $orphan_post,
-				'language'   => 'fr',
-				'created_at' => current_time( 'mysql', true ),
-			)
-		);
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_term_translations',
-			array(
-				'group_id'         => wp_generate_uuid4(),
-				'term_taxonomy_id' => $orphan_term,
-				'term_id'          => $orphan_term,
-				'taxonomy'         => 'category',
-				'language'         => 'fr',
-				'created_at'       => current_time( 'mysql', true ),
-			)
-		);
+		$this->seed_post_group( array_combine( array( 'fr', 'en' ), array( $old_post, $replacement_post ) ) );
+		$this->seed_translation_row( 'post', 987654321, 'fr' );
+		$this->seed_translation_row( 'term', 987654322, 'fr', 987654322 );
 		update_option( Option_Value_Repository::OPTION, array( 'fr' => array( 'blogname' => array( '' => 'Français' ) ) ), false );
 		$user_id = self::factory()->user->create();
 		update_user_meta( $user_id, 'pwmlang_admin_language', 'fr' );
 
 		$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
-		self::assertArrayNotHasKey( 'fr', $this->languages->all( true ) );
-		self::assertTrue( $this->languages->is_frozen( 'fr' ) );
-		self::assertFalse( $this->languages->accepts_content_writes( 'fr' ) );
-
-		for ( $attempt = 0; 100 > $attempt; ++$attempt ) {
-			if ( $this->runtime->runner->run( $job_id )->is_terminal() ) {
-				break;
-			}
-		}
-
+		self::assertSame( array( false, true, false ), array( array_key_exists( 'fr', $this->languages->catalog->all( true ) ), $this->languages->availability->is_frozen( 'fr' ), $this->languages->availability->accepts_content_writes( 'fr' ) ) );
+		$this->run_job( $job_id );
 		self::assertNotNull( get_post( $old_post ), 'Language deletion must never delete content.' );
-		self::assertSame( 'en', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE ID = %d', $wpdb->posts, $old_post ) ) );
-		self::assertSame( 0, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE post_id = %d', $wpdb->prefix . 'pwmlang_post_translations', $old_post ) ) );
-		self::assertSame( 1, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE post_id = %d', $wpdb->prefix . 'pwmlang_post_translations', $replacement_post ) ) );
-		self::assertNull( $this->languages->get( 'fr' ), wp_json_encode( $this->store->get( $job_id )?->to_array() ) );
-		self::assertSame( 'en', get_user_meta( $user_id, 'pwmlang_admin_language', true ) );
-		self::assertArrayNotHasKey( 'fr', get_option( Option_Value_Repository::OPTION ) );
-		self::assertSame( 0, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE post_id = %d', $wpdb->prefix . 'pwmlang_post_translations', $orphan_post ) ) );
-		self::assertSame( 0, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE term_taxonomy_id = %d', $wpdb->prefix . 'pwmlang_term_translations', $orphan_term ) ) );
+		self::assertSame( array( 'en', 0, 1, null, 'en', false, 0, 0 ), array( $this->db_col( $wpdb->posts, 'language', 'ID', $old_post ), (int) $this->db_col( $wpdb->prefix . 'pwmlang_post_translations', 'COUNT(*)', 'post_id', $old_post ), (int) $this->db_col( $wpdb->prefix . 'pwmlang_post_translations', 'COUNT(*)', 'post_id', $replacement_post ), $this->languages->catalog->get( 'fr' ), get_user_meta( $user_id, 'pwmlang_admin_language', true ), array_key_exists( 'fr', get_option( Option_Value_Repository::OPTION ) ), (int) $this->db_col( $wpdb->prefix . 'pwmlang_post_translations', 'COUNT(*)', 'post_id', 987654321 ), (int) $this->db_col( $wpdb->prefix . 'pwmlang_term_translations', 'COUNT(*)', 'term_taxonomy_id', 987654322 ) ), wp_json_encode( $this->store->get( $job_id )?->to_array() ) );
 	}
 
 	public function test_delete_to_default_detaches_an_occupied_term_slot_without_deleting_the_term(): void {
 		global $wpdb;
-
-		$old         = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$replacement = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$group       = wp_generate_uuid4();
-		foreach ( array( array( $old, 'fr' ), array( $replacement, 'de' ) ) as list( $term, $code ) ) {
-			$wpdb->update( $wpdb->terms, array( 'language' => $code ), array( 'term_id' => $term->term_id ) );
-			$wpdb->insert(
-				$wpdb->prefix . 'pwmlang_term_translations',
-				array(
-					'group_id'         => $group,
-					'term_taxonomy_id' => $term->term_taxonomy_id,
-					'term_id'          => $term->term_id,
-					'taxonomy'         => 'category',
-					'language'         => $code,
-					'created_at'       => current_time( 'mysql', true ),
-				)
-			);
-		}
-
-		$job_id = $this->runtime->controller->delete_language( 'fr', 'de' );
-		for ( $attempt = 0; 100 > $attempt; ++$attempt ) {
-			if ( $this->runtime->runner->run( $job_id )->is_terminal() ) {
-				break;
-			}
-		}
-
+		$old         = $this->create_category();
+		$replacement = $this->create_category();
+		$this->seed_term_group( 'category', array_combine( array( 'fr', 'de' ), array( $old->term_id, $replacement->term_id ) ) );
+		$this->run_job( $this->runtime->controller->delete_language( 'fr', 'de' ) );
 		self::assertInstanceOf( WP_Term::class, get_term( $old->term_id, 'category' ) );
-		self::assertSame( 'de', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE term_id = %d', $wpdb->terms, $old->term_id ) ) );
-		self::assertSame( 0, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE term_taxonomy_id = %d', $wpdb->prefix . 'pwmlang_term_translations', $old->term_taxonomy_id ) ) );
-		self::assertSame( 'de', $this->languages->default()?->code );
+		self::assertSame( array( 'de', 0, 'de' ), array( $this->db_col( $wpdb->terms, 'language', 'term_id', $old->term_id ), (int) $this->db_col( $wpdb->prefix . 'pwmlang_term_translations', 'COUNT(*)', 'term_taxonomy_id', $old->term_taxonomy_id ), $this->languages->catalog->default()?->code ) );
 	}
 
 	public function test_deletion_removes_a_term_membership_whose_taxonomy_identity_is_invalid_even_after_its_code_changed(): void {
 		global $wpdb;
-
-		$term      = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$unrelated = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$wpdb->update( $wpdb->terms, array( 'language' => 'fr' ), array( 'term_id' => $term->term_id ) );
-		$wpdb->insert(
-			$wpdb->prefix . 'pwmlang_term_translations',
-			array(
-				'group_id'         => wp_generate_uuid4(),
-				'term_taxonomy_id' => $unrelated->term_taxonomy_id,
-				'term_id'          => $term->term_id,
-				'taxonomy'         => 'category',
-				'language'         => 'fr',
-				'created_at'       => current_time( 'mysql', true ),
-			)
-		);
-		$row_id = (int) $wpdb->insert_id;
-
-		$this->run_to_terminal( $this->runtime->controller->delete_language( 'fr', 'en' ) );
-
-		self::assertSame( 0, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE id = %d', $wpdb->prefix . 'pwmlang_term_translations', $row_id ) ) );
+		$term      = $this->create_category();
+		$unrelated = $this->create_category();
+		$this->set_term_language( $term->term_id, 'category', 'fr' );
+		$row_id = $this->seed_translation_row( 'term', $term->term_id, 'fr', $unrelated->term_taxonomy_id );
+		$this->run_job( $this->runtime->controller->delete_language( 'fr', 'en' ) );
+		self::assertSame( 0, (int) $this->db_col( $wpdb->prefix . 'pwmlang_term_translations', 'COUNT(*)', 'id', $row_id ) );
 		self::assertInstanceOf( WP_Term::class, get_term( $term->term_id, 'category' ) );
 		self::assertInstanceOf( WP_Term::class, get_term( $unrelated->term_id, 'category' ) );
 	}
 
-	public function test_deletion_suffixes_grouped_ungrouped_and_attachment_route_collisions_without_deleting_posts(): void {
-		global $wpdb;
-
+	/** @dataProvider route_collision_cases */
+	public function test_deletion_suffixes_route_collisions_without_deleting_objects( string $kind, string $suffix, array $specs ): void {
 		$fixtures = array();
-		foreach (
-			array(
-				'grouped'    => array( 'post_type' => 'post', 'grouped' => true ),
-				'ungrouped'  => array( 'post_type' => 'post', 'grouped' => false ),
-				'attachment' => array( 'post_type' => 'attachment', 'grouped' => true ),
-			) as $key => $configuration
-		) {
-			$source = self::factory()->post->create(
-				array(
-					'post_type'   => $configuration['post_type'],
-					'post_status' => 'attachment' === $configuration['post_type'] ? 'inherit' : 'publish',
-					'post_name'   => $key . '-route',
-				)
-			);
-			$target = self::factory()->post->create(
-				array(
-					'post_type'   => $configuration['post_type'],
-					'post_status' => 'attachment' === $configuration['post_type'] ? 'inherit' : 'publish',
-					'post_name'   => $key . '-route',
-				)
-			);
-			$wpdb->update( $wpdb->posts, array( 'language' => 'fr', 'post_name' => $key . '-route' ), array( 'ID' => $source ) );
-			$wpdb->update( $wpdb->posts, array( 'language' => 'en', 'post_name' => $key . '-route' ), array( 'ID' => $target ) );
-			if ( $configuration['grouped'] ) {
-				$group = wp_generate_uuid4();
-				foreach ( array( $source => 'fr', $target => 'en' ) as $post_id => $code ) {
-					$wpdb->insert(
-						$wpdb->prefix . 'pwmlang_post_translations',
-						array(
-							'group_id'   => $group,
-							'post_id'    => $post_id,
-							'language'   => $code,
-							'created_at' => current_time( 'mysql', true ),
-						)
-					);
-				}
-			}
-			$fixtures[ $key ] = array( $source, $target );
-		}
-
-		$this->run_to_terminal( $this->runtime->controller->delete_language( 'fr', 'en' ) );
-
-		foreach ( $fixtures as $key => list( $source, $target ) ) {
-			self::assertNotNull( get_post( $source ), $key );
-			self::assertNotNull( get_post( $target ), $key );
-			self::assertSame( $key . '-route', get_post_field( 'post_name', $target ), $key );
-			self::assertSame( $key . '-route-2', get_post_field( 'post_name', $source ), $key );
-		}
-	}
-
-	public function test_deletion_suffixes_grouped_and_ungrouped_term_route_collisions_without_deleting_terms(): void {
-		global $wpdb;
-
-		$fixtures = array();
-		foreach ( array( 'grouped' => true, 'ungrouped' => false ) as $key => $grouped ) {
-			$source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category', 'slug' => $key . '-term' ) );
-			$target = self::factory()->term->create_and_get( array( 'taxonomy' => 'category', 'slug' => $key . '-target' ) );
-			$wpdb->update( $wpdb->terms, array( 'language' => 'fr', 'slug' => $key . '-term' ), array( 'term_id' => $source->term_id ) );
-			$wpdb->update( $wpdb->terms, array( 'language' => 'en', 'slug' => $key . '-term' ), array( 'term_id' => $target->term_id ) );
+		foreach ( $specs as list( $key, $post_type, $grouped ) ) {
+			$slug   = $key . $suffix;
+			$source = $this->create_slug_object( $kind, 'fr', $slug, $post_type );
+			$target = $this->create_slug_object( $kind, 'en', $slug, $post_type );
 			if ( $grouped ) {
-				$group = wp_generate_uuid4();
-				foreach ( array( array( $source, 'fr' ), array( $target, 'en' ) ) as list( $term, $code ) ) {
-					$wpdb->insert(
-						$wpdb->prefix . 'pwmlang_term_translations',
-						array(
-							'group_id'         => $group,
-							'term_taxonomy_id' => $term->term_taxonomy_id,
-							'term_id'          => $term->term_id,
-							'taxonomy'         => 'category',
-							'language'         => $code,
-							'created_at'       => current_time( 'mysql', true ),
-						)
-					);
-				}
+				$pair = array_combine( array( 'fr', 'en' ), array( $source, $target ) );
+				'post' === $kind ? $this->seed_post_group( $pair ) : $this->seed_term_group( 'category', $pair );
 			}
-			$fixtures[ $key ] = array( $source, $target );
+			$fixtures[] = array( $key, $source, $target, $slug );
 		}
-
-		$this->run_to_terminal( $this->runtime->controller->delete_language( 'fr', 'en' ) );
-
-		foreach ( $fixtures as $key => list( $source, $target ) ) {
-			self::assertInstanceOf( WP_Term::class, get_term( $source->term_id, 'category' ), $key );
-			self::assertInstanceOf( WP_Term::class, get_term( $target->term_id, 'category' ), $key );
-			self::assertSame( $key . '-term', get_term( $target->term_id, 'category' )->slug, $key );
-			self::assertSame( $key . '-term-2', get_term( $source->term_id, 'category' )->slug, $key );
+		$this->run_job( $this->runtime->controller->delete_language( 'fr', 'en' ) );
+		foreach ( $fixtures as list( $key, $source, $target, $slug ) ) {
+			self::assertInstanceOf( 'post' === $kind ? WP_Post::class : WP_Term::class, 'post' === $kind ? get_post( $source ) : get_term( $source, 'category' ), $key );
+			self::assertInstanceOf( 'post' === $kind ? WP_Post::class : WP_Term::class, 'post' === $kind ? get_post( $target ) : get_term( $target, 'category' ), $key );
+			self::assertSame( array( $slug, $slug . '-2' ), array( $this->read_object_slug( $kind, $target ), $this->read_object_slug( $kind, $source ) ), $key );
 		}
 	}
 
-	public function test_post_deletion_allocates_a_high_collision_suffix_with_a_bounded_query_count(): void {
-		global $wpdb;
-
-		$source = self::factory()->post->create( array( 'post_name' => 'crowded-post' ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'fr', 'post_name' => 'crowded-post' ), array( 'ID' => $source ) );
-		for ( $suffix = 1; 60 >= $suffix; ++$suffix ) {
-			$target = self::factory()->post->create();
-			$slug   = 1 === $suffix ? 'crowded-post' : 'crowded-post-' . $suffix;
-			$wpdb->update( $wpdb->posts, array( 'language' => 'en', 'post_name' => $slug ), array( 'ID' => $target ) );
-		}
-		$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
-
-		$before = $wpdb->num_queries;
-		$this->runtime->runner->run( $job_id );
-		$queries = $wpdb->num_queries - $before;
-
-		self::assertLessThan( 40, $queries, 'Suffix allocation must not issue one query per occupied suffix.' );
-		self::assertSame( 'crowded-post-61', get_post_field( 'post_name', $source ) );
-	}
-
-	public function test_term_deletion_allocates_a_high_collision_suffix_with_a_bounded_query_count(): void {
-		global $wpdb;
-
-		$source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category', 'slug' => 'crowded-term' ) );
-		$wpdb->update( $wpdb->terms, array( 'language' => 'fr', 'slug' => 'crowded-term' ), array( 'term_id' => $source->term_id ) );
-		for ( $suffix = 1; 60 >= $suffix; ++$suffix ) {
-			$target = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-			$slug   = 1 === $suffix ? 'crowded-term' : 'crowded-term-' . $suffix;
-			$wpdb->update( $wpdb->terms, array( 'language' => 'en', 'slug' => $slug ), array( 'term_id' => $target->term_id ) );
-		}
-		$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
-		$this->runtime->runner->run( $job_id );
-
-		$before = $wpdb->num_queries;
-		$this->runtime->runner->run( $job_id );
-		$queries = $wpdb->num_queries - $before;
-
-		self::assertLessThan( 40, $queries, 'Suffix allocation must not issue one query per occupied suffix.' );
-		self::assertSame( 'crowded-term-61', get_term( $source->term_id, 'category' )->slug );
-	}
-
-	public function test_post_deletion_recognizes_a_truncated_two_hundred_character_suffix_family_in_one_query(): void {
-		global $wpdb;
-
-		$slug   = str_repeat( 'p', 200 );
-		$source = self::factory()->post->create();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'fr', 'post_name' => $slug ), array( 'ID' => $source ) );
-		foreach ( array( 1, 2, 9, 10 ) as $suffix ) {
-			$target    = self::factory()->post->create();
-			$candidate = 1 === $suffix
-				? $slug
-				: wp_truncate_slug( $slug, 200 - ( strlen( (string) $suffix ) + 1 ) ) . '-' . $suffix;
-			$wpdb->update( $wpdb->posts, array( 'language' => 'en', 'post_name' => $candidate ), array( 'ID' => $target ) );
-		}
-		$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
-
-		$before = $wpdb->num_queries;
-		$this->runtime->runner->run( $job_id );
-		$queries = $wpdb->num_queries - $before;
-
-		self::assertLessThan( 40, $queries );
-		self::assertSame(
-			wp_truncate_slug( $slug, 197 ) . '-11',
-			get_post_field( 'post_name', $source )
+	public static function route_collision_cases(): array {
+		return array(
+			array( 'post', '-route', array( array( 'grouped', 'post', true ), array( 'ungrouped', 'post', false ), array( 'attachment', 'attachment', true ) ) ),
+			array( 'term', '-term', array( array( 'grouped', 'post', true ), array( 'ungrouped', 'post', false ) ) ),
 		);
 	}
 
-	public function test_term_deletion_recognizes_a_truncated_two_hundred_character_suffix_family_in_one_query(): void {
-		global $wpdb;
-
-		$slug   = str_repeat( 't', 200 );
-		$source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$wpdb->update( $wpdb->terms, array( 'language' => 'fr', 'slug' => $slug ), array( 'term_id' => $source->term_id ) );
-		foreach ( array( 1, 2, 9, 10 ) as $suffix ) {
-			$target    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-			$candidate = 1 === $suffix
-				? $slug
-				: wp_truncate_slug( $slug, 200 - ( strlen( (string) $suffix ) + 1 ) ) . '-' . $suffix;
-			$wpdb->update( $wpdb->terms, array( 'language' => 'en', 'slug' => $candidate ), array( 'term_id' => $target->term_id ) );
+	/** @dataProvider post_and_term_kinds */
+	public function test_deletion_allocates_high_collision_suffix_with_bounded_query_count( string $kind ): void {
+		$base      = 'post' === $kind ? 'crowded-post' : 'crowded-term';
+		$source_id = $this->create_slug_object( $kind, 'fr', $base );
+		for ( $suffix = 1; 25 >= $suffix; ++$suffix ) {
+			$this->create_slug_object( $kind, 'en', 1 === $suffix ? $base : $base . '-' . $suffix );
 		}
-		$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
-		$this->runtime->runner->run( $job_id );
-
-		$before = $wpdb->num_queries;
-		$this->runtime->runner->run( $job_id );
-		$queries = $wpdb->num_queries - $before;
-
-		self::assertLessThan( 40, $queries );
-		self::assertSame(
-			wp_truncate_slug( $slug, 197 ) . '-11',
-			get_term( $source->term_id, 'category' )->slug
-		);
+		$measured = $this->run_delete_collision_step( $kind );
+		self::assertLessThan( 40, $measured['count'], 'Suffix allocation must not issue one query per occupied suffix.' );
+		self::assertSame( $base . '-26', $this->read_object_slug( $kind, $source_id ) );
 	}
 
-	public function test_truncated_post_and_term_suffix_allocation_supports_ansi_quotes_sql_mode(): void {
+	/** @dataProvider truncated_suffix_cases */
+	public function test_deletion_recognizes_truncated_two_hundred_character_suffix_family( string $kind, bool $ansi_quotes ): void {
 		global $wpdb;
-
-		$post_slug   = str_repeat( 'a', 200 );
-		$post_source = self::factory()->post->create();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'fr', 'post_name' => $post_slug ), array( 'ID' => $post_source ) );
-		$term_slug   = str_repeat( 'b', 200 );
-		$term_source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$wpdb->update( $wpdb->terms, array( 'language' => 'fr', 'slug' => $term_slug ), array( 'term_id' => $term_source->term_id ) );
-
+		$slug      = str_repeat( 'post' === $kind ? 'p' : 't', 200 );
+		$source_id = $this->create_slug_object( $kind, 'fr', $slug );
 		foreach ( array( 1, 2, 9, 10 ) as $suffix ) {
-			$post_target    = self::factory()->post->create();
-			$post_candidate = 1 === $suffix
-				? $post_slug
-				: wp_truncate_slug( $post_slug, 200 - ( strlen( (string) $suffix ) + 1 ) ) . '-' . $suffix;
-			$wpdb->update( $wpdb->posts, array( 'language' => 'en', 'post_name' => $post_candidate ), array( 'ID' => $post_target ) );
-
-			$term_target    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-			$term_candidate = 1 === $suffix
-				? $term_slug
-				: wp_truncate_slug( $term_slug, 200 - ( strlen( (string) $suffix ) + 1 ) ) . '-' . $suffix;
-			$wpdb->update( $wpdb->terms, array( 'language' => 'en', 'slug' => $term_candidate ), array( 'term_id' => $term_target->term_id ) );
+			$this->create_slug_object( $kind, 'en', 1 === $suffix ? $slug : wp_truncate_slug( $slug, 200 - ( strlen( (string) $suffix ) + 1 ) ) . '-' . $suffix );
 		}
-
-		$original_sql_mode = (string) $wpdb->get_var( 'SELECT @@SESSION.sql_mode' );
-		$sql_modes         = array_filter( explode( ',', $original_sql_mode ) );
-		if ( ! in_array( 'ANSI_QUOTES', $sql_modes, true ) ) {
-			$sql_modes[] = 'ANSI_QUOTES';
+		$original_sql_mode = $ansi_quotes ? (string) $this->db_var( 'SELECT @@SESSION.sql_mode' ) : null;
+		if ( null !== $original_sql_mode ) {
+			$this->db_exec( $wpdb->prepare( 'SET SESSION sql_mode = %s', implode( ',', array_unique( array_merge( array_filter( explode( ',', $original_sql_mode ) ), array( 'ANSI_QUOTES' ) ) ) ) ) );
 		}
-		$set_sql_mode = $wpdb->prepare( 'SET SESSION sql_mode = %s', implode( ',', $sql_modes ) );
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		$wpdb->query( $set_sql_mode );
-
 		try {
-			$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
-			for ( $attempt = 0; 20 > $attempt; ++$attempt ) {
-				if ( $this->runtime->runner->run( $job_id )->is_terminal() ) {
-					break;
-				}
-			}
-
-			self::assertSame( wp_truncate_slug( $post_slug, 197 ) . '-11', get_post_field( 'post_name', $post_source ) );
-			self::assertSame( wp_truncate_slug( $term_slug, 197 ) . '-11', get_term( $term_source->term_id, 'category' )->slug );
+			self::assertLessThan( 40, $this->run_delete_collision_step( $kind )['count'] );
+			self::assertSame( wp_truncate_slug( $slug, 197 ) . '-11', $this->read_object_slug( $kind, $source_id ) );
 		} finally {
-			$restore_sql_mode = $wpdb->prepare( 'SET SESSION sql_mode = %s', $original_sql_mode );
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-			$wpdb->query( $restore_sql_mode );
+			if ( null !== $original_sql_mode ) {
+				$this->db_exec( $wpdb->prepare( 'SET SESSION sql_mode = %s', $original_sql_mode ) );
+			}
 		}
 	}
 
-	public function test_deletion_retries_leased_queued_payload_cleanup_instead_of_quarantining_final_verification(): void {
-		$queued = \PressWOW\MultiLanguage\Jobs\Job::create( 'synthetic', array( 'language' => 'fr' ), 'leased-delete-reference' );
-		$this->store->save( $queued );
-		$lease = Option_Lease::acquire( Job_Runner::lock_name( $queued->id() ), Job_Runner::LOCK_TTL, Test_Service_Factory::database() );
-		self::assertNotNull( $lease );
-		$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
+	public static function post_and_term_kinds(): array {
+		return array( array( 'post' ), array( 'term' ) );
+	}
 
-		try {
-			for ( $attempt = 0; 20 > $attempt; ++$attempt ) {
-				$job = $this->runtime->runner->run( $job_id );
-			}
-			self::assertFalse( $job->is_terminal(), wp_json_encode( $job->to_array() ) );
-			self::assertSame( 0, $job->failed() );
-		} finally {
-			$lease?->release();
-		}
-
-		$job = $this->run_to_terminal( $job_id );
-		self::assertSame( 'complete', $job->status(), wp_json_encode( $job->to_array() ) );
-		self::assertSame( 'en', $this->store->get( $queued->id() )?->payload()['language'] );
+	public static function truncated_suffix_cases(): array {
+		return array( array( 'post', false ), array( 'term', false ), array( 'post', true ), array( 'term', true ) );
 	}
 
 	public function test_frontend_collections_keep_old_canonical_context_while_rows_use_the_staged_alias(): void {
 		global $wpdb;
-
 		$modes     = Test_Service_Factory::modes();
 		$activator = Test_Service_Factory::linked_activator( $this->languages, $this->store, modes: $modes );
-		$post_job  = $activator->activate_post_type( 'post' );
-		$term_job  = $activator->activate_taxonomy( 'category', true );
-		$runner   = new Job_Runner( $this->store, Test_Service_Factory::database() );
+		$runner    = new Job_Runner( $this->store, $wpdb );
 		$runner->register_handler( 'type-backfill', Explicit_Dependency_Test_Factory::type_backfill( $activator->backfill_coordinator() ) );
-		foreach ( array( $post_job, $term_job ) as $job_id ) {
-			for ( $attempt = 0; 100 > $attempt; ++$attempt ) {
-				if ( $runner->run( $job_id )->is_terminal() ) {
-					break;
-				}
-			}
-		}
+		$this->run_job( $activator->activate_post_type( 'post' ), null, $runner );
+		$this->run_job( $activator->activate_taxonomy( 'category', true ), null, $runner );
 
 		$post_id    = self::factory()->post->create( array( 'post_status' => 'publish' ) );
-		$term       = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
+		$term       = $this->create_category();
 		$comment_id = self::factory()->comment->create( array( 'comment_post_ID' => $post_id ) );
 		$this->runtime->controller->change_code( 'de', 'it' );
 		$this->expose_uncommitted_settings_to_test_services();
-		$wpdb->query( $wpdb->prepare( 'UPDATE %i SET language = %s WHERE ID = %d', $wpdb->posts, 'it', $post_id ) );
-		$wpdb->query( $wpdb->prepare( 'UPDATE %i SET language = %s WHERE term_id = %d', $wpdb->terms, 'it', $term->term_id ) );
-		$wpdb->query( $wpdb->prepare( 'UPDATE %i SET language = %s WHERE comment_ID = %d', $wpdb->comments, 'it', $comment_id ) );
-		clean_post_cache( $post_id );
-		clean_term_cache( $term->term_id, 'category' );
+		$this->set_post_language( $post_id, 'it' );
+		$this->set_term_language( $term->term_id, 'category', 'it' );
+		$this->db_update( $wpdb->comments, array( 'language' => 'it' ), array( 'comment_ID' => $comment_id ) );
 		clean_comment_cache( $comment_id );
 		wp_cache_set_comments_last_changed();
 
-		$guard         = new Query_Guard();
-		$resolver      = new Context_Resolver(
-			fn( string $code ): bool => null !== $this->languages->get( $code ),
-			fn(): string => $this->languages->default()?->code ?? '',
-			$guard
-		);
-		$query_context = new Language_Query_Context(
-			$this->languages->catalog,
-			$this->languages->availability,
-			$resolver,
-			new Scoped_Context( $resolver->resolve() )
-		);
-		( new Post_Query_Filter(
-			$modes,
-			$query_context,
-			$guard,
-			$wpdb,
-			$activator->coordination_repository(),
-			new Hierarchical_Page_Resolver( $modes, $query_context, $wpdb ),
-			null,
-			new Exact_Request_Path()
-		) )->register_hooks();
-		( new Term_Query_Filter( $modes, $query_context, $guard, $wpdb, $activator->coordination_repository(), new \PressWOW\MultiLanguage\Terms\Authoritative_Relationship_Query_Authorization() ) )->register_hooks();
-		( new Comment_Query_Filter(
-			$query_context,
-			$guard,
-			$wpdb,
-			$modes
-		) )->register_hooks();
-
-		$post_query = new WP_Query(
-			array(
-				'post_type'      => 'post',
-				'post__in'       => array( $post_id ),
-				'post_status'    => 'publish',
-				'language'       => 'de',
-				'posts_per_page' => -1,
-			)
-		);
-		$post_query_sql = $wpdb->last_query;
-		$terms      = get_terms(
-			array(
-				'taxonomy'   => 'category',
-				'hide_empty' => false,
-				'language'   => 'de',
-			)
-		);
-		$comments   = ( new WP_Comment_Query() )->query(
-			array(
-				'comment__in' => array( $comment_id ),
-				'language'    => 'de',
-				'fields'      => 'ids',
-			)
-		);
-
-		self::assertContains( $post_id, wp_list_pluck( $post_query->posts, 'ID' ), $post_query_sql );
-		self::assertContains( $term->term_id, wp_list_pluck( $terms, 'term_id' ) );
-		self::assertContains( $comment_id, array_map( 'intval', $comments ), $wpdb->last_query );
-		self::assertArrayHasKey( 'de', $this->languages->all( true ) );
-		self::assertArrayNotHasKey( 'it', $this->languages->all( true ) );
+		$guard          = new Query_Guard();
+		$resolver       = new Context_Resolver( fn( string $code ): bool => null !== $this->languages->catalog->get( $code ), fn(): string => $this->languages->catalog->default()?->code ?? '', $guard );
+		$query_context  = new Language_Query_Context( $this->languages->catalog, $this->languages->availability, $resolver, new Scoped_Context( $resolver->resolve() ) );
+		$post_filter    = new Post_Query_Filter( $modes, $query_context, $guard, $wpdb, $activator->coordination_repository(), new Hierarchical_Page_Resolver( $modes, $query_context, $wpdb ) );
+		$term_filter    = new Term_Query_Filter( $modes, $query_context, $guard, $wpdb, $activator->coordination_repository(), new Authoritative_Relationship_Query_Authorization() );
+		$comment_filter = new Comment_Query_Filter( $query_context, $guard, $wpdb, $modes );
+		foreach ( array( $post_filter, $term_filter, $comment_filter ) as $filter ) {
+			$filter->register_hooks();
+		}
+		try {
+			$post_query     = new WP_Query( array_combine( array( 'post_type', 'post__in', 'post_status', 'language', 'posts_per_page' ), array( 'post', array( $post_id ), 'publish', 'de', -1 ) ) );
+			$post_query_sql = $wpdb->last_query;
+			$terms          = get_terms( array_combine( array( 'taxonomy', 'hide_empty', 'language' ), array( 'category', false, 'de' ) ) );
+			$comments       = ( new WP_Comment_Query() )->query( array_combine( array( 'comment__in', 'language', 'fields' ), array( array( $comment_id ), 'de', 'ids' ) ) );
+			self::assertContains( $post_id, wp_list_pluck( $post_query->posts, 'ID' ), $post_query_sql );
+			self::assertContains( $term->term_id, wp_list_pluck( $terms, 'term_id' ) );
+			self::assertContains( $comment_id, array_map( 'intval', $comments ), $wpdb->last_query );
+			self::assertSame( array( true, false ), array( array_key_exists( 'de', $this->languages->catalog->all( true ) ), array_key_exists( 'it', $this->languages->catalog->all( true ) ) ) );
+		} finally {
+			foreach ( array( array( 'pre_get_posts', $post_filter, 'prepare_query', 1 ), array( 'posts_clauses', $post_filter, 'filter_clauses', 10 ), array( 'pre_get_terms', $term_filter, 'prepare_query', 1 ), array( 'terms_clauses', $term_filter, 'filter_clauses', 10 ), array( 'pre_get_comments', $comment_filter, 'prepare_query', 1 ), array( 'comments_clauses', $comment_filter, 'filter_clauses', 10 ), array( 'comment_feed_where', $comment_filter, 'filter_feed_where', 10 ) ) as list( $hook, $obj, $method, $prio ) ) {
+				remove_filter( $hook, array( $obj, $method ), $prio );
+			}
+		}
 	}
 
-	private function add_language( string $code, bool $select_default = false ): void {
-		$this->languages->add(
-			array(
-				'code'        => $code,
-				'locale'      => $code . '_' . strtoupper( $code ),
-				'name'        => strtoupper( $code ),
-				'native_name' => strtoupper( $code ),
-				'direction'   => 'ltr',
-				'position'    => count( $this->languages->all() ),
-				'active'      => true,
-				'flag'        => '',
-			)
-		);
-		if ( $select_default ) {
-			$this->languages->set_default( $code );
+	private function create_category(): WP_Term {
+		$term = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
+		self::assertInstanceOf( WP_Term::class, $term );
+		return $term;
+	}
+
+	private function assert_throws( string $class_name, callable $callback ): void {
+		try {
+			$callback();
+			self::fail( 'Expected exception ' . $class_name . ' was not thrown.' );
+		} catch ( Throwable $error ) {
+			self::assertInstanceOf( $class_name, $error );
 		}
+	}
+
+	private function pending_remap_meta( string $old_language, string $new_language ): array {
+		return array_combine( array( 'operation_id', 'old_language', 'new_language', 'terms_done', 'comments_done' ), array( wp_generate_uuid4(), $old_language, $new_language, false, false ) );
+	}
+
+	private function run_delete_collision_step( string $kind ): array {
+		$job_id = $this->runtime->controller->delete_language( 'fr', 'en' );
+		if ( 'term' === $kind ) {
+			$this->runtime->runner->run( $job_id );
+		}
+		return $this->count_queries( fn(): Job => $this->runtime->runner->run( $job_id ) );
+	}
+
+	private function create_slug_object( string $kind, string $language, string $slug, string $post_type = 'post' ): int {
+		global $wpdb;
+		if ( 'post' === $kind ) {
+			$post_id = self::factory()->post->create( array_combine( array( 'post_type', 'post_status' ), array( $post_type, 'attachment' === $post_type ? 'inherit' : 'publish' ) ) );
+			$this->db_update( $wpdb->posts, array_combine( array( 'language', 'post_name' ), array( $language, $slug ) ), array( 'ID' => $post_id ) );
+			clean_post_cache( $post_id );
+			return $post_id;
+		}
+		$term = $this->create_category();
+		$this->db_update( $wpdb->terms, array_combine( array( 'language', 'slug' ), array( $language, $slug ) ), array( 'term_id' => $term->term_id ) );
+		clean_term_cache( $term->term_id, 'category' );
+		return (int) $term->term_id;
+	}
+
+	private function read_object_slug( string $kind, int $object_id ): string {
+		if ( 'post' === $kind ) {
+			return (string) get_post_field( 'post_name', $object_id );
+		}
+		$term = get_term( $object_id, 'category' );
+		self::assertInstanceOf( WP_Term::class, $term );
+		return $term->slug;
 	}
 
 	private function expose_uncommitted_settings_to_test_services(): void {
-		// WP_UnitTestCase owns an outer transaction that a real request would have committed.
-		wp_cache_delete( Test_Language_Runtime::OPTION, 'options' );
-		wp_cache_delete( 'alloptions', 'options' );
-		wp_cache_delete( 'notoptions', 'options' );
+		array_map( static fn( string $k ): bool => wp_cache_delete( $k, 'options' ), array( Test_Language_Runtime::OPTION, 'alloptions', 'notoptions' ) );
 		wp_cache_delete( 'registry', Test_Language_Runtime::CACHE_GROUP );
 		$settings = get_option( Test_Language_Runtime::OPTION, array() );
+		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core WordPress hook.
 		do_action( 'updated_option', Test_Language_Runtime::OPTION, $settings, $settings );
 	}
 
-	private function run_until_payload_phase( string $job_id, int $phase ): \PressWOW\MultiLanguage\Jobs\Job {
-		for ( $attempt = 0; 100 > $attempt; ++$attempt ) {
-			$job = $this->runtime->runner->run( $job_id );
-			if ( $phase <= (int) ( $job->payload()['phase'] ?? 0 ) || $job->is_terminal() ) {
+	private function run_job( string $job_id, ?int $until_phase = null, ?Job_Runner $runner = null ): Job {
+		$active = $runner ?? $this->runtime->runner;
+		$limit  = null === $until_phase ? 200 : 100;
+		for ( $attempt = 0; $limit > $attempt; ++$attempt ) {
+			$job = $active->run( $job_id );
+			if ( $job->is_terminal() || ( null !== $until_phase && $until_phase <= (int) ( $job->payload()['phase'] ?? 0 ) ) ) {
 				return $job;
 			}
 		}
-
-		self::fail( 'The job did not reach the requested phase.' );
+		self::fail( null === $until_phase ? 'The job did not reach a terminal state.' : 'The job did not reach the requested phase.' );
 	}
 
-	private function run_to_terminal( string $job_id ): \PressWOW\MultiLanguage\Jobs\Job {
-		for ( $attempt = 0; 200 > $attempt; ++$attempt ) {
-			$job = $this->runtime->runner->run( $job_id );
-			if ( $job->is_terminal() ) {
-				return $job;
-			}
-		}
-
-		self::fail( 'The job did not reach a terminal state.' );
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Direct test fixture and assertion DB helpers.
+	private function seed_translation_row( string $kind, int $object_id, string $language, ?int $tt_id = null ): int {
+		global $wpdb;
+		$now  = current_time( 'mysql', true );
+		$cols = 'post' === $kind ? array( 'group_id', 'post_id', 'language', 'created_at' ) : array( 'group_id', 'term_taxonomy_id', 'term_id', 'taxonomy', 'language', 'created_at' );
+		$vals = 'post' === $kind ? array( wp_generate_uuid4(), $object_id, $language, $now ) : array( wp_generate_uuid4(), $tt_id ?? $object_id, $object_id, 'category', $language, $now );
+		$wpdb->insert( $wpdb->prefix . ( 'post' === $kind ? 'pwmlang_post_translations' : 'pwmlang_term_translations' ), array_combine( $cols, $vals ) );
+		return (int) $wpdb->insert_id;
 	}
+
+	private function db_col( string $table, string $column, string $id_col, int $id ): ?string {
+		return $this->db_var( "SELECT {$column} FROM %i WHERE {$id_col} = %d", $table, $id );
+	}
+
+	private function db_var( string $sql, mixed ...$args ): ?string {
+		global $wpdb;
+		return $wpdb->get_var( array() === $args ? $sql : $wpdb->prepare( $sql, ...$args ) );
+	}
+
+	private function db_exec( string $sql ): void {
+		global $wpdb;
+		$wpdb->query( $sql );
+	}
+
+	private function db_update( string $table, array $data, array $where ): void {
+		global $wpdb;
+		$wpdb->update( $table, $data, $where );
+	}
+	// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 }

@@ -31,7 +31,6 @@ final class Language_Availability_Test extends TestCase {
 				'de' => array(
 					'state'       => 'finalizing',
 					'target_code' => 'ch',
-					'alias'       => 'ch',
 				),
 			),
 			'retired_language_codes' => array( 'it' ),

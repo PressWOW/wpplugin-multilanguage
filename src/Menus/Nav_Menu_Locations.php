@@ -1,9 +1,5 @@
 <?php
-/**
- * Per-language classic navigation menu locations.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
@@ -13,207 +9,119 @@ use PressWOW\MultiLanguage\Context\Scoped_Context;
 use PressWOW\MultiLanguage\Contracts\Hookable;
 use PressWOW\MultiLanguage\Languages\Language_Catalog;
 
-/**
- * Stores and resolves per-language theme menu locations while keeping native default storage intact.
- */
 final class Nav_Menu_Locations implements Hookable {
 
 	public const OPTION = 'pwmlang_nav_menu_locations';
 
 	private bool $reading_raw_theme_mod = false;
+	/** @var array<string, array<string, int>> */
+	private array $resolved_overrides_cache = array();
+	private mixed $last_raw_option          = null;
+	/** @var array<string, array<string, array<string, int>>>|null */
+	private ?array $normalized_option = null;
 
-	public function __construct(
-		private Language_Catalog $languages,
-		private Scoped_Context $context
-	) {}
+	public function __construct( private Language_Catalog $languages, private Scoped_Context $context ) {}
 
 	public function register_hooks(): void {
 		add_filter( 'theme_mod_nav_menu_locations', array( $this, 'filter_theme_mod' ) );
 		add_action( 'wp_delete_nav_menu', array( $this, 'on_delete_nav_menu' ) );
+		add_action( 'switch_theme', array( $this, 'clear_memo' ) );
 	}
 
-	/**
-	 * Substitute non-default active language menu locations when resolving theme mods.
-	 */
+	public function clear_memo(): void {
+		$this->resolved_overrides_cache = array();
+		$this->last_raw_option          = null;
+		$this->normalized_option        = null;
+	}
+
 	public function filter_theme_mod( mixed $value ): mixed {
-		if ( $this->reading_raw_theme_mod ) {
-			return $value;
-		}
-		$current = $this->context->current();
-		if ( $current->all_languages || null === $current->code ) {
-			return $value;
-		}
-		if ( is_admin() && 'scoped' !== $current->source ) {
-			return $value;
-		}
-		$language = $this->languages->get( $current->code );
-		$default  = $this->languages->default();
-		if ( null === $language || ! $language->active || ( null !== $default && $default->code === $language->code ) ) {
-			return $value;
-		}
-
-		$locations = $this->normalize_locations( $value );
-		foreach ( $this->raw_overrides() as $location => $lang_map ) {
-			$menu_id = (int) ( $lang_map[ $language->code ] ?? 0 );
-			if ( 0 < $menu_id && is_nav_menu( $menu_id ) ) {
-				$locations[ $location ] = $menu_id;
-			}
-		}
-
-		return $locations;
+		$c = $this->context->current();
+		return $this->reading_raw_theme_mod || $c->all_languages || null === $c->code || ( is_admin() && 'scoped' !== $c->source ) || ! $this->is_active_language( $c->code ) || $this->languages->default()?->code === $c->code ? $value : $this->apply_overrides( $this->normalize_locations( $value ), $c->code );
 	}
 
-	/**
-	 * Return effective menu location assignments for an active language.
-	 *
-	 * @return array<string, int>
-	 */
+	/** @return array<string, int> */
 	public function get_locations( ?string $language = null ): array {
-		$code = null === $language
-		? ( $this->context->current()->code ?? $this->languages->default()->code ?? '' )
-		: $language;
-		if ( 1 !== preg_match( '/^[a-z]{2}$/D', $code ) ) {
-			return array();
-		}
-		$record = $this->languages->get( $code );
-		if ( null === $record || ! $record->active ) {
-			return array();
-		}
-
-		$locations = $this->raw_default_locations();
-		$default   = $this->languages->default();
-		if ( null !== $default && $default->code === $record->code ) {
-			return $locations;
-		}
-
-		foreach ( $this->raw_overrides() as $location => $lang_map ) {
-			$menu_id = (int) ( $lang_map[ $record->code ] ?? 0 );
-			if ( 0 < $menu_id && is_nav_menu( $menu_id ) ) {
-				$locations[ $location ] = $menu_id;
-			}
-		}
-
-		return $locations;
+		$code = $language ?? $this->context->current()->code ?? $this->languages->default()->code ?? '';
+		return $this->is_active_language( $code ) ? ( $this->languages->default()?->code === $code ? $this->raw_default_locations() : $this->apply_overrides( $this->raw_default_locations(), $code ) ) : array();
 	}
 
-	/**
-	 * Assign or clear a registered theme menu location for an active language.
-	 */
 	public function set_location( string $location, int $menu_id, string $language ): bool {
-		if ( '' === $location || ! array_key_exists( $location, get_registered_nav_menus() ) ) {
+		if ( ! $this->is_valid_assignment( $location, $menu_id, $language, get_registered_nav_menus() ) ) {
 			return false;
 		}
-		if ( 0 > $menu_id || ( 0 < $menu_id && ! is_nav_menu( $menu_id ) ) ) {
-			return false;
+		if ( $this->languages->default()?->code === $language ) {
+			set_theme_mod( 'nav_menu_locations', 0 < $menu_id ? array_replace( $this->raw_default_locations(), array( $location => $menu_id ) ) : array_diff_key( $this->raw_default_locations(), array( $location => true ) ) );
+		} else {
+			$this->set_locations_batch( array( compact( 'location', 'menu_id', 'language' ) ) );
 		}
-		if ( 1 !== preg_match( '/^[a-z]{2}$/D', $language ) ) {
-			return false;
-		}
-		$record = $this->languages->get( $language );
-		if ( null === $record || ! $record->active ) {
-			return false;
-		}
-
-		$default = $this->languages->default();
-		if ( null !== $default && $default->code === $record->code ) {
-			$locations = $this->raw_default_locations();
-			if ( 0 < $menu_id ) {
-				$locations[ $location ] = $menu_id;
-			} else {
-				unset( $locations[ $location ] );
-			}
-			set_theme_mod( 'nav_menu_locations', $locations );
-
-			return true;
-		}
-
-		$stylesheet = (string) get_stylesheet();
-		$stored     = $this->read_option();
-		if ( 0 < $menu_id ) {
-			$stored[ $stylesheet ][ $location ][ $record->code ] = $menu_id;
-		} elseif ( isset( $stored[ $stylesheet ][ $location ][ $record->code ] ) ) {
-			unset( $stored[ $stylesheet ][ $location ][ $record->code ] );
-			$stored = $this->prune( $stored );
-		}
-		$this->write_option( $stored );
-
 		return true;
 	}
 
-	/**
-	 * Return stored per-location overrides for one stylesheet.
-	 *
-	 * @return array<string, array<string, int>>
-	 */
+	/** @param array<int, array{location: string, menu_id: int, language: string}> $assignments */
+	public function set_locations_batch( array $assignments ): void {
+		$sheet      = (string) get_stylesheet();
+		$default    = $this->languages->default()?->code;
+		$registered = get_registered_nav_menus();
+		$stored     = $this->read_option();
+		$next       = $stored;
+		foreach ( $assignments as [ 'location' => $location, 'menu_id' => $menu_id, 'language' => $language ] ) {
+			if ( $default !== $language && $this->is_valid_assignment( $location, $menu_id, $language, $registered ) ) {
+				unset( $next[ $sheet ][ $location ][ $language ] );
+				if ( 0 < $menu_id ) {
+					$next[ $sheet ][ $location ][ $language ] = $menu_id;
+				}
+			}
+		}
+		if ( $next !== $stored ) {
+			$this->write_option( $next );
+		}
+	}
+
+	/** @return array<string, array<string, int>> */
 	public function raw_overrides( ?string $stylesheet = null ): array {
-		$stylesheet ??= (string) get_stylesheet();
-		$stored       = $this->read_option();
-
-		return $stored[ $stylesheet ] ?? array();
+		return $this->read_option()[ $stylesheet ?? (string) get_stylesheet() ] ?? array();
 	}
 
-	/**
-	 * Remove deleted navigation menu IDs from stored per-language overrides.
-	 */
 	public function on_delete_nav_menu( mixed $term_id ): void {
-		if ( ! is_numeric( $term_id ) || 1 > (int) $term_id ) {
-			return;
-		}
-		$term_id = (int) $term_id;
-		$stored  = $this->read_option();
-		$changed = false;
-		foreach ( $stored as $stylesheet => $locations ) {
-			foreach ( $locations as $location => $lang_map ) {
-				foreach ( $lang_map as $code => $assigned ) {
-					if ( $assigned === $term_id ) {
-						unset( $stored[ $stylesheet ][ $location ][ $code ] );
-						$changed = true;
-					}
-				}
-			}
-		}
-		if ( $changed ) {
-			$this->write_option( $this->prune( $stored ) );
+		if ( is_numeric( $term_id ) && 0 < (int) $term_id ) {
+			$this->mutate_stored( static fn( array $map ): array => array_filter( $map, static fn( int $m ): bool => $m !== (int) $term_id ) );
+			$this->clear_memo();
 		}
 	}
 
-	/**
-	 * Rename or remove stored overrides during language code changes and deletions.
-	 */
 	public function migrate_language( string $source, ?string $target ): void {
-		$stored  = $this->read_option();
-		$changed = false;
-		foreach ( $stored as $stylesheet => $locations ) {
-			foreach ( $locations as $location => $lang_map ) {
-				if ( ! isset( $lang_map[ $source ] ) ) {
-					continue;
-				}
-				$menu_id = $lang_map[ $source ];
-				unset( $stored[ $stylesheet ][ $location ][ $source ] );
-				if ( null !== $target && '' !== $target && ! isset( $stored[ $stylesheet ][ $location ][ $target ] ) ) {
-					$stored[ $stylesheet ][ $location ][ $target ] = $menu_id;
-				}
-				$changed = true;
-			}
-		}
-		if ( $changed ) {
-			$this->write_option( $this->prune( $stored ) );
-		}
+		$this->mutate_stored( static fn( array $map ): array => ! isset( $map[ $source ] ) ? $map : array_diff_key( $map, array( $source => true ) ) + ( null !== $target && '' !== $target ? array( $target => $map[ $source ] ) : array() ) );
 	}
 
-	/**
-	 * Check whether any stored override still references one language code.
-	 */
 	public function has_language( string $code ): bool {
-		foreach ( $this->read_option() as $locations ) {
-			foreach ( $locations as $lang_map ) {
-				if ( isset( $lang_map[ $code ] ) ) {
-					return true;
-				}
-			}
-		}
+		return array_any( $this->read_option(), static fn( array $locs ): bool => array_any( $locs, static fn( array $map ): bool => isset( $map[ $code ] ) ) );
+	}
 
-		return false;
+	/** @param array<string, int> $locations
+	 * @return array<string, int> */
+	private function apply_overrides( array $locations, string $code ): array {
+		$stylesheet                               = (string) get_stylesheet();
+		$key                                      = $stylesheet . '|' . $code;
+		$this->resolved_overrides_cache[ $key ] ??= array_filter( array_map( static fn( array $map ): int => $map[ $code ] ?? 0, $this->raw_overrides( $stylesheet ) ), static fn( int $id ): bool => 0 < $id && is_nav_menu( $id ) );
+		return array_replace( $locations, $this->resolved_overrides_cache[ $key ] );
+	}
+
+	private function is_active_language( string $code ): bool {
+		return 1 === preg_match( '/^[a-z]{2}$/D', $code ) && ( $this->languages->get( $code )->active ?? false );
+	}
+
+	/** @param array<string, string> $registered */
+	private function is_valid_assignment( string $location, int $menu_id, string $language, array $registered ): bool {
+		return '' !== $location && array_key_exists( $location, $registered ) && 0 <= $menu_id && ( 0 === $menu_id || is_nav_menu( $menu_id ) ) && $this->is_active_language( $language );
+	}
+
+	/** @param callable(array<string, int>): array<string, int> $mutator */
+	private function mutate_stored( callable $mutator ): void {
+		$stored = $this->read_option();
+		$next   = array_map( static fn( array $locs ): array => array_map( $mutator, $locs ), $stored );
+		if ( $next !== $stored ) {
+			$this->write_option( $next );
+		}
 	}
 
 	/** @return array<string, int> */
@@ -228,72 +136,40 @@ final class Nav_Menu_Locations implements Hookable {
 
 	/** @return array<string, int> */
 	private function normalize_locations( mixed $value ): array {
-		if ( ! is_array( $value ) ) {
-			return array();
-		}
 		$normalized = array();
-		foreach ( $value as $location => $menu_id ) {
+		foreach ( is_array( $value ) ? $value : array() as $location => $menu_id ) {
 			if ( is_string( $location ) && '' !== $location && is_numeric( $menu_id ) ) {
 				$normalized[ $location ] = absint( $menu_id );
 			}
 		}
-
 		return $normalized;
 	}
 
 	/** @return array<string, array<string, array<string, int>>> */
 	private function read_option(): array {
 		$raw = get_option( self::OPTION, array() );
-		if ( ! is_array( $raw ) ) {
-			return array();
+		if ( null !== $this->normalized_option && $raw === $this->last_raw_option ) {
+			return $this->normalized_option;
 		}
-		$normalized = array();
-		foreach ( $raw as $stylesheet => $locations ) {
-			if ( ! is_string( $stylesheet ) || '' === $stylesheet || ! is_array( $locations ) ) {
-				continue;
-			}
-			foreach ( $locations as $location => $lang_map ) {
-				if ( ! is_string( $location ) || '' === $location || ! is_array( $lang_map ) ) {
-					continue;
-				}
-				foreach ( $lang_map as $code => $menu_id ) {
-					if ( is_string( $code ) && 1 === preg_match( '/^[a-z]{2}$/D', $code ) && is_numeric( $menu_id ) && 0 < (int) $menu_id ) {
-						$normalized[ $stylesheet ][ $location ][ $code ] = (int) $menu_id;
+		$this->clear_memo();
+		$this->last_raw_option   = $raw;
+		$this->normalized_option = array();
+		foreach ( is_array( $raw ) ? $raw : array() as $sheet => $locs ) {
+			foreach ( is_string( $sheet ) && '' !== $sheet && is_array( $locs ) ? $locs : array() as $loc => $map ) {
+				foreach ( is_string( $loc ) && '' !== $loc && is_array( $map ) ? $map : array() as $code => $id ) {
+					if ( is_string( $code ) && 1 === preg_match( '/^[a-z]{2}$/D', $code ) && is_numeric( $id ) && 0 < (int) $id ) {
+						$this->normalized_option[ $sheet ][ $loc ][ $code ] = (int) $id;
 					}
 				}
 			}
 		}
-
-		return $normalized;
+		return $this->normalized_option;
 	}
 
-	/**
-	 * @param array<string, array<string, array<string, int>>> $stored Stored map.
-	 */
+	/** @param array<string, array<string, array<string, int>>> $stored */
 	private function write_option( array $stored ): void {
-		if ( array() === $stored ) {
-			delete_option( self::OPTION );
-			return;
-		}
-		update_option( self::OPTION, $stored, false );
-	}
-
-	/**
-	 * @param array<string, array<string, array<string, int>>> $stored Stored map.
-	 * @return array<string, array<string, array<string, int>>>
-	 */
-	private function prune( array $stored ): array {
-		foreach ( $stored as $stylesheet => $locations ) {
-			foreach ( $locations as $location => $lang_map ) {
-				if ( array() === $lang_map ) {
-					unset( $stored[ $stylesheet ][ $location ] );
-				}
-			}
-			if ( array() === $stored[ $stylesheet ] ) {
-				unset( $stored[ $stylesheet ] );
-			}
-		}
-
-		return $stored;
+		$stored = array_filter( array_map( static fn( array $locs ): array => array_filter( $locs ), $stored ) );
+		array() === $stored ? delete_option( self::OPTION ) : update_option( self::OPTION, $stored, false );
+		$this->clear_memo();
 	}
 }

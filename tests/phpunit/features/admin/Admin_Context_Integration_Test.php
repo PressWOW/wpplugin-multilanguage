@@ -7,118 +7,82 @@
 
 declare( strict_types=1 );
 
-use PressWOW\MultiLanguage\Admin\Admin_Context;
 use PressWOW\MultiLanguage\Admin\Admin_Bar;
-use PressWOW\MultiLanguage\Database\Cache_Versions;
-use PressWOW\MultiLanguage\Database\Post_Language_Reader;
-use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
+use PressWOW\MultiLanguage\Admin\Admin_Context;
 use PressWOW\MultiLanguage\Context\Context_Resolver;
 use PressWOW\MultiLanguage\Context\Language_Context;
+use PressWOW\MultiLanguage\Context\Query_Guard;
 use PressWOW\MultiLanguage\Context\Scoped_Context;
-use PressWOW\MultiLanguage\Jobs\Job_Store;
+use PressWOW\MultiLanguage\Database\Cache_Versions;
+use PressWOW\MultiLanguage\Database\Post_Language_Reader;
 use PressWOW\MultiLanguage\Languages\Flag_Registry;
-use PressWOW\MultiLanguage\Languages\Language_Validator;
+use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
 use PressWOW\MultiLanguage\Modes\Integrated\Frontend_Field_Projector;
 use PressWOW\MultiLanguage\Query\Language_Query_Context;
-use PressWOW\MultiLanguage\Modes\Configuration\Taxonomy_Registry;
 
-final class Admin_Context_Integration_Test extends WP_UnitTestCase {
+final class Admin_Context_Integration_Test extends Integration_Test_Case {
 
 	private Test_Language_Runtime $languages;
 
 	public function set_up(): void {
 		parent::set_up();
-		delete_option( Test_Language_Runtime::OPTION );
+		$this->seed_languages( array( 'de', 'en' ), 'de' );
 		$this->languages = Test_Service_Factory::languages();
-		$this->languages->add( $this->language( 'de', 0 ) );
-		$this->languages->add( $this->language( 'en', 1 ) );
-		$this->languages->set_default( 'de' );
 	}
 
-	public function test_context_defaults_to_all_and_persists_only_active_languages(): void {
+	public function tear_down(): void {
+		set_current_screen( 'front' );
+		parent::tear_down();
+	}
+
+	public function test_context_defaults_to_all_persists_active_languages_and_computes_safe_selection_urls(): void {
 		$user    = self::factory()->user->create( array( 'role' => 'editor' ) );
 		$scoped  = new Scoped_Context( new Language_Context( 'de', false, 'default' ) );
 		$context = new Admin_Context( $this->languages->catalog, $scoped );
 		wp_set_current_user( $user );
 
 		self::assertSame( 'all', $context->selected() );
+		self::assertSame( 'de', $context->new_content_language( 'de', 42, null ) );
 		self::assertTrue( $context->select( 'en' ) );
 		self::assertSame( 'en', get_user_meta( $user, Admin_Context::USER_META, true ) );
 		self::assertSame( 'en', $scoped->current()->code );
+		self::assertSame( 'en', $context->new_content_language( 'de', 43, null ) );
 		self::assertFalse( $context->select( 'zz' ) );
 		self::assertSame( 'en', $context->selected() );
+		$context->select( 'de' );
+		self::assertSame( 'en', $context->new_content_language( 'en', 44, null ), 'An explicit earlier filter must outrank the admin fallback.' );
+
+		foreach ( array( array( admin_url( 'post.php?post=59&action=edit' ), admin_url( 'post.php?post=59&action=edit' ) ), array( home_url( '/account/' ), admin_url() ) ) as [ $input, $expected_redirect ] ) {
+			$query = array();
+			wp_parse_str( (string) wp_parse_url( html_entity_decode( $context->selection_url( 'en', $input ) ), PHP_URL_QUERY ), $query );
+			self::assertSame( array( 'pwmlang_set_admin_language', 'en', $expected_redirect ), array( $query['action'] ?? null, $query['language'] ?? null, $query['redirect_to'] ?? null ) );
+			self::assertArrayHasKey( '_wpnonce', $query );
+		}
 	}
 
 	public function test_admin_bar_uses_flags_and_native_names_for_language_contexts(): void {
-		if ( ! class_exists( 'WP_Admin_Bar' ) ) {
-			require_once ABSPATH . WPINC . '/class-wp-admin-bar.php';
-		}
-		$this->languages->add(
-			array(
-				'code'        => 'fr',
-				'locale'      => 'fr_FR',
-				'name'        => 'French',
-				'native_name' => 'Français',
-				'direction'   => 'ltr',
-				'position'    => 2,
-				'active'      => true,
-				'flag'        => '',
-			)
-		);
+		require_once ABSPATH . WPINC . '/class-wp-admin-bar.php';
+		$this->languages->commands->add( self::language( 'fr', position: 2, flag: '' ) );
 		$user    = self::factory()->user->create( array( 'role' => 'editor' ) );
-		$scoped  = new Scoped_Context( new Language_Context( 'de', false, 'admin' ) );
-		$context = new Admin_Context( $this->languages->catalog, $scoped );
+		$context = new Admin_Context( $this->languages->catalog, new Scoped_Context( new Language_Context( 'de', false, 'admin' ) ) );
 		wp_set_current_user( $user );
 		update_user_meta( $user, Admin_Context::USER_META, 'de' );
 		set_current_screen( 'edit.php' );
 
-		$bar = new WP_Admin_Bar();
-		( new Admin_Bar( $this->languages->catalog, $context, new Flag_Registry( 'https://example.test/plugin/' ) ) )->render( $bar );
-
-		$selected = $bar->get_node( 'pwmlang-language' );
-		$german   = $bar->get_node( 'pwmlang-language-de' );
-		$english  = $bar->get_node( 'pwmlang-language-en' );
-		$french   = $bar->get_node( 'pwmlang-language-fr' );
-		$all      = $bar->get_node( 'pwmlang-language-all' );
-		self::assertNotNull( $selected );
-		self::assertNotNull( $german );
-		self::assertNotNull( $english );
-		self::assertNotNull( $french );
-		self::assertNotNull( $all );
-		self::assertStringContainsString( 'assets/flags/de.svg', $selected->title );
-		self::assertStringContainsString( '>Deutsch<', $selected->title );
-		self::assertStringContainsString( 'assets/flags/de.svg', $german->title );
-		self::assertStringContainsString( '>Deutsch<', $german->title );
-		self::assertStringContainsString( 'assets/flags/en.svg', $english->title );
-		self::assertStringContainsString( '>English<', $english->title );
-		self::assertStringContainsString( 'pwmlang-admin-bar__flag--empty', $french->title );
-		self::assertStringContainsString( '>Français<', $french->title );
-		self::assertStringContainsString( 'pwmlang-admin-bar__globe', $all->title );
-		self::assertStringContainsString( '<svg', $all->title );
-		self::assertStringContainsString( '>All languages<', $all->title );
-		self::assertStringNotContainsString( '<img', $all->title );
-
+		$flags    = new Flag_Registry( 'https://example.test/plugin/' );
+		$bar      = $this->render_admin_bar( $context, $flags );
+		$expected = array(
+			array( 'pwmlang-language', array( 'assets/flags/de.svg', '>Deutsch<' ), array() ),
+			array( 'pwmlang-language-de', array( 'assets/flags/de.svg', '>Deutsch<' ), array() ),
+			array( 'pwmlang-language-en', array( 'assets/flags/en.svg', '>English<' ), array() ),
+			array( 'pwmlang-language-fr', array( 'pwmlang-admin-bar__flag--empty', '>Français<' ), array() ),
+			array( 'pwmlang-language-all', array( 'pwmlang-admin-bar__globe', '<svg', 'pwmlang-admin-bar__name' ), array( '<img' ) ),
+		);
+		foreach ( $expected as [ $node_id, $includes, $excludes ] ) {
+			$this->assert_bar_node( $bar, $node_id, $includes, $excludes );
+		}
 		$context->select( 'all' );
-		$all_bar = new WP_Admin_Bar();
-		( new Admin_Bar( $this->languages->catalog, $context, new Flag_Registry( 'https://example.test/plugin/' ) ) )->render( $all_bar );
-		$all_selected = $all_bar->get_node( 'pwmlang-language' );
-		self::assertNotNull( $all_selected );
-		self::assertStringContainsString( 'pwmlang-admin-bar__globe', $all_selected->title );
-		self::assertStringContainsString( '<svg', $all_selected->title );
-		self::assertStringContainsString( '>All languages<', $all_selected->title );
-	}
-
-	public function test_all_uses_default_for_new_content_but_never_changes_existing_content(): void {
-		$user    = self::factory()->user->create( array( 'role' => 'editor' ) );
-		$scoped  = new Scoped_Context( new Language_Context( null, true, 'admin' ) );
-		$context = new Admin_Context( $this->languages->catalog, $scoped );
-		wp_set_current_user( $user );
-
-		self::assertSame( 'de', $context->new_content_language( 'de', 42, null ) );
-		$context->select( 'en' );
-		self::assertSame( 'en', $context->new_content_language( 'de', 43, null ) );
-		$context->select( 'de' );
-		self::assertSame( 'en', $context->new_content_language( 'en', 44, null ), 'An explicit earlier filter must outrank the admin fallback.' );
+		$this->assert_bar_node( $this->render_admin_bar( $context, $flags ), 'pwmlang-language', array( 'pwmlang-admin-bar__globe', '<svg' ), array( '<img' ) );
 	}
 
 	public function test_selected_context_assigns_real_new_posts_and_updates_keep_their_language(): void {
@@ -126,53 +90,14 @@ final class Admin_Context_Integration_Test extends WP_UnitTestCase {
 		$user = self::factory()->user->create( array( 'role' => 'editor' ) );
 		wp_set_current_user( $user );
 		update_user_meta( $user, Admin_Context::USER_META, 'en' );
-		$activator = Test_Service_Factory::linked_activator( $this->languages, Job_Store_Test_Factory::create() );
-		$activator->activate_post_type( 'post' );
+		Test_Service_Factory::linked_activator( $this->languages, Job_Store_Test_Factory::create() )->activate_post_type( 'post' );
 
 		$post_id = wp_insert_post( array( 'post_title' => 'Admin context post' ) );
 		self::assertIsInt( $post_id );
 		self::assertSame( 'en', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE ID = %d', $wpdb->posts, $post_id ) ) );
-
 		update_user_meta( $user, Admin_Context::USER_META, 'de' );
-		wp_update_post(
-			array(
-				'ID'         => $post_id,
-				'post_title' => 'Updated',
-			)
-		);
+		wp_update_post( array_combine( array( 'ID', 'post_title' ), array( $post_id, 'Updated' ) ) );
 		self::assertSame( 'en', $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE ID = %d', $wpdb->posts, $post_id ) ) );
-	}
-
-	public function test_selection_url_keeps_a_nested_admin_query_out_of_the_switch_action(): void {
-		$user    = self::factory()->user->create( array( 'role' => 'editor' ) );
-		$context = new Admin_Context( $this->languages->catalog, new Scoped_Context( new Language_Context( null, true, 'admin' ) ) );
-		wp_set_current_user( $user );
-		$redirect = admin_url( 'post.php?post=59&action=edit' );
-		$query    = array();
-
-		wp_parse_str(
-			(string) wp_parse_url( html_entity_decode( $context->selection_url( 'en', $redirect ) ), PHP_URL_QUERY ),
-			$query
-		);
-
-		self::assertSame( 'pwmlang_set_admin_language', $query['action'] ?? null );
-		self::assertSame( 'en', $query['language'] ?? null );
-		self::assertSame( $redirect, $query['redirect_to'] ?? null );
-		self::assertArrayHasKey( '_wpnonce', $query );
-	}
-
-	public function test_selection_url_rejects_a_same_site_non_admin_redirect(): void {
-		$user    = self::factory()->user->create( array( 'role' => 'editor' ) );
-		$context = new Admin_Context( $this->languages->catalog, new Scoped_Context( new Language_Context( null, true, 'admin' ) ) );
-		wp_set_current_user( $user );
-		$query = array();
-
-		wp_parse_str(
-			(string) wp_parse_url( html_entity_decode( $context->selection_url( 'en', home_url( '/account/' ) ) ), PHP_URL_QUERY ),
-			$query
-		);
-
-		self::assertSame( admin_url(), $query['redirect_to'] ?? null );
 	}
 
 	public function test_admin_rest_context_requires_an_authenticated_admin_referer(): void {
@@ -181,615 +106,289 @@ final class Admin_Context_Integration_Test extends WP_UnitTestCase {
 		$context = new Admin_Context( $this->languages->catalog, $scoped );
 		wp_set_current_user( $user );
 		update_user_meta( $user, Admin_Context::USER_META, 'en' );
-		$request = new WP_REST_Request( 'GET', '/wp/v2/posts' );
 
-		self::assertNull(
-			$context->dispatch_rest(
-				null,
-				$request,
-				'/wp/v2/posts',
-				array( 'callback' => static fn(): string => 'not-run-by-this-filter' )
-			)
-		);
+		self::assertNull( $this->dispatch( $context, 'GET', '/wp/v2/posts', null, static fn(): string => 'not-run-by-this-filter' ) );
 		self::assertSame( 'de', $scoped->current()->code );
 
-		$request->set_header( 'referer', admin_url( 'edit.php' ) );
-		$query_context = new Language_Query_Context(
-			$this->languages->catalog,
-			$this->languages->availability,
-			new Context_Resolver(
-				fn( string $code ): bool => null !== $this->languages->get( $code ),
-				fn(): string => $this->languages->default()?->code ?? '',
-				new \PressWOW\MultiLanguage\Context\Query_Guard()
-			),
-			$scoped
+		$query_context = new Language_Query_Context( $this->languages->catalog, $this->languages->availability, new Context_Resolver( fn( string $code ): bool => null !== $this->languages->catalog->get( $code ), fn(): string => $this->languages->catalog->default()?->code ?? '', new Query_Guard() ), $scoped );
+		$resolved      = $this->dispatch(
+			$context,
+			'GET',
+			'/wp/v2/posts',
+			admin_url( 'edit.php' ),
+			static function () use ( $query_context, $scoped ): string {
+				self::assertSame( 'admin-rest', $scoped->current()->source );
+				return (string) $query_context->resolve( false, null, true, true )->code;
+			}
 		);
-		self::assertSame(
-			'en',
-			$context->dispatch_rest(
-				null,
-				$request,
-				'/wp/v2/posts',
-				array(
-					'callback' => static function () use ( $query_context, $scoped ): string {
-						self::assertSame( 'admin-rest', $scoped->current()->source );
-
-						return (string) $query_context->resolve( false, null, true, true )->code;
-					},
-				)
-			)
-		);
-		self::assertSame( 'de', $scoped->current()->code );
+		self::assertSame( array( 'en', 'de' ), array( $resolved, $scoped->current()->code ) );
 	}
 
-	public function test_linked_taxonomy_editor_rest_uses_the_exact_edited_post_language_only_on_the_collection_route(): void {
-		global $wpdb;
-		$user = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		wp_set_current_user( $user );
-		update_user_meta( $user, Admin_Context::USER_META, 'all' );
-		$modes     = Test_Service_Factory::modes( $wpdb, $this->languages->settings );
-		$activator = Test_Service_Factory::linked_activator(
-			$this->languages,
-			Job_Store_Test_Factory::create(),
-			$wpdb,
-			null,
-			$this->languages->settings,
-			$modes
+	/** @dataProvider rest_route_context_matrix */
+	public function test_editor_rest_context_matrix_scopes_only_matching_editor_routes( array $post_types, array $taxonomies, string $method, string $route, string $referer_type, string $expected_source, ?string $expected_code, string $assignment_probe ): void {
+		[ $context, $scoped, , $editor_referer ] = $this->editor_context_fixture( $post_types, $taxonomies );
+		$referer                                 = match ( $referer_type ) {
+			'editor'     => $editor_referer,
+			'terms_list' => admin_url( 'edit-tags.php?taxonomy=category' ),
+			'upload'     => admin_url( 'upload.php' ),
+		};
+		$probe  = static fn(): array => array(
+			$scoped->current()->source,
+			$scoped->current()->code,
+			match ( $assignment_probe ) {
+				'term'    => $context->new_term_language( 'de', 'category', array() ),
+				'content' => $context->new_content_language( 'de', 0, null ),
+				default   => '',
+			},
 		);
-		$activator->activate_post_type( 'post' );
-		$activator->activate_taxonomy( 'category' );
-		$post_id = self::factory()->post->create();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $post_id ) );
-		$scoped  = new Scoped_Context( new Language_Context( null, true, 'admin' ) );
-		$context = new Admin_Context(
-			$this->languages->catalog,
-			$scoped,
-			$modes,
-			new Post_Language_Reader( $wpdb )
-		);
-		$referer = admin_url( 'post.php?post=' . $post_id . '&action=edit' );
-		$request = new WP_REST_Request( 'GET', '/wp/v2/categories' );
-		$request->set_header( 'referer', $referer );
-
-		self::assertSame(
-			'en',
-			$context->dispatch_rest(
-				null,
-				$request,
-				'/wp/v2/categories',
-				array(
-					'callback' => static function () use ( $context, $scoped ): string {
-						self::assertSame( 'en', $scoped->current()->code );
-						self::assertSame( 'editor-rest', $scoped->current()->source );
-
-						return $context->new_term_language( 'de', 'category', array() );
-					},
-				)
-			)
-		);
-		self::assertTrue( $scoped->current()->all_languages );
-
-		$privileged = new WP_REST_Request( 'POST', '/pwmlang/v1/settings' );
-		$privileged->set_header( 'referer', $referer );
-		self::assertSame(
-			'admin-rest',
-			$context->dispatch_rest(
-				null,
-				$privileged,
-				'/pwmlang/v1/settings',
-				array( 'callback' => static fn(): string => $scoped->current()->source )
-			)
-		);
-
-		$list = new WP_REST_Request( 'GET', '/wp/v2/categories' );
-		$list->set_header( 'referer', admin_url( 'edit-tags.php?taxonomy=category' ) );
-		self::assertSame(
-			'admin-rest',
-			$context->dispatch_rest(
-				null,
-				$list,
-				'/wp/v2/categories',
-				array( 'callback' => static fn(): string => $scoped->current()->source )
-			)
-		);
-		self::assertTrue( $scoped->current()->all_languages );
-	}
-
-	public function test_linked_media_editor_rest_uses_the_exact_edited_post_language_only_on_post_routes(): void {
-		global $wpdb;
-
-		$user = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		wp_set_current_user( $user );
-		update_user_meta( $user, Admin_Context::USER_META, 'all' );
-		$modes     = Test_Service_Factory::modes( $wpdb, $this->languages->settings );
-		$activator = Test_Service_Factory::linked_activator(
-			$this->languages,
-			Job_Store_Test_Factory::create(),
-			$wpdb,
-			null,
-			$this->languages->settings,
-			$modes
-		);
-		$activator->activate_post_type( 'post' );
-		$activator->activate_post_type( 'attachment' );
-		$post_id = self::factory()->post->create();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $post_id ) );
-		$scoped  = new Scoped_Context( new Language_Context( null, true, 'admin' ) );
-		$context = new Admin_Context(
-			$this->languages->catalog,
-			$scoped,
-			$modes,
-			new Post_Language_Reader( $wpdb )
-		);
-		$referer = admin_url( 'post.php?post=' . $post_id . '&action=edit' );
-
-		foreach ( array( '/wp/v2/media', '/wp/v2/media/123/sideload', '/wp/v2/media/123/finalize' ) as $route ) {
-			$request = new WP_REST_Request( 'POST', $route );
-			$request->set_header( 'referer', $referer );
-
-			self::assertSame(
-				'en',
-				$context->dispatch_rest(
-					null,
-					$request,
-					$route,
-					array(
-						'callback' => static function () use ( $context, $scoped ): string {
-							self::assertSame( 'en', $scoped->current()->code );
-							self::assertSame( 'editor-rest', $scoped->current()->source );
-
-							return $context->new_content_language( 'de', 0, null );
-						},
-					)
-				)
-			);
-			self::assertTrue( $scoped->current()->all_languages );
+		$result = $this->dispatch( $context, $method, $route, $referer, $probe );
+		self::assertSame( array( $expected_source, $expected_code ), array( $result[0], $result[1] ) );
+		if ( '' !== $assignment_probe ) {
+			self::assertSame( 'en', $result[2] );
 		}
+		self::assertTrue( $scoped->current()->all_languages );
+	}
 
-		$read_media = new WP_REST_Request( 'GET', '/wp/v2/media' );
-		$read_media->set_header( 'referer', $referer );
-		self::assertSame(
-			'admin-rest',
-			$context->dispatch_rest(
-				null,
-				$read_media,
-				'/wp/v2/media',
-				array( 'callback' => static fn(): string => $scoped->current()->source )
-			)
-		);
-
-		$library_upload = new WP_REST_Request( 'POST', '/wp/v2/media' );
-		$library_upload->set_header( 'referer', admin_url( 'upload.php' ) );
-		self::assertSame(
-			'admin-rest',
-			$context->dispatch_rest(
-				null,
-				$library_upload,
-				'/wp/v2/media',
-				array( 'callback' => static fn(): string => $scoped->current()->source )
-			)
+	/** @return array<string, array{array<int, string>, array<int, string>, string, string, string, string, ?string, string}> */
+	public function rest_route_context_matrix(): array {
+		return array(
+			'linked taxonomy collection from post editor' => array( array( 'post' ), array( 'category' ), 'GET', '/wp/v2/categories', 'editor', 'editor-rest', 'en', 'term' ),
+			'privileged settings route from post editor'  => array( array( 'post' ), array( 'category' ), 'POST', '/pwmlang/v1/settings', 'editor', 'admin-rest', null, '' ),
+			'taxonomy collection from edit-tags screen'   => array( array( 'post' ), array( 'category' ), 'GET', '/wp/v2/categories', 'terms_list', 'admin-rest', null, '' ),
+			'media POST from post editor'                 => array( array( 'post', 'attachment' ), array(), 'POST', '/wp/v2/media', 'editor', 'editor-rest', 'en', 'content' ),
+			'media sideload POST from post editor'        => array( array( 'post', 'attachment' ), array(), 'POST', '/wp/v2/media/123/sideload', 'editor', 'editor-rest', 'en', 'content' ),
+			'media finalize POST from post editor'        => array( array( 'post', 'attachment' ), array(), 'POST', '/wp/v2/media/123/finalize', 'editor', 'editor-rest', 'en', 'content' ),
+			'media GET from post editor stays admin-rest' => array( array( 'post', 'attachment' ), array(), 'GET', '/wp/v2/media', 'editor', 'admin-rest', null, '' ),
+			'media POST from media library stays admin'   => array( array( 'post', 'attachment' ), array(), 'POST', '/wp/v2/media', 'upload', 'admin-rest', null, '' ),
 		);
 	}
 
-	public function test_quick_edit_creates_a_tag_in_the_edited_post_language(): void {
+	public function test_quick_edit_creates_and_reuses_tags_in_the_edited_post_language(): void {
 		[ $post_id ] = $this->native_tag_edit_context();
-		$tag_name   = 'German quick-edit tag';
-
-		$this->inline_save_post_tag( $post_id, $tag_name );
-		$tag_id = $this->tag_id_for_name( $tag_name );
-
+		$this->submit_tag_edit( 'inline', array( $post_id ), 'German quick-edit tag' );
+		$tag_id = $this->tag_id_for_name( 'German quick-edit tag' );
 		self::assertSame( 'de', pwmlang_get_term_language( $tag_id ) );
 		self::assertSame( array( $tag_id ), $this->tag_ids_for_post( $post_id ) );
+
+		$existing_id = $this->german_translated_tag();
+		$existing    = get_term( $existing_id, 'post_tag' );
+		self::assertInstanceOf( WP_Term::class, $existing );
+		$this->submit_tag_edit( 'inline', array( $post_id ), $existing->name );
+		self::assertSame( 'de', pwmlang_get_term_language( $existing_id ) );
+		self::assertSame( array( $existing_id ), $this->tag_ids_for_post( $post_id ) );
 	}
 
 	public function test_bulk_edit_creates_a_tag_in_each_edited_post_language(): void {
 		$post_ids = $this->native_tag_edit_context( 2 );
-		$tag_name = 'German bulk-edit tag';
-
-		$this->bulk_edit_post_tag( $post_ids, $tag_name );
-		$tag_id = $this->tag_id_for_name( $tag_name );
-
+		$this->submit_tag_edit( 'bulk', $post_ids, 'German bulk-edit tag' );
+		$tag_id = $this->tag_id_for_name( 'German bulk-edit tag' );
 		self::assertSame( 'de', pwmlang_get_term_language( $tag_id ) );
 		foreach ( $post_ids as $post_id ) {
 			self::assertSame( array( $tag_id ), $this->tag_ids_for_post( $post_id ) );
 		}
 	}
 
-	public function test_quick_edit_reuses_an_existing_german_translated_tag(): void {
-		[ $post_id ] = $this->native_tag_edit_context();
-		$tag_id     = $this->german_translated_tag();
-		$tag        = get_term( $tag_id, 'post_tag' );
-
-		self::assertInstanceOf( WP_Term::class, $tag );
-		$this->inline_save_post_tag( $post_id, $tag->name );
-
-		self::assertSame( 'de', pwmlang_get_term_language( $tag_id ) );
-		self::assertSame( array( $tag_id ), $this->tag_ids_for_post( $post_id ) );
-	}
-
 	public function test_linked_media_upload_from_editor_uses_the_exact_edited_post_language(): void {
-		global $wpdb;
-		$user = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		wp_set_current_user( $user );
-		update_user_meta( $user, Admin_Context::USER_META, 'all' );
-		$modes     = Test_Service_Factory::modes( $wpdb, $this->languages->settings );
-		$activator = Test_Service_Factory::linked_activator(
-			$this->languages,
-			Job_Store_Test_Factory::create(),
-			$wpdb,
-			null,
-			$this->languages->settings,
-			$modes
-		);
-		$activator->activate_post_type( 'post' );
-		$activator->activate_post_type( 'attachment' );
-		$post_id = self::factory()->post->create();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $post_id ) );
-		$scoped      = new Scoped_Context( new Language_Context( null, true, 'admin' ) );
-		$context     = new Admin_Context(
-			$this->languages->catalog,
-			$scoped,
-			$modes,
-			new Post_Language_Reader( $wpdb )
-		);
-		$request_uri = $_SERVER['REQUEST_URI'] ?? null;
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Test restores the simulated request after exercising read-only context.
-		$request = $_REQUEST;
-		try {
-			set_current_screen( 'async-upload' );
-			$_SERVER['REQUEST_URI'] = '/wp-admin/async-upload.php';
-			$_REQUEST               = array(
-				'action'  => 'upload-attachment',
-				'post_id' => (string) $post_id,
-			);
-
-			$context->apply();
-
-			self::assertSame( 'en', $scoped->current()->code );
-			self::assertSame( 'editor-upload', $scoped->current()->source );
-			self::assertSame( 'en', $context->new_content_language( 'de', 0, null ) );
-		} finally {
-			$_REQUEST = $request;
-			if ( null === $request_uri ) {
-				unset( $_SERVER['REQUEST_URI'] );
-			} else {
-				$_SERVER['REQUEST_URI'] = $request_uri;
+		[ $context, $scoped, $post_id ] = $this->editor_context_fixture( array( 'post', 'attachment' ) );
+		$this->with_superglobals(
+			array_combine( array( 'request_uri', 'request' ), array( '/wp-admin/async-upload.php', array_combine( array( 'action', 'post_id' ), array( 'upload-attachment', (string) $post_id ) ) ) ),
+			static function () use ( $context, $scoped ): void {
+				set_current_screen( 'async-upload' );
+				$context->apply();
+				self::assertSame( array( 'en', 'editor-upload', 'en' ), array( $scoped->current()->code, $scoped->current()->source, $context->new_content_language( 'de', 0, null ) ) );
 			}
-			set_current_screen( 'front' );
-		}
+		);
 	}
 
 	public function test_rest_batch_shaped_nesting_restores_selected_and_request_contexts_after_an_exception(): void {
-		global $wpdb;
-		$user = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		wp_set_current_user( $user );
-		update_user_meta( $user, Admin_Context::USER_META, 'all' );
-		$modes     = Test_Service_Factory::modes( $wpdb, $this->languages->settings );
-		$activator = Test_Service_Factory::linked_activator(
-			$this->languages,
-			Job_Store_Test_Factory::create(),
-			$wpdb,
-			null,
-			$this->languages->settings,
-			$modes
-		);
-		$activator->activate_post_type( 'post' );
-		$activator->activate_taxonomy( 'category' );
-		$post_id = self::factory()->post->create();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $post_id ) );
-		clean_post_cache( $post_id );
-		$scoped  = new Scoped_Context( new Language_Context( 'de', false, 'request' ) );
-		$context = new Admin_Context(
-			$this->languages->catalog,
-			$scoped,
-			$modes,
-			new Post_Language_Reader( $wpdb )
-		);
-		$outer   = new WP_REST_Request( 'POST', '/batch/v1' );
-		$outer->set_header( 'referer', admin_url( 'edit.php' ) );
-		$inner = new WP_REST_Request( 'GET', '/wp/v2/categories' );
-		$inner->set_header( 'referer', admin_url( 'post.php?post=' . $post_id . '&action=edit' ) );
-
+		[ $context, $scoped, , $referer ] = $this->editor_context_fixture( array( 'post' ), array( 'category' ), new Language_Context( 'de', false, 'request' ) );
+		$inner_cb                         = static function () use ( $scoped ): string {
+			self::assertSame( array( 'en', false, 'editor-rest' ), $scoped->current()->to_array() );
+			return 'inner-result';
+		};
 		try {
-			$context->dispatch_rest(
-				null,
-				$outer,
+			$this->dispatch(
+				$context,
+				'POST',
 				'/batch/v1',
-				array(
-					'callback' => function () use ( $context, $inner, $scoped ): void {
-						self::assertSame( array( null, true, 'admin-rest' ), $scoped->current()->to_array() );
-						$result = $context->dispatch_rest(
-							null,
-							$inner,
-							'/wp/v2/categories',
-							array(
-								'callback' => function () use ( $scoped ): string {
-									self::assertSame( array( 'en', false, 'editor-rest' ), $scoped->current()->to_array() );
-
-									return 'inner-result';
-								},
-							)
-						);
-						self::assertSame( 'inner-result', $result );
-						self::assertSame( array( null, true, 'admin-rest' ), $scoped->current()->to_array() );
-						throw new RuntimeException( 'batch failure' );
-					},
-				)
+				admin_url( 'edit.php' ),
+				function () use ( $context, $referer, $scoped, $inner_cb ): void {
+					self::assertSame( array( null, true, 'admin-rest' ), $scoped->current()->to_array() );
+					self::assertSame( 'inner-result', $this->dispatch( $context, 'GET', '/wp/v2/categories', $referer, $inner_cb ) );
+					self::assertSame( array( null, true, 'admin-rest' ), $scoped->current()->to_array() );
+					throw new RuntimeException( 'batch failure' );
+				}
 			);
 		} catch ( RuntimeException $error ) {
 			self::assertSame( 'batch failure', $error->getMessage() );
 		}
-
 		self::assertSame( array( 'de', false, 'request' ), $scoped->current()->to_array() );
 	}
 
 	public function test_native_quick_edit_language_resolution_is_reentrant_and_uses_only_the_exact_operation_object(): void {
-		global $wpdb;
-		$user = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		wp_set_current_user( $user );
-		update_user_meta( $user, Admin_Context::USER_META, 'all' );
-		$modes     = Test_Service_Factory::modes( $wpdb, $this->languages->settings );
-		$activator = Test_Service_Factory::linked_activator(
-			$this->languages,
-			Job_Store_Test_Factory::create(),
-			$wpdb,
-			null,
-			$this->languages->settings,
-			$modes
-		);
-		$activator->activate_post_type( 'post' );
-		$activator->activate_taxonomy( 'post_tag' );
-		$de = self::factory()->post->create();
-		$en = self::factory()->post->create();
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $de ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $en ) );
-		clean_post_cache( $de );
-		clean_post_cache( $en );
-		$context = new Admin_Context(
-			$this->languages->catalog,
-			new Scoped_Context( new Language_Context( null, true, 'admin' ) ),
-			$modes,
-			new Post_Language_Reader( $wpdb )
-		);
-		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Test restores the simulated verified native request.
-		$original_post = $_POST;
-		try {
-			$_POST = $this->quick_edit_request( $de );
-			self::assertSame( 'de', $context->new_term_language( 'de', 'post_tag', array() ) );
-
-			$_POST = $this->quick_edit_request( $en );
-			self::assertSame( 'en', $context->new_term_language( 'de', 'post_tag', array() ) );
-
-			$_POST = $this->quick_edit_request( $de );
-			self::assertSame( 'de', $context->new_term_language( 'de', 'post_tag', array() ) );
-		} finally {
-			$_POST = $original_post;
+		[ $context, , $en ] = $this->editor_context_fixture( array( 'post' ), array( 'post_tag' ) );
+		$de                 = self::factory()->post->create();
+		$this->set_post_language( $de, 'de' );
+		foreach ( array( array( $de, 'de' ), array( $en, 'en' ), array( $de, 'de' ) ) as [ $post_id, $expected ] ) {
+			$payload = array_combine( array( 'action', '_inline_edit', 'post_ID', 'post_type' ), array( 'inline-save', wp_create_nonce( 'inlineeditnonce' ), (string) $post_id, 'post' ) );
+			$this->with_superglobals( array( 'post' => $payload ), static fn() => self::assertSame( $expected, $context->new_term_language( 'de', 'post_tag', array() ) ) );
 		}
 	}
 
 	public function test_custom_post_type_edit_capability_can_use_admin_context(): void {
 		try {
-			register_post_type(
-				'briefing',
-				array(
-					'show_ui'         => true,
-					'capability_type' => 'briefing',
-					'capabilities'    => array( 'edit_posts' => 'edit_briefings' ),
-				)
-			);
-			$role = add_role(
-				'briefing_editor',
-				'Briefing editor',
-				array(
-					'read'           => true,
-					'edit_briefings' => true,
-				)
-			);
-			$user = self::factory()->user->create( array( 'role' => $role?->name ?? 'briefing_editor' ) );
-			wp_set_current_user( $user );
-			$context = new Admin_Context( $this->languages->catalog, new Scoped_Context( new Language_Context( null, true, 'admin' ) ) );
-
-			self::assertTrue( $context->allowed() );
+			register_post_type( 'briefing', array_combine( array( 'show_ui', 'capability_type', 'capabilities' ), array( true, 'briefing', array( 'edit_posts' => 'edit_briefings' ) ) ) );
+			$role = add_role( 'briefing_editor', 'Briefing editor', array_fill_keys( array( 'read', 'edit_briefings' ), true ) );
+			wp_set_current_user( self::factory()->user->create( array( 'role' => $role?->name ?? 'briefing_editor' ) ) );
+			self::assertTrue( ( new Admin_Context( $this->languages->catalog, new Scoped_Context( new Language_Context( null, true, 'admin' ) ) ) )->allowed() );
 		} finally {
 			unregister_post_type( 'briefing' );
 			remove_role( 'briefing_editor' );
 		}
 	}
 
-	/** @return array<int, int> */
-	private function native_tag_edit_context( int $post_count = 1 ): array {
-		global $wpdb;
+	public function test_admin_boundaries_tolerate_array_superglobals_and_non_string_hook_values(): void {
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
+		$context = new Admin_Context( $this->languages->catalog, new Scoped_Context( new Language_Context( 'de', false, 'admin' ) ) );
+		$this->with_superglobals(
+			array( 'get' => array_combine( array( 'language', 'lang', 'pwmlang_lang', 'redirect_to' ), array( array( 'en' ), array( 'de' ), array( 'de' ), array( 'https://example.org' ) ) ) ),
+			static function () use ( $context ): void {
+				$context->apply();
+				self::assertSame( 'de', $context->new_term_language( 'de', 'category', 'edit' ) );
+			}
+		);
 
-		$this->languages->set_default( 'en' );
+		$post      = self::factory()->post->create_and_get( array( 'post_title' => 'Safe Title' ) );
+		$projector = current( array_filter( pwmlang_test_runtime_services(), static fn( object $service ): bool => $service instanceof Frontend_Field_Projector ) );
+		self::assertInstanceOf( WP_Post::class, $post );
+		self::assertInstanceOf( Frontend_Field_Projector::class, $projector );
+		self::assertSame( 123, $projector->project_title( 123, $post->ID ) );
+		self::assertSame( '123', apply_filters( 'the_title', 123, $post->ID ) );
+		self::assertFalse( apply_filters( 'wp_get_attachment_caption', false, $post->ID ) );
+		self::assertIsArray( apply_filters( 'term_exists_default_query_args', array( 'hide_empty' => false ), 'News', 'category', '' ) );
+	}
+
+	private function render_admin_bar( Admin_Context $context, Flag_Registry $flags ): WP_Admin_Bar {
+		$bar = new WP_Admin_Bar();
+		( new Admin_Bar( $this->languages->catalog, $context, $flags ) )->render( $bar );
+		return $bar;
+	}
+
+	private function assert_bar_node( WP_Admin_Bar $bar, string $node_id, array $includes, array $excludes ): void {
+		$node = $bar->get_node( $node_id );
+		self::assertNotNull( $node, $node_id );
+		foreach ( $includes as $needle ) {
+			self::assertStringContainsString( $needle, $node->title );
+		}
+		foreach ( $excludes as $needle ) {
+			self::assertStringNotContainsString( $needle, $node->title );
+		}
+	}
+
+	private function dispatch( Admin_Context $context, string $method, string $route, ?string $referer, callable $callback ): mixed {
+		$request = new WP_REST_Request( $method, $route );
+		if ( null !== $referer ) {
+			$request->set_header( 'referer', $referer );
+		}
+		return $context->dispatch_rest( null, $request, $route, array( 'callback' => $callback ) );
+	}
+
+	private function editor_context_fixture( array $post_types, array $taxonomies = array(), ?Language_Context $initial = null ): array {
+		global $wpdb;
 		$user = self::factory()->user->create( array( 'role' => 'administrator' ) );
 		wp_set_current_user( $user );
-		$modes     = Test_Service_Factory::modes( $wpdb, $this->languages->settings );
-		$activator = Test_Service_Factory::linked_activator(
-			$this->languages,
-			Job_Store_Test_Factory::create(),
-			$wpdb,
-			null,
-			$this->languages->settings,
-			$modes
-		);
-		$activator->activate_post_type( 'post' );
-		$activator->activate_taxonomy( 'post_tag' );
-		update_user_meta( $user, Admin_Context::USER_META, 'de' );
-		$post_ids = array();
-		for ( $index = 0; $index < $post_count; $index++ ) {
-			$post_ids[] = self::factory()->post->create( array( 'post_status' => 'publish' ) );
-		}
 		update_user_meta( $user, Admin_Context::USER_META, 'all' );
+		$modes   = $this->activate_linked( $post_types, $taxonomies );
+		$post_id = self::factory()->post->create();
+		$this->set_post_language( $post_id, 'en' );
+		$scoped = new Scoped_Context( $initial ?? new Language_Context( null, true, 'admin' ) );
+		return array( new Admin_Context( $this->languages->catalog, $scoped, $modes, new Post_Language_Reader( $wpdb ) ), $scoped, $post_id, admin_url( 'post.php?post=' . $post_id . '&action=edit' ) );
+	}
 
+	private function native_tag_edit_context( int $post_count = 1 ): array {
+		$this->languages->commands->set_default( 'en' );
+		$user = self::factory()->user->create( array( 'role' => 'administrator' ) );
+		wp_set_current_user( $user );
+		$this->activate_linked( array( 'post' ), array( 'post_tag' ) );
+		update_user_meta( $user, Admin_Context::USER_META, 'de' );
+		$post_ids = array_map( static fn(): int => self::factory()->post->create( array( 'post_status' => 'publish' ) ), range( 1, $post_count ) );
+		update_user_meta( $user, Admin_Context::USER_META, 'all' );
 		return $post_ids;
 	}
 
-	private function inline_save_post_tag( int $post_id, string $tag_name ): void {
-		if ( ! function_exists( 'edit_post' ) ) {
-			require_once ABSPATH . 'wp-admin/includes/post.php';
+	private function activate_linked( array $post_types, array $taxonomies = array() ): Content_Mode_Registry {
+		global $wpdb;
+		$modes     = Test_Service_Factory::modes( $wpdb, $this->languages->settings );
+		$activator = Test_Service_Factory::linked_activator( $this->languages, Job_Store_Test_Factory::create(), $wpdb, null, $this->languages->settings, $modes );
+		foreach ( $post_types as $post_type ) {
+			$activator->activate_post_type( $post_type );
 		}
-
-		$original_post    = $_POST;
-		$original_request = $_REQUEST;
-		try {
-			$_POST    = array(
-				'action'      => 'inline-save',
-				'_inline_edit' => wp_create_nonce( 'inlineeditnonce' ),
-				'post_ID'     => (string) $post_id,
-				'post_type'   => 'post',
-				'tax_input'   => array( 'post_tag' => $tag_name ),
-				'_status'     => (string) get_post_status( $post_id ),
-				'post_status' => (string) get_post_status( $post_id ),
-			);
-			$_REQUEST = $_POST;
-			self::assertSame( $post_id, edit_post( $_POST ) );
-		} finally {
-			$_POST    = $original_post;
-			$_REQUEST = $original_request;
+		foreach ( $taxonomies as $taxonomy ) {
+			$activator->activate_taxonomy( $taxonomy );
 		}
+		return $modes;
 	}
 
-	/** @return array<string, string> */
-	private function quick_edit_request( int $post_id ): array {
-		return array(
-			'action'       => 'inline-save',
-			'_inline_edit' => wp_create_nonce( 'inlineeditnonce' ),
-			'post_ID'      => (string) $post_id,
-			'post_type'    => 'post',
-		);
+	private function with_superglobals( array $overrides, callable $callback ): void {
+		// phpcs:disable WordPress.Security.NonceVerification -- Simulates and restores request superglobals.
+		$saved = array( $_GET, $_POST, $_REQUEST, $_SERVER['REQUEST_URI'] ?? null );
+		try {
+			$_GET     = $overrides['get'] ?? $_GET;
+			$_POST    = $overrides['post'] ?? $_POST;
+			$_REQUEST = $overrides['request'] ?? ( $overrides['post'] ?? $_REQUEST );
+			if ( isset( $overrides['request_uri'] ) ) {
+				$_SERVER['REQUEST_URI'] = $overrides['request_uri'];
+			}
+			$callback();
+		} finally {
+			list( $_GET, $_POST, $_REQUEST, $uri ) = $saved;
+			if ( null === $uri ) {
+				unset( $_SERVER['REQUEST_URI'] );
+			} else {
+				$_SERVER['REQUEST_URI'] = $uri;
+			}
+		}
+		// phpcs:enable WordPress.Security.NonceVerification
 	}
 
-	/** @param array<int, int> $post_ids */
-	private function bulk_edit_post_tag( array $post_ids, string $tag_name ): void {
-		if ( ! function_exists( 'bulk_edit_posts' ) ) {
-			require_once ABSPATH . 'wp-admin/includes/post.php';
+	private function submit_tag_edit( string $mode, array $post_ids, string $tag_name ): void {
+		require_once ABSPATH . 'wp-admin/includes/post.php';
+		if ( 'inline' === $mode ) {
+			$post_id = $post_ids[0];
+			$status  = (string) get_post_status( $post_id );
+			$payload = array_combine( array( 'action', '_inline_edit', 'post_ID', 'post_type', 'tax_input', '_status', 'post_status' ), array( 'inline-save', wp_create_nonce( 'inlineeditnonce' ), (string) $post_id, 'post', array( 'post_tag' => $tag_name ), $status, $status ) );
+			$this->with_superglobals( array( 'post' => $payload ), static fn() => self::assertSame( $post_id, edit_post( $payload ) ) );
+			return;
 		}
-
-		$original_post    = $_POST;
-		$original_request = $_REQUEST;
-		try {
-			$_POST    = array(
-				'action'    => 'edit',
-				'_wpnonce'  => wp_create_nonce( 'bulk-posts' ),
-				'_status'   => '-1',
-				'post_type' => 'post',
-				'post'      => $post_ids,
-				'tax_input' => array( 'post_tag' => $tag_name ),
-			);
-			$_REQUEST = $_POST;
-			bulk_edit_posts( $_POST );
-		} finally {
-			$_POST    = $original_post;
-			$_REQUEST = $original_request;
-		}
+		$payload = array_combine( array( 'action', '_wpnonce', '_status', 'post_type', 'post', 'tax_input' ), array( 'edit', wp_create_nonce( 'bulk-posts' ), '-1', 'post', $post_ids, array( 'post_tag' => $tag_name ) ) );
+		$this->with_superglobals( array( 'post' => $payload ), static fn() => bulk_edit_posts( $payload ) );
 	}
 
 	private function tag_id_for_name( string $name ): int {
 		global $wpdb;
-		$tag_id = (int) $wpdb->get_var(
-			$wpdb->prepare(
-				'SELECT t.term_id FROM %i AS t INNER JOIN %i AS tt ON tt.term_id = t.term_id WHERE tt.taxonomy = %s AND t.name = %s',
-				$wpdb->terms,
-				$wpdb->term_taxonomy,
-				'post_tag',
-				$name
-			)
-		);
+		$tag_id = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT t.term_id FROM %i AS t INNER JOIN %i AS tt ON tt.term_id = t.term_id WHERE tt.taxonomy = %s AND t.name = %s', $wpdb->terms, $wpdb->term_taxonomy, 'post_tag', $name ) );
 		self::assertGreaterThan( 0, $tag_id );
-
 		return $tag_id;
 	}
 
-	/** @return array<int, int> */
 	private function tag_ids_for_post( int $post_id ): array {
 		global $wpdb;
-		$query = $wpdb->prepare(
-			'SELECT tt.term_id FROM %i AS tr INNER JOIN %i AS tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tr.object_id = %d AND tt.taxonomy = %s ORDER BY tt.term_id',
-			$wpdb->term_relationships,
-			$wpdb->term_taxonomy,
-			$post_id,
-			'post_tag'
-		);
+		$query = $wpdb->prepare( 'SELECT tt.term_id FROM %i AS tr INNER JOIN %i AS tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tr.object_id = %d AND tt.taxonomy = %s ORDER BY tt.term_id', $wpdb->term_relationships, $wpdb->term_taxonomy, $post_id, 'post_tag' );
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
 		return array_map( 'intval', $wpdb->get_col( $query ) );
 	}
 
 	private function german_translated_tag(): int {
 		global $wpdb;
-
-		$english = wp_insert_term( 'English translated quick-edit tag', 'post_tag' );
-		$german  = wp_insert_term( 'German translated quick-edit tag', 'post_tag' );
-		self::assertIsArray( $english );
-		self::assertIsArray( $german );
-		$english_id = (int) $english['term_id'];
-		$german_id  = (int) $german['term_id'];
-		$translations = Translation_Service_Test_Factory::terms(
-			Explicit_Dependency_Test_Factory::terms( $wpdb ),
-			$this->languages->catalog,
-			$this->languages->availability,
-			new Cache_Versions(),
-			$wpdb
-		);
-		$english_term = get_term( $english_id, 'post_tag' );
-		$german_term  = get_term( $german_id, 'post_tag' );
-		self::assertInstanceOf( WP_Term::class, $english_term );
-		self::assertInstanceOf( WP_Term::class, $german_term );
-		$translations->attach( (int) $english_term->term_taxonomy_id, $english_id, 'post_tag', 'en' );
-		$translations->attach( (int) $german_term->term_taxonomy_id, $german_id, 'post_tag', 'de', (int) $english_term->term_taxonomy_id );
-
-		return $german_id;
-	}
-
-	/** @return array<string, mixed> */
-	private function language( string $code, int $position ): array {
-		return array(
-			'code'        => $code,
-			'locale'      => 'de' === $code ? 'de_DE' : 'en_GB',
-			'name'        => 'de' === $code ? 'German' : 'English',
-			'native_name' => 'de' === $code ? 'Deutsch' : 'English',
-			'direction'   => 'ltr',
-			'position'    => $position,
-			'active'      => true,
-			'flag'        => $code,
-		);
-	}
-
-	public function test_admin_boundaries_tolerate_array_superglobals_and_non_string_hook_values(): void {
-		$user = self::factory()->user->create( array( 'role' => 'editor' ) );
-		wp_set_current_user( $user );
-
-		$scoped  = new Scoped_Context( new Language_Context( 'de', false, 'admin' ) );
-		$context = new Admin_Context( $this->languages->catalog, $scoped );
-		$original_get = $_GET;
-		$_GET         = array(
-			'language'    => array( 'en' ),
-			'lang'        => array( 'de' ),
-			'pwmlang_lang' => array( 'de' ),
-			'redirect_to' => array( 'https://example.org' ),
-		);
-		try {
-			$context->apply();
-			$rest_args = $context->new_term_language( 'de', 'category', 'edit' );
-			self::assertSame( 'de', $rest_args );
-		} finally {
-			$_GET = $original_get;
-		}
-
-		$post = self::factory()->post->create_and_get( array( 'post_title' => 'Safe Title' ) );
-		self::assertInstanceOf( WP_Post::class, $post );
-		$projector = null;
-		foreach ( pwmlang_test_runtime_services() as $service ) {
-			if ( $service instanceof Frontend_Field_Projector ) {
-				$projector = $service;
-				break;
-			}
-		}
-		self::assertInstanceOf( Frontend_Field_Projector::class, $projector );
-		self::assertSame( 123, $projector->project_title( 123, $post->ID ) );
-		self::assertSame( '123', apply_filters( 'the_title', 123, $post->ID ) );
-		self::assertFalse( apply_filters( 'wp_get_attachment_caption', false, $post->ID ) );
-
-		$scoped_args = apply_filters( 'term_exists_default_query_args', array( 'hide_empty' => false ), 'News', 'category', '' );
-		self::assertIsArray( $scoped_args );
+		$english      = wp_insert_term( 'English translated quick-edit tag', 'post_tag' );
+		$german       = wp_insert_term( 'German translated quick-edit tag', 'post_tag' );
+		$translations = Translation_Service_Test_Factory::terms( Explicit_Dependency_Test_Factory::terms( $wpdb ), $this->languages->catalog, $this->languages->availability, new Cache_Versions(), $wpdb );
+		$en_term      = is_array( $english ) ? get_term( (int) $english['term_id'], 'post_tag' ) : null;
+		$de_term      = is_array( $german ) ? get_term( (int) $german['term_id'], 'post_tag' ) : null;
+		self::assertInstanceOf( WP_Term::class, $en_term );
+		self::assertInstanceOf( WP_Term::class, $de_term );
+		$translations->attach( (int) $en_term->term_taxonomy_id, (int) $en_term->term_id, 'post_tag', 'en' );
+		$translations->attach( (int) $de_term->term_taxonomy_id, (int) $de_term->term_id, 'post_tag', 'de', (int) $en_term->term_taxonomy_id );
+		return (int) $de_term->term_id;
 	}
 }

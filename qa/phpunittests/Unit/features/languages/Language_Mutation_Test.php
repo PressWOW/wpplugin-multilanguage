@@ -7,57 +7,35 @@
 
 declare( strict_types=1 );
 
-use PressWOW\MultiLanguage\Languages\Language_Mutation;
 use PHPUnit\Framework\TestCase;
+use PressWOW\MultiLanguage\Languages\Language_Mutation;
 
-/**
- * Verifies validated mutation shapes and transitions.
- */
 final class Language_Mutation_Test extends TestCase {
 
-	public function test_code_change_round_trips_the_legacy_array_format(): void {
+	public function test_code_change_and_deletion_transitions(): void {
 		$mutation = Language_Mutation::code_change( 'fr', 'code-job' );
-
-		self::assertSame(
-			array(
-				'state'       => 'changing',
-				'target_code' => 'fr',
-				'alias'       => 'fr',
-				'job_id'      => 'code-job',
-			),
-			$mutation->to_array()
-		);
-		self::assertSame( $mutation->to_array(), Language_Mutation::from_array( $mutation->to_array() )->to_array() );
+		$state    = $mutation->to_array();
+		self::assertSame( array( 'changing', 'fr', 'code-job' ), array( $state['state'], $state['target_code'], $state['job_id'] ) );
+		self::assertSame( $state, Language_Mutation::from_array( $state )->to_array() );
 		self::assertTrue( $mutation->accepts_canonical_writes() );
 		self::assertSame( 'fr', $mutation->storage_alias() );
-	}
 
-	public function test_legacy_code_change_without_redundant_alias_is_normalized(): void {
-		$mutation = Language_Mutation::from_array(
+		$rehydrated = Language_Mutation::from_array(
 			array(
 				'state'       => 'changing',
 				'target_code' => 'fr',
 			)
 		);
+		self::assertSame( array( 'changing', 'fr', 'fr' ), array( $rehydrated->state(), $rehydrated->target_code(), $rehydrated->storage_alias() ) );
 
-		self::assertSame( 'fr', $mutation->to_array()['alias'] );
-	}
-
-	public function test_code_change_owns_finalization_and_cancellation_transitions(): void {
 		$finalizing = Language_Mutation::code_change( 'fr' )->prepare_code_finalization();
-
 		self::assertSame( 'finalizing', $finalizing->state() );
 		self::assertFalse( $finalizing->accepts_canonical_writes() );
 
 		$cancelling = $finalizing->cancel();
-		self::assertSame( 'cancelling', $cancelling->state() );
-		self::assertSame( 'finalizing', $cancelling->operation() );
-		self::assertSame( 'fr', $cancelling->storage_alias() );
-	}
+		self::assertSame( array( 'cancelling', 'finalizing', 'fr' ), array( $cancelling->state(), $cancelling->operation(), $cancelling->storage_alias() ) );
 
-	public function test_deletion_preserves_activation_across_cancellation(): void {
-		$mutation = Language_Mutation::deletion( 'en', true, 'delete-job' )->cancel();
-
+		$deletion = Language_Mutation::deletion( 'en', true, 'delete-job' )->cancel();
 		self::assertSame(
 			array(
 				'state'            => 'cancelling',
@@ -66,15 +44,13 @@ final class Language_Mutation_Test extends TestCase {
 				'job_id'           => 'delete-job',
 				'operation'        => 'deleting',
 			),
-			$mutation->to_array()
+			$deletion->to_array()
 		);
-		self::assertTrue( $mutation->is_deletion() );
-		self::assertTrue( $mutation->prior_active() );
+		self::assertTrue( $deletion->is_deletion() && $deletion->prior_active() );
 	}
 
 	/**
 	 * @dataProvider invalid_state_provider
-	 *
 	 * @param array<string, mixed> $state Invalid stored state.
 	 */
 	public function test_rehydration_rejects_malformed_persisted_state( array $state ): void {
@@ -82,40 +58,20 @@ final class Language_Mutation_Test extends TestCase {
 		Language_Mutation::from_array( $state );
 	}
 
-	/**
-	 * @return array<string, array{array<string, mixed>}>
-	 */
+	/** @return array<string, array{array<string, mixed>}> */
 	public function invalid_state_provider(): array {
+		$row = static fn( string $state, array $extra = array() ): array => array( array_merge( array( 'state' => $state ), $extra ) );
 		return array(
-			'unknown state'       => array( array( 'state' => 'done' ) ),
-			'missing target'      => array( array( 'state' => 'changing' ) ),
-			'invalid code'        => array(
+			'unknown state'       => $row( 'done' ),
+			'missing target'      => $row( 'changing' ),
+			'invalid code'        => $row( 'changing', array( 'target_code' => 'fra' ) ),
+			'missing operation'   => $row( 'cancelling', array( 'target_code' => 'fr' ) ),
+			'wrong deletion data' => $row(
+				'deleting',
 				array(
-					'state'       => 'changing',
-					'target_code' => 'fra',
-					'alias'       => 'fra',
-				),
-			),
-			'mismatched alias'    => array(
-				array(
-					'state'       => 'changing',
-					'target_code' => 'fr',
-					'alias'       => 'de',
-				),
-			),
-			'missing operation'   => array(
-				array(
-					'state'       => 'cancelling',
-					'target_code' => 'fr',
-					'alias'       => 'fr',
-				),
-			),
-			'wrong deletion data' => array(
-				array(
-					'state'            => 'deleting',
 					'replacement_code' => 'en',
 					'prior_active'     => 'yes',
-				),
+				)
 			),
 		);
 	}

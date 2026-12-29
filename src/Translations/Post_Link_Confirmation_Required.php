@@ -1,10 +1,4 @@
 <?php
-/**
- * Required confirmation for destructive post-link effects.
- *
- * @package PressWOW\MultiLanguage
- */
-
 declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\Translations;
@@ -15,10 +9,7 @@ use RuntimeException;
 final class Post_Link_Confirmation_Required extends RuntimeException {
 
 	/** @param array<int,string> $effects */
-	public function __construct(
-		public readonly array $effects,
-		public readonly string $fingerprint
-	) {
+	public function __construct( public readonly array $effects, public readonly string $fingerprint ) {
 		parent::__construct( 'The post-link effects require confirmation.' );
 	}
 }

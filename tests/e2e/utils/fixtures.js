@@ -1,313 +1,246 @@
-/**
- * Closed client API for the capability-gated test helper.
- *
- * @package
- */
+const { expect } = require( './site' );
 
 const E2E_SECRET =
 	process.env.PWMLANG_E2E_SECRET || 'pwmlang-e2e-9f3d0a4c1b7e6d2f8a5c';
+const mk = (
+	code,
+	locale,
+	name,
+	nat,
+	position,
+	flag = code,
+	direction = 'ltr'
+) => ( {
+	code,
+	locale,
+	name,
+	native_name: nat,
+	direction,
+	flag,
+	active: true,
+	position,
+} );
+const LANGUAGES = {
+	EN: mk( 'en', 'en_US', 'English', 'English', 0 ),
+	DE: mk( 'de', 'de_DE', 'German', 'Deutsch', 1 ),
+	FR: mk( 'fr', 'fr_FR', 'French', 'Français', 2 ),
+	AR: mk( 'ar', 'ar', 'Arabic', 'العربية', 3, '', 'rtl' ),
+};
+const BASES = { page: 'pages', post: 'posts' };
 
-/**
- * Reset browser-owned state.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils     Request helper.
- * @param {Object}                                                      options          Reset options.
- * @param {boolean}                                                     options.baseline Whether to create the ordinary Hello World post.
- * @return {Promise<object>} Reset state.
- */
-function resetSite( requestUtils, { baseline = false } = {} ) {
-	return requestUtils.rest( {
-		path: '/pwmlang-e2e/v1/reset',
-		method: 'POST',
-		data: { baseline },
-	} );
-}
-
-/**
- * Invoke one production settings mutation.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils Request helper.
- * @param {Object}                                                      data         Production settings payload.
- * @return {Promise<object>} Updated settings.
- */
-function updateSettings( requestUtils, data ) {
-	return requestUtils.rest( {
-		path: '/pwmlang/v1/settings',
-		method: 'POST',
-		data,
-	} );
-}
-
-/**
- * Configure languages and enabled content through production REST contracts.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils                  Request helper.
- * @param {Object}                                                      configuration                 Configuration.
- * @param {Array<object>}                                               configuration.languages       Languages in desired order.
- * @param {string}                                                      configuration.defaultLanguage Default language.
- * @param {Array<string>}                                               configuration.postTypes       Enabled post types.
- * @param {Array<string>}                                               configuration.taxonomies      Enabled taxonomies.
- * @param {Object<string, string>}                                      configuration.postTypeModes   Explicit post type modes.
- * @param {Object<string, string>}                                      configuration.taxonomyModes   Explicit taxonomy modes.
- */
-async function configureMultilanguage(
-	requestUtils,
-	{
+const restGet = ( r, path ) => r.rest( { path, method: 'GET' } );
+const restPost = ( r, path, data = {}, headers ) =>
+	r.rest( { path, method: 'POST', data, headers } );
+const restDelete = ( r, path, data ) =>
+	r.rest( { path, method: 'DELETE', data } );
+const editGet = ( r, res, id ) =>
+	restGet( r, `/wp/v2/${ res }/${ id }?context=edit` );
+const resetSite = ( r, opts = {} ) =>
+	restPost( r, '/pwmlang-e2e/v1/reset', opts );
+const updateSettings = ( r, data ) =>
+	restPost( r, '/pwmlang/v1/settings', data );
+const setup = ( r, languages, extra = {} ) =>
+	resetSite( r, {
 		languages,
-		defaultLanguage,
-		postTypes = [],
-		taxonomies = [],
-		postTypeModes = {},
-		taxonomyModes = {},
-	}
-) {
-	for ( const language of languages ) {
-		await updateSettings( requestUtils, {
-			action: 'add_language',
-			language,
-		} );
-	}
-	if ( defaultLanguage ) {
-		await updateSettings( requestUtils, {
-			action: 'set_default',
-			code: defaultLanguage,
-		} );
-	}
-	for ( const objectType of postTypes ) {
-		await updateSettings( requestUtils, {
-			action: 'set_post_type_mode',
-			object_type: objectType,
-			mode: 'linked',
-		} );
-	}
-	for ( const [ objectType, mode ] of Object.entries( postTypeModes ) ) {
-		await updateSettings( requestUtils, {
-			action: 'set_post_type_mode',
-			object_type: objectType,
-			mode,
-		} );
-	}
-	for ( const objectType of taxonomies ) {
-		await updateSettings( requestUtils, {
-			action: 'set_taxonomy_mode',
-			object_type: objectType,
-			mode: 'linked',
-		} );
-	}
-	for ( const [ objectType, mode ] of Object.entries( taxonomyModes ) ) {
-		await updateSettings( requestUtils, {
-			action: 'set_taxonomy_mode',
-			object_type: objectType,
-			mode,
-		} );
-	}
-}
-
-/**
- * Create bounded helper fixtures.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils Request helper.
- * @param {'posts'|'terms'|'comments'|'attachments'|'jobs'}             kind         Fixture kind.
- * @param {Object}                                                      data         Closed fixture input.
- * @param {boolean}                                                     privileged   Whether the secret-gated endpoint is used.
- * @return {Promise<object>} Created IDs.
- */
-function createFixtures( requestUtils, kind, data, privileged = false ) {
-	return requestUtils.rest( {
-		path: `/pwmlang-e2e/v1/fixtures/${ kind }`,
-		method: 'POST',
-		headers: privileged
-			? { 'X-PWMLANG-E2E-Secret': E2E_SECRET }
-			: undefined,
+		defaultLanguage: languages[ 0 ]?.code,
+		...extra,
+	} );
+const configureSite = ( r, cfg ) =>
+	restPost( r, '/pwmlang-e2e/v1/site-config', cfg );
+const createFixtures = ( r, kind, data, priv = false ) =>
+	restPost(
+		r,
+		`/pwmlang-e2e/v1/fixtures/${ kind }`,
 		data,
+		priv ? { 'X-PWMLANG-E2E-Secret': E2E_SECRET } : undefined
+	);
+const firstId = async ( r, kind, data ) =>
+	( await createFixtures( r, kind, { count: 1, ...data } ) ).ids[ 0 ];
+const seedPost = ( r, opts = {} ) =>
+	firstId( r, 'posts', { post_type: 'post', status: 'publish', ...opts } );
+const seedTerm = ( r, opts = {} ) =>
+	firstId( r, 'terms', { taxonomy: 'category', ...opts } );
+const seedAtt = ( r, opts = {} ) => firstId( r, 'attachments', opts );
+const postBy = ( r, language, title, slug = '', extra = {} ) =>
+	seedPost( r, {
+		language,
+		exact_title: title,
+		...( slug ? { exact_slug: slug } : {} ),
+		...extra,
 	} );
-}
-
-/**
- * Inspect one bounded fixture resource.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils Request helper.
- * @param {'state'|'post'|'term'|'comment'|'attachment'|'jobs'}         resource     Resource kind.
- * @param {number}                                                      id           Optional object ID.
- * @return {Promise<object>} Inspection response.
- */
-function inspectFixture( requestUtils, resource, id = 0 ) {
-	return requestUtils.rest( {
-		path: `/pwmlang-e2e/v1/inspect/${ resource }?id=${ id }`,
-		method: 'GET',
+const termBy = ( r, language, name, slug = '', extra = {} ) =>
+	seedTerm( r, {
+		language,
+		exact_name: name,
+		...( slug ? { exact_slug: slug } : {} ),
+		...extra,
 	} );
-}
-
-/**
- * Configure bounded WordPress routing options and flush rewrites.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils  Request helper.
- * @param {Object}                                                      configuration Closed site configuration.
- * @return {Promise<object>} Persisted configuration.
- */
-function configureSite( requestUtils, configuration ) {
-	return requestUtils.rest( {
-		path: '/pwmlang-e2e/v1/site-config',
-		method: 'POST',
-		data: configuration,
+const createPostTranslation = ( r, id, language ) =>
+	restPost( r, `/pwmlang/v1/translations/posts/${ id }/create`, {
+		language,
 	} );
-}
-
-/**
- * Create a post translation through the production REST contract.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils Request helper.
- * @param {number}                                                      sourceId     Source post.
- * @param {string}                                                      language     Target language.
- * @return {Promise<object>} Created translation.
- */
-function createPostTranslation( requestUtils, sourceId, language ) {
-	return requestUtils.rest( {
-		path: `/pwmlang/v1/translations/posts/${ sourceId }/create`,
-		method: 'POST',
-		data: { language },
+const createTermTranslation = ( r, id, taxonomy, language ) =>
+	restPost( r, `/pwmlang/v1/translations/terms/${ id }/create`, {
+		taxonomy,
+		language,
 	} );
-}
+const saveAndPublish = ( r, base, id, data = {} ) =>
+	restPost( r, `/wp/v2/${ base }/${ id }`, { status: 'publish', ...data } );
 
-/**
- * Link existing posts through the production REST contract.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils Request helper.
- * @param {number}                                                      sourceId     Source post.
- * @param {number}                                                      targetId     Target post.
- * @param {string}                                                      language     Target language.
- * @param {boolean}                                                     confirmed    Whether to confirm returned effects.
- * @return {Promise<object>} Translation map.
- */
-async function linkPostTranslations(
-	requestUtils,
-	sourceId,
-	targetId,
-	language,
-	confirmed = false
-) {
-	const request = ( confirmationToken = '' ) =>
-		requestUtils.rest( {
-			path: `/pwmlang/v1/translations/post/${ sourceId }/link`,
-			method: 'POST',
-			data: {
-				target_id: targetId,
-				language,
-				confirmation_token: confirmationToken,
-			},
+async function linkPostTranslations( r, srcId, tgtId, language, ok = false ) {
+	const send = ( token = '' ) =>
+		restPost( r, `/pwmlang/v1/translations/post/${ srcId }/link`, {
+			target_id: tgtId,
+			language,
+			confirmation_token: token,
 		} );
 	try {
-		return await request();
-	} catch ( error ) {
+		return await send();
+	} catch ( e ) {
 		if (
-			confirmed &&
-			'pwmlang_confirmation_required' === error?.code &&
-			'string' === typeof error?.data?.confirmation_token
+			ok &&
+			'pwmlang_confirmation_required' === e?.code &&
+			'string' === typeof e?.data?.confirmation_token
 		) {
-			return request( error.data.confirmation_token );
+			return send( e.data.confirmation_token );
 		}
-		throw error;
+		throw e;
 	}
 }
 
-/**
- * Create a term translation through the production REST contract.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils Request helper.
- * @param {number}                                                      sourceId     Source term.
- * @param {string}                                                      taxonomy     Taxonomy.
- * @param {string}                                                      language     Target language.
- * @return {Promise<object>} Created translation.
- */
-function createTermTranslation( requestUtils, sourceId, taxonomy, language ) {
-	return requestUtils.rest( {
-		path: `/pwmlang/v1/translations/terms/${ sourceId }/create`,
-		method: 'POST',
-		data: { taxonomy, language },
+async function createTranslatedPair( r, o ) {
+	const pt = o.postType || 'post';
+	const sourceId = await postBy( r, o.language || 'en', o.title, o.slug, {
+		post_type: pt,
+		...o.extra,
 	} );
+	const tr = await createPostTranslation( r, sourceId, o.target || 'de' );
+	const slug = o.targetSlug ?? o.slug;
+	await saveAndPublish( r, o.restBase || BASES[ pt ] || pt, tr.id, {
+		...( o.targetTitle ? { title: o.targetTitle } : {} ),
+		...( slug ? { slug } : {} ),
+		...o.targetData,
+	} );
+	return { sourceId, targetId: tr.id };
 }
 
-/**
- * Toggle one deterministic failure seam for subsequent requests.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils Request helper.
- * @param {string}                                                      fault        Closed fault identifier.
- * @param {boolean}                                                     enabled      Desired state.
- * @return {Promise<object>} Enabled fault list.
- */
-function setFault( requestUtils, fault, enabled ) {
-	return requestUtils.rest( {
-		path: '/pwmlang-e2e/v1/faults',
-		method: 'POST',
-		headers: { 'X-PWMLANG-E2E-Secret': E2E_SECRET },
-		data: { fault, enabled },
+const pair = ( r, title, targetTitle, slug, targetSlug = slug, extra = {} ) =>
+	createTranslatedPair( r, {
+		title,
+		targetTitle,
+		slug,
+		targetSlug,
+		...extra,
 	} );
+
+async function postTranslationMap( r, id ) {
+	const res = await restGet( r, `/pwmlang/v1/translations/post/${ id }` );
+	return Object.fromEntries(
+		res.translations.map( ( i ) => [ i.language, i.id ] )
+	);
 }
 
-/**
- * Exercise one closed core media action unavailable through public REST.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils}                                                        requestUtils Request helper.
- * @param {'regenerate'|'rotate'|'prepare-deletion-paths'|'damage-membership'|'break-file-reference'|'restore-file-reference'} action       Closed action.
- * @param {number}                                                                                                             id           Attachment ID.
- * @return {Promise<object>} Action result.
- */
-function mediaAction( requestUtils, action, id ) {
-	return requestUtils.rest( {
-		path: '/pwmlang-e2e/v1/media/action',
-		method: 'POST',
-		headers: { 'X-PWMLANG-E2E-Secret': E2E_SECRET },
-		data: { action, id },
-	} );
+async function dismissWelcomeGuide( page ) {
+	const close = page
+		.locator( '.components-modal__screen-overlay' )
+		.getByRole( 'button', { name: 'Close', exact: true } );
+	if ( await close.isVisible() ) {
+		await close.click();
+	}
 }
 
-/**
- * Apply one allowlisted role/capability profile to a disposable user.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils}                      requestUtils Request helper.
- * @param {number}                                                                           id           User ID.
- * @param {'source_editor_no_create'|'target_editor'|'member_limited'|'term_member_limited'} profile      Closed profile.
- * @param {number}                                                                           objectId     Exact denied term for term_member_limited.
- * @return {Promise<object>} Applied profile.
- */
-function applyUserProfile( requestUtils, id, profile, objectId = 0 ) {
-	return requestUtils.rest( {
-		path: '/pwmlang-e2e/v1/users/profile',
-		method: 'POST',
-		headers: { 'X-PWMLANG-E2E-Secret': E2E_SECRET },
-		data: { id, profile, object_id: objectId },
-	} );
+async function openTranslationsSidebar( page, postId = null, wait = true ) {
+	if ( postId ) {
+		await page.goto( `/wp-admin/post.php?post=${ postId }&action=edit` );
+	}
+	await dismissWelcomeGuide( page );
+	await page.getByRole( 'button', { name: /Translations/ } ).click();
+	const sb = page
+		.locator( '.interface-complementary-area' )
+		.filter( { hasText: 'Translations' } );
+	await expect( sb ).toBeVisible();
+	if ( wait ) {
+		await expect( sb.locator( '.pwmlang-editor__current' ) ).toBeVisible( {
+			timeout: 30000,
+		} );
+	}
+	return sb;
 }
 
-/**
- * Toggle simulated PressWOW SEO canonical ownership for subsequent requests.
- *
- * @param {import('@wordpress/e2e-test-utils-playwright').RequestUtils} requestUtils Request helper.
- * @param {boolean}                                                     enabled      Desired state.
- * @return {Promise<object>} Mode response.
- */
-function setSimulatedSeoOwnership( requestUtils, enabled ) {
-	return requestUtils.rest( {
-		path: '/pwmlang-e2e/v1/seo-owner',
-		method: 'POST',
-		headers: { 'X-PWMLANG-E2E-Secret': E2E_SECRET },
-		data: { enabled },
+async function selectAdminLanguage( page, code ) {
+	await page.locator( '#wp-admin-bar-pwmlang-language' ).hover();
+	await Promise.all( [
+		page.waitForEvent( 'framenavigated', ( f ) => f === page.mainFrame() ),
+		page
+			.locator( `#wp-admin-bar-pwmlang-language-${ code } > .ab-item` )
+			.evaluate( ( el ) => el.click() ),
+	] );
+	await page.waitForLoadState( 'domcontentloaded' );
+}
+
+async function withAnonymousRequest( pw, fn, opts = {} ) {
+	const anon = await pw.request.newContext( {
+		storageState: { cookies: [], origins: [] },
+		...opts,
 	} );
+	try {
+		return await fn( anon );
+	} finally {
+		await anon.dispose();
+	}
+}
+
+async function drainPendingJobs( r ) {
+	for ( let s = 0; s < 50; s++ ) {
+		const pending = ( await restGet( r, '/pwmlang/v1/jobs' ) ).filter(
+			( j ) => [ 'pending', 'running' ].includes( j.status )
+		);
+		if ( ! pending.length ) {
+			return;
+		}
+		for ( const job of pending ) {
+			for ( let step = 0; step < 200; step++ ) {
+				const run = await restPost(
+					r,
+					`/pwmlang/v1/jobs/${ job.id }/run`
+				);
+				if ( [ 'complete', 'failed' ].includes( run.status ) ) {
+					break;
+				}
+			}
+		}
+	}
+	throw new Error( 'Background queue did not drain.' );
 }
 
 module.exports = {
 	E2E_SECRET,
+	LANGUAGES,
+	restGet,
+	restPost,
+	restDelete,
+	editGet,
 	resetSite,
 	updateSettings,
-	configureMultilanguage,
+	configureMultilanguage: resetSite,
+	setup,
 	createFixtures,
-	inspectFixture,
+	seedPost,
+	seedTerm,
+	seedAtt,
+	postBy,
+	termBy,
 	configureSite,
 	createPostTranslation,
 	linkPostTranslations,
 	createTermTranslation,
-	setFault,
-	mediaAction,
-	applyUserProfile,
-	setSimulatedSeoOwnership,
+	saveAndPublish,
+	createTranslatedPair,
+	pair,
+	postTranslationMap,
+	dismissWelcomeGuide,
+	openTranslationsSidebar,
+	selectAdminLanguage,
+	withAnonymousRequest,
+	drainPendingJobs,
 };

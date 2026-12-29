@@ -10,192 +10,123 @@ declare( strict_types=1 );
 namespace PressWOW\MultiLanguage\Admin;
 
 use DomainException;
-use PressWOW\MultiLanguage\Admin\Settings\Tab_Action_Handler;
-use PressWOW\MultiLanguage\Admin\Settings\Tab_Renderer;
+use PressWOW\MultiLanguage\Admin\Settings\Settings_Tab;
 use PressWOW\MultiLanguage\Contracts\Hookable;
-use PressWOW\MultiLanguage\Options\Settings_Repository;
 use Throwable;
 
-/**
- * Coordinates the four-tab settings page and delegates focused behavior.
- */
+/** Coordinates the four-tab settings page and delegates tab rendering and form actions. */
 final class Settings_Page implements Hookable {
-
-	public const MENU_SLUG = 'pwmlang-settings';
-
+	public const MENU_SLUG    = 'pwmlang-settings';
 	public const NONCE_ACTION = 'pwmlang_save_settings';
+	/** @var array<string, Settings_Tab> */
+	private array $tabs = array();
 
-	/**
-	 * @param array<string, Tab_Renderer>       $tabs    Settings tabs keyed by slug.
-	 * @param array<string, Tab_Action_Handler> $actions Action handlers keyed by tab slug.
-	 */
-	public function __construct(
-		private array $tabs,
-		private array $actions,
-		private Settings_Repository $settings
-	) {
-		foreach ( $tabs as $slug => $tab ) {
-			if ( $slug !== $tab->slug() ) {
+	/** @param array<int|string, Settings_Tab> $tabs Settings tabs. */
+	public function __construct( array $tabs ) {
+		foreach ( $tabs as $key => $tab ) {
+			if ( is_string( $key ) && $key !== $tab->slug() ) {
 				throw new DomainException( 'Settings tabs must be keyed by their slug.' );
 			}
+			$this->tabs[ $tab->slug() ] = $tab;
 		}
 	}
-
 	public function register_hooks(): void {
 		add_action( 'admin_menu', array( $this, 'register_menu' ) );
-		add_action( 'admin_init', array( $this, 'register_settings' ) );
 		add_action( 'admin_post_pwmlang_save_settings', array( $this, 'handle_save' ) );
 	}
-
 	public function register_menu(): void {
-		add_options_page(
-			__( 'Multi-Language', 'presswow-multilanguage' ),
-			__( 'Multi-Language', 'presswow-multilanguage' ),
-			'manage_options',
-			self::MENU_SLUG,
-			array( $this, 'render_page' )
-		);
+		add_options_page( __( 'Multi-Language', 'presswow-multilanguage' ), __( 'Multi-Language', 'presswow-multilanguage' ), 'manage_options', self::MENU_SLUG, array( $this, 'render_page' ) );
 	}
-
-	public function register_settings(): void {
-		$settings = $this->settings;
-		register_setting(
-			'pwmlang_settings',
-			Settings_Repository::OPTION,
-			array(
-				'type'              => 'array',
-				'show_in_rest'      => false,
-				'sanitize_callback' => static function () use ( $settings ): array {
-					return $settings->read();
-				},
-			)
-		);
-		foreach ( $this->tabs as $tab ) {
-			$page    = self::MENU_SLUG . '-' . $tab->slug();
-			$section = 'pwmlang_' . $tab->slug();
-			add_settings_section(
-				$section,
-				$tab->label(),
-				'__return_empty_string',
-				$page
-			);
-			add_settings_field(
-				$section . '_controls',
-				'',
-				array( $this, 'render_registered_tab' ),
-				$page,
-				$section,
-				array(
-					'tab'       => $tab->slug(),
-					'label_for' => '',
-					'class'     => 'pwmlang-settings-api-field',
-				)
-			);
-		}
-	}
-
-	/** @param array<string, mixed> $args */
-	public function render_registered_tab( array $args ): void {
-		$this->tabs[ $this->valid_tab( sanitize_key( (string) ( $args['tab'] ?? '' ) ) ) ]->render();
-	}
-
 	public function handle_save(): void {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_die( esc_html__( 'You are not allowed to manage multilingual settings.', 'presswow-multilanguage' ), '', array( 'response' => 403 ) );
 		}
 		check_admin_referer( self::NONCE_ACTION );
-		$raw_tab    = $_POST['tab'] ?? '';
-		$raw_action = $_POST['pwmlang_action'] ?? '';
-		$tab        = $this->valid_tab( is_string( $raw_tab ) ? sanitize_key( wp_unslash( $raw_tab ) ) : '' );
-		$action     = is_string( $raw_action ) ? sanitize_key( wp_unslash( $raw_action ) ) : '';
+		$tab = $this->valid_tab( $_POST['tab'] ?? null );
 		try {
-			$this->process_action( $tab, $action );
-			$this->redirect( $tab, 'updated' );
-		} catch ( DomainException $error ) {
-			$this->redirect( $tab, 'error', $error->getMessage() );
-		} catch ( Throwable ) {
-			$this->redirect( $tab, 'error', __( 'The settings change could not be saved.', 'presswow-multilanguage' ) );
+			$this->process_action( $tab, is_string( $_POST['pwmlang_action'] ?? null ) ? sanitize_key( wp_unslash( $_POST['pwmlang_action'] ) ) : '' );
+			$args = array(
+				'pwmlang_notice' => 'updated',
+				'message'        => '',
+			);
+		} catch ( Throwable $error ) {
+			$args = array(
+				'pwmlang_notice' => 'error',
+				'message'        => $error instanceof DomainException ? $error->getMessage() : __( 'The settings change could not be saved.', 'presswow-multilanguage' ),
+			);
 		}
+		wp_safe_redirect( self::tab_url( $tab, $args ) );
+		exit;
 	}
-
 	public function render_page(): void {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			return;
 		}
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only tab selection.
-		$raw_tab = $_GET['tab'] ?? '';
-		$tab     = $this->valid_tab( is_string( $raw_tab ) ? sanitize_key( wp_unslash( $raw_tab ) ) : '' );
-		?>
-		<div class="wrap pwmlang-settings" data-pwmlang-settings>
-			<h1><?php esc_html_e( 'Multi-Language', 'presswow-multilanguage' ); ?></h1>
-		<?php $this->render_notice(); ?>
-			<nav class="nav-tab-wrapper pwmlang-settings__tabs" role="tablist" aria-label="<?php esc_attr_e( 'Multi-Language settings', 'presswow-multilanguage' ); ?>" data-pwmlang-tabs>
-		<?php foreach ( $this->tabs as $candidate => $renderer ) : ?>
-				<a role="tab" class="nav-tab<?php echo $tab === $candidate ? ' nav-tab-active' : ''; ?>" aria-selected="<?php echo $tab === $candidate ? 'true' : 'false'; ?>" aria-controls="pwmlang-settings-panel" tabindex="<?php echo $tab === $candidate ? '0' : '-1'; ?>" href="<?php echo esc_url( $this->tab_url( $candidate ) ); ?>"><?php echo esc_html( $renderer->label() ); ?></a>
-		<?php endforeach; ?>
-			</nav>
-			<section id="pwmlang-settings-panel" class="pwmlang-settings__panel" role="tabpanel" tabindex="-1">
-		<?php do_settings_sections( self::MENU_SLUG . '-' . $tab ); ?>
-			</section>
-		</div>
-		<?php
+		$tab = $this->valid_tab( $_GET['tab'] ?? null );
+		echo '<div class="wrap pwmlang-settings" data-pwmlang-settings><h1>' . esc_html__( 'Multi-Language', 'presswow-multilanguage' ) . '</h1>';
+		self::render_notice();
+		echo '<nav class="nav-tab-wrapper pwmlang-settings__tabs" role="tablist" aria-label="' . esc_attr__( 'Multi-Language settings', 'presswow-multilanguage' ) . '" data-pwmlang-tabs>';
+		foreach ( $this->tabs as $slug => $renderer ) {
+			printf( '<a role="tab" class="nav-tab%1$s" aria-selected="%2$s" aria-controls="pwmlang-settings-panel" tabindex="%3$s" href="%4$s">%5$s</a>', $tab === $slug ? ' nav-tab-active' : '', $tab === $slug ? 'true' : 'false', $tab === $slug ? '0' : '-1', esc_url( self::tab_url( $slug ) ), esc_html( $renderer->label() ) );
+		}
+		echo '</nav><section id="pwmlang-settings-panel" class="pwmlang-settings__panel" role="tabpanel" tabindex="-1">';
+		$this->tabs[ $tab ]->render();
+		echo '</section></div>';
 	}
-
 	public function process_action( string $tab, string $action ): void {
-		if ( ! isset( $this->actions[ $tab ] ) ) {
-			throw new DomainException( esc_html__( 'The requested settings action is invalid.', 'presswow-multilanguage' ) );
+		if ( ! isset( $this->tabs[ $tab ] ) ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped at the output boundary.
+			throw new DomainException( __( 'The requested settings action is invalid.', 'presswow-multilanguage' ) );
 		}
-		$this->actions[ $tab ]->process( $action );
+		$this->tabs[ $tab ]->process( $action );
 	}
-
-	private function render_notice(): void {
-		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only post-redirect notice.
-		$raw_status = $_GET['pwmlang_notice'] ?? '';
-		$status     = is_string( $raw_status ) ? sanitize_key( wp_unslash( $raw_status ) ) : '';
-		if ( ! in_array( $status, array( 'updated', 'error' ), true ) ) {
-			return;
-		}
-		$raw_message = $_GET['message'] ?? '';
-		$message     = is_string( $raw_message ) ? sanitize_text_field( wp_unslash( $raw_message ) ) : '';
-		if ( '' === $message ) {
-			$message = 'updated' === $status ? __( 'Settings saved.', 'presswow-multilanguage' ) : __( 'Settings could not be saved.', 'presswow-multilanguage' );
-		}
-		printf(
-			'<div class="notice notice-%1$s" %2$s %3$s><p>%4$s</p></div>',
-			esc_attr( 'updated' === $status ? 'success' : 'error' ),
-			'error' === $status ? 'data-pwmlang-error="1"' : '',
-			'error' === $status ? 'tabindex="-1"' : '',
-			esc_html( $message )
-		);
-		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+	public static function open_form( string $tab ): void {
+		printf( '<form method="post" action="%1$s"><input type="hidden" name="action" value="pwmlang_save_settings"><input type="hidden" name="tab" value="%2$s">', esc_url( admin_url( 'admin-post.php' ) ), esc_attr( $tab ) );
+		wp_nonce_field( self::NONCE_ACTION );
 	}
-
-	private function redirect( string $tab, string $status, string $message = '' ): never {
-		wp_safe_redirect(
-			add_query_arg(
-				array(
-					'page'           => self::MENU_SLUG,
-					'tab'            => $tab,
-					'pwmlang_notice' => $status,
-					'message'        => $message,
-				),
-				admin_url( 'options-general.php' )
-			)
-		);
-		exit;
-	}
-
-	private function tab_url( string $tab ): string {
+	/** @param array<string, string> $extra */
+	public static function tab_url( string $tab, array $extra = array() ): string {
 		return add_query_arg(
-			array(
-				'page' => self::MENU_SLUG,
-				'tab'  => $tab,
+			array_merge(
+				array(
+					'page' => self::MENU_SLUG,
+					'tab'  => $tab,
+				),
+				$extra
 			),
 			admin_url( 'options-general.php' )
 		);
 	}
-
-	private function valid_tab( string $tab ): string {
+	/** @param list<string> $classes */
+	public static function notice( string $html, string $type, array $classes = array(), bool $focus_error = false ): void {
+		$args = array( 'type' => $type );
+		if ( array() !== $classes ) {
+			$args['additional_classes'] = $classes;
+		}
+		if ( $focus_error ) {
+			$args['attributes'] = array(
+				'data-pwmlang-error' => '1',
+				'tabindex'           => '-1',
+			);
+		}
+		wp_admin_notice( $html, $args );
+	}
+	public static function render_notice( bool $allow_updated = true ): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only post-redirect notice.
+		$status  = is_string( $_GET['pwmlang_notice'] ?? null ) ? sanitize_key( wp_unslash( $_GET['pwmlang_notice'] ) ) : '';
+		$message = is_string( $_GET['message'] ?? null ) ? sanitize_text_field( wp_unslash( $_GET['message'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ( 'error' === $status && ( $allow_updated || '' !== $message ) ) || ( $allow_updated && 'updated' === $status ) ) {
+			self::notice( esc_html( '' !== $message ? $message : ( 'updated' === $status ? __( 'Settings saved.', 'presswow-multilanguage' ) : __( 'Settings could not be saved.', 'presswow-multilanguage' ) ) ), 'updated' === $status ? 'success' : 'error', array(), 'error' === $status );
+		}
+	}
+	public static function empty_state( string $icon, string $heading, string $body, string $cta_url = '', string $cta_label = '' ): void {
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Core SVG icon and escaped CTA markup.
+		echo '<div class="pwmlang-empty-state"><span class="pwmlang-icon" aria-hidden="true">' . wp_get_icon( $icon, array( 'size' => 36 ) ) . '</span><h2>' . esc_html( $heading ) . '</h2><p>' . esc_html( $body ) . '</p>' . ( '' === $cta_url ? '' : sprintf( '<p><a class="button" href="%1$s">%2$s</a></p>', esc_url( $cta_url ), esc_html( $cta_label ) ) ) . '</div>';
+	}
+	private function valid_tab( mixed $raw ): string {
+		$tab = is_string( $raw ) ? sanitize_key( wp_unslash( $raw ) ) : '';
 		return isset( $this->tabs[ $tab ] ) ? $tab : 'languages';
 	}
 }

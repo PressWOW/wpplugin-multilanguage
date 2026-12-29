@@ -1,10 +1,4 @@
 <?php
-/**
- * Translation operation failure carrying a public WordPress error.
- *
- * @package PressWOW\MultiLanguage
- */
-
 declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\Translations;

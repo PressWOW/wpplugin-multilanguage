@@ -1,177 +1,113 @@
 /**
- * Native post-list inline-edit language tests.
+ * Admin list inline-edit scoping and vanilla XHR attachment search tests.
  */
 
-import {
-	filterQuickEditParentOptions,
-	initQuickEditParentFilter,
-	initNativeInlineEditTaxonomies,
-	scopeBulkEditTaxonomies,
-	scopeQuickEditTaxonomies,
-} from '../../src/js/admin';
+import * as admin from '../../src/js/admin';
+import { $ } from './helpers/wp-mocks';
 
-function pageRows() {
-	document.body.innerHTML = `
-		<table><tbody id="the-list">
-			<tr id="post-7" class="pwmlang-language-de"><td><button class="editinline">Quick Edit</button></td></tr>
-		</tbody></table>
-		<div id="edit-7"><select name="post_parent">
-			<option value="0">Main Page</option>
-			<option value="11" data-pwmlang-language="de">German parent</option>
-			<option value="12" data-pwmlang-language="en">English parent</option>
-		</select></div>`;
-}
+jest.mock( '@wordpress/i18n', () => require( './helpers/wp-mocks' ).i18n() );
 
-describe( 'native Quick Edit page parent language', () => {
-	beforeEach( pageRows );
-
-	test( 'removes parent candidates from other languages', () => {
-		filterQuickEditParentOptions( 7 );
-		expect(
-			[ ...document.querySelector( '#edit-7 select' ).options ].map(
-				( option ) => option.value
-			)
-		).toEqual( [ '0', '11' ] );
-	} );
-
-	test( 'filters after the delegated Quick Edit click', async () => {
-		initQuickEditParentFilter();
-		document.querySelector( '.editinline' ).click();
-		await Promise.resolve();
-
-		expect(
-			document.querySelector( '#edit-7 select[name="post_parent"]' )
-				.options
-		).toHaveLength( 2 );
-	} );
-} );
-
-const config = {
+const cfg = {
 	linkedTaxonomies: [ 'category', 'post_tag' ],
-	mixedLanguageMessage:
-		'Taxonomy changes are unavailable when selected posts use different languages.',
-	unknownLanguageMessage:
-		'Taxonomy changes are unavailable because the post language could not be determined.',
+	mixedLanguageMessage: 'Mixed languages',
+	unknownLanguageMessage: 'Unknown language',
+};
+const taxFields =
+	'<fieldset data-pwmlang-linked-taxonomy="category"><ul><li data-pwmlang-language="en"><input type="checkbox" name="tax_input[category][]"></li><li data-pwmlang-language="de"><input type="checkbox" name="tax_input[category][]"></li></ul></fieldset><div data-pwmlang-linked-taxonomy="post_tag"><textarea name="tax_input[post_tag]"></textarea></div>';
+const qs = 'ps=parent&action=find_posts';
+const renderInline = ( l1 = 'de', l2 = 'de', cell = 'th', check = false ) => {
+	document.body.innerHTML = `<table class="wp-list-table"><tbody id="the-list"><tr id="post-11"><${ cell } class="check-column"><input id="cb-select-11" type="checkbox" value="11"></${ cell }></tr><tr id="post-12"><${ cell } class="check-column"><input id="cb-select-12" type="checkbox" value="12"></${ cell }></tr></tbody></table><div id="inline_11"><div class="pwmlang_post_language">${ l1 }</div></div><div id="inline_12"><div class="pwmlang_post_language">${ l2 }</div></div><div id="edit-11">${ taxFields }</div><div id="bulk-edit"><button type="button" class="ntdelbutton">Remove</button>${ taxFields }</div>`;
+	if ( check ) {
+		$( '#cb-select-11' ).checked = $( '#cb-select-12' ).checked = true;
+	}
+};
+const taxState = ( s ) => [
+	$( `${ s } [data-pwmlang-language="de"]` ).hidden,
+	$( `${ s } [data-pwmlang-language="en"]` ).hidden,
+	$( `${ s } textarea` ).disabled,
+	$( `${ s } [role="status"]` )?.textContent ?? null,
+];
+const fakeXhr = () => {
+	const sent = [];
+	function XHR() {}
+	XHR.prototype.send = ( b ) => sent.push( b );
+	const win = { XMLHttpRequest: XHR };
+	return { win, sent, send: ( b ) => new XHR().send( b ) };
 };
 
-function term( taxonomy, language, name ) {
-	return `<li data-pwmlang-language="${ language }"><label><input type="checkbox" name="tax_input[${ taxonomy }][]">${ name }</label></li>`;
-}
+afterEach( () => delete window.inlineEditPost );
 
-function fixture( firstLanguage = 'de', secondLanguage = 'de' ) {
-	document.body.innerHTML = `
-		<table class="wp-list-table"><tbody id="the-list">
-			<tr id="post-11"><th class="check-column"><input id="cb-select-11" type="checkbox" value="11"></th></tr>
-			<tr id="post-12"><th class="check-column"><input id="cb-select-12" type="checkbox" value="12"></th></tr>
-		</tbody></table>
-		<div id="inline_11"><div class="pwmlang_post_language">${ firstLanguage }</div></div>
-		<div id="inline_12"><div class="pwmlang_post_language">${ secondLanguage }</div></div>
-		<div id="edit-11">
-			<fieldset data-pwmlang-linked-taxonomy="category"><ul>
-				${ term( 'category', 'en', 'English' ) }
-				${ term( 'category', 'de', 'German' ) }
-			</ul></fieldset>
-			<div data-pwmlang-linked-taxonomy="post_tag"><textarea name="tax_input[post_tag]"></textarea></div>
-		</div>
-		<div id="bulk-edit">
-			<button type="button" class="ntdelbutton">Remove</button>
-			<fieldset data-pwmlang-linked-taxonomy="category"><ul>
-				${ term( 'category', 'en', 'English' ) }
-				${ term( 'category', 'de', 'German' ) }
-			</ul></fieldset>
-			<div data-pwmlang-linked-taxonomy="post_tag"><textarea name="tax_input[post_tag]"></textarea></div>
-		</div>`;
-}
+test( 'Quick Edit removes non-matching page parents directly and via delegated click', async () => {
+	document.body.innerHTML =
+		'<table><tbody id="the-list"><tr id="post-7" class="pwmlang-language-de"><td><button class="editinline">Edit</button></td></tr></tbody></table><div id="edit-7"><select name="post_parent"><option value="0">Main</option><option value="11" data-pwmlang-language="de">DE</option><option value="12" data-pwmlang-language="en">EN</option></select></div>';
+	admin.filterQuickEditParentOptions( 7 );
+	const sel = $( '#edit-7 select' );
+	const vals = () => [ ...sel.options ].map( ( o ) => o.value );
+	expect( vals() ).toEqual( [ '0', '11' ] );
+	sel.insertAdjacentHTML(
+		'beforeend',
+		'<option value="13" data-pwmlang-language="fr">FR</option>'
+	);
+	admin.initQuickEditParentFilter();
+	$( '.editinline' ).click();
+	await Promise.resolve();
+	expect( sel.options ).toHaveLength( 2 );
+} );
 
-describe( 'native inline-edit taxonomies', () => {
-	test( 'Quick Edit keeps only hierarchical terms in the post language', () => {
-		fixture();
-		scopeQuickEditTaxonomies( 11, config, document );
-		const editor = document.querySelector( '#edit-11' );
-		expect( editor.querySelector( '[data-pwmlang-language="de"]' ).hidden ).toBe( false );
-		expect( editor.querySelector( '[data-pwmlang-language="en"]' ).hidden ).toBe( true );
-		expect( editor.querySelector( 'textarea' ).disabled ).toBe( false );
-	} );
+test( 'Quick Edit scopes taxonomies to post language and fails closed on invalid metadata', () => {
+	renderInline();
+	admin.scopeQuickEditTaxonomies( 11, cfg, document );
+	expect( taxState( '#edit-11' ) ).toEqual( [ false, true, false, null ] );
+	renderInline( '' );
+	admin.scopeQuickEditTaxonomies( 11, cfg, document );
+	expect( taxState( '#edit-11' ).slice( 2 ) ).toEqual( [
+		true,
+		cfg.unknownLanguageMessage,
+	] );
+} );
 
-	test( 'Quick Edit fails closed when post language metadata is invalid', () => {
-		fixture( '' );
-		scopeQuickEditTaxonomies( 11, config, document );
-		const editor = document.querySelector( '#edit-11' );
-		expect( editor.querySelector( '[role="status"]' ).textContent ).toBe(
-			config.unknownLanguageMessage
-		);
-		expect( editor.querySelector( 'textarea' ).disabled ).toBe( true );
-	} );
+test( 'Bulk Edit scopes shared td.check-column selections and recalculates mixed/invalid states', () => {
+	const bulk = '#bulk-edit';
+	const ok = [ false, true, false, null ];
+	renderInline( 'de', 'de', 'td', true );
+	admin.scopeBulkEditTaxonomies( cfg, document );
+	expect( taxState( bulk ) ).toEqual( ok );
+	renderInline( 'en', 'de', 'th', true );
+	const fn = jest.fn;
+	window.inlineEditPost = { edit: fn(), setBulk: fn(), getId: fn() };
+	admin.initNativeInlineEditTaxonomies( cfg, document, window );
+	window.inlineEditPost.setBulk();
+	const mixed = [ true, cfg.mixedLanguageMessage ];
+	expect( taxState( bulk ).slice( 2 ) ).toEqual( mixed );
+	$( '#cb-select-11' ).checked = false;
+	$( '#bulk-edit .ntdelbutton' ).click();
+	expect( taxState( bulk ) ).toEqual( ok );
+	renderInline( 'de', '', 'th', true );
+	admin.scopeBulkEditTaxonomies( cfg, document );
+	expect( taxState( bulk )[ 3 ] ).toBe( cfg.unknownLanguageMessage );
+} );
 
-	test( 'Bulk Edit keeps terms for one shared language', () => {
-		fixture();
-		document.querySelector( '#cb-select-11' ).checked = true;
-		document.querySelector( '#cb-select-12' ).checked = true;
-		scopeBulkEditTaxonomies( config, document );
-		const editor = document.querySelector( '#bulk-edit' );
-		expect( editor.querySelector( '[data-pwmlang-language="de"]' ).hidden ).toBe( false );
-		expect( editor.querySelector( '[data-pwmlang-language="en"]' ).hidden ).toBe( true );
-		expect( editor.querySelector( 'textarea' ).disabled ).toBe( false );
-	} );
+test( 'XHR attachment search appends ID once across string, URLSearchParams, and FormData', () => {
+	const key = 'pwmlang_attachment_id';
+	document.body.innerHTML = '<input id="affected" name="media[]" value="42">';
+	const { win, sent, send } = fakeXhr();
+	admin.initAttachmentParentSearch( document, win );
+	admin.initAttachmentParentSearch( document, win );
+	const params = new URLSearchParams( qs );
+	const fd = new FormData();
+	fd.append( 'action', 'find_posts' );
+	[ qs, `${ qs }&${ key }=99`, params, fd ].forEach( send );
+	const pair = [ `${ qs }&${ key }=42`, `${ qs }&${ key }=99` ];
+	expect( sent.slice( 0, 2 ) ).toEqual( pair );
+	expect( [ params.get( key ), fd.get( key ) ] ).toEqual( [ '42', '42' ] );
+} );
 
-	test( 'Bulk Edit disables all linked taxonomies for mixed languages', () => {
-		fixture( 'en', 'de' );
-		document.querySelector( '#cb-select-11' ).checked = true;
-		document.querySelector( '#cb-select-12' ).checked = true;
-		scopeBulkEditTaxonomies( config, document );
-		const editor = document.querySelector( '#bulk-edit' );
-		expect( editor.querySelector( '[role="status"]' ).textContent ).toBe(
-			config.mixedLanguageMessage
-		);
-		expect( editor.querySelector( 'textarea' ).disabled ).toBe( true );
-	} );
-
-	test( 'Bulk Edit fails closed when selected post metadata is invalid', () => {
-		fixture( 'de', '' );
-		document.querySelector( '#cb-select-11' ).checked = true;
-		document.querySelector( '#cb-select-12' ).checked = true;
-		scopeBulkEditTaxonomies( config, document );
-		expect(
-			document.querySelector( '#bulk-edit [role="status"]' ).textContent
-		).toBe( config.unknownLanguageMessage );
-	} );
-
-	test( 'recalculates Bulk Edit after WordPress removes one post', () => {
-		fixture( 'en', 'de' );
-		document.querySelector( '#cb-select-11' ).checked = true;
-		document.querySelector( '#cb-select-12' ).checked = true;
-		window.inlineEditPost = {
-			edit: jest.fn(),
-			setBulk: jest.fn(),
-			getId: jest.fn(),
-		};
-		initNativeInlineEditTaxonomies( config, document, window );
-		window.inlineEditPost.setBulk();
-		expect( document.querySelector( '#bulk-edit [role="status"]' ) ).not.toBeNull();
-		document.querySelector( '#cb-select-11' ).checked = false;
-		document
-			.querySelector( '#bulk-edit .ntdelbutton' )
-			.dispatchEvent( new Event( 'click', { bubbles: true } ) );
-		expect( document.querySelector( '#bulk-edit [role="status"]' ) ).toBeNull();
-		expect(
-			document.querySelector(
-				'#bulk-edit [data-pwmlang-language="de"]'
-			).hidden
-		).toBe( false );
-	} );
-
-	test( 'Bulk Edit reads checked post IDs from WordPress 7.2 td.check-column cells', () => {
-		fixture();
-		document.querySelector( '#the-list' ).innerHTML = `
-			<tr id="post-11"><td class="check-column"><input id="cb-select-11" type="checkbox" value="11"></td></tr>
-			<tr id="post-12"><td class="check-column"><input id="cb-select-12" type="checkbox" value="12"></td></tr>
-		`;
-		document.querySelector( '#cb-select-11' ).checked = true;
-		document.querySelector( '#cb-select-12' ).checked = true;
-		scopeBulkEditTaxonomies( config, document );
-		const editor = document.querySelector( '#bulk-edit' );
-		expect( editor.querySelector( '[data-pwmlang-language="de"]' ).hidden ).toBe( false );
-		expect( editor.querySelector( '[data-pwmlang-language="en"]' ).hidden ).toBe( true );
-		expect( editor.querySelector( '[role="status"]' ) ).toBeNull();
-	} );
+test( 'XHR attachment search leaves unrelated requests and non-media consumers untouched', () => {
+	document.body.innerHTML = '<input id="affected" name="post[]" value="42">';
+	const { win, sent, send } = fakeXhr();
+	admin.initAttachmentParentSearch( document, win );
+	send( qs );
+	$( '#affected' ).name = 'media[]';
+	send( 'action=heartbeat' );
+	expect( sent ).toEqual( [ qs, 'action=heartbeat' ] );
 } );

@@ -91,26 +91,27 @@ function pwmlang_e2e_theme_header(): void {
 	<head>
 		<meta charset="<?php bloginfo( 'charset' ); ?>">
 		<meta name="viewport" content="width=device-width, initial-scale=1">
-		<?php wp_head(); ?>
+	<?php wp_head(); ?>
 	</head>
 	<body <?php body_class(); ?>>
 	<?php wp_body_open(); ?>
 	<header data-pwmlang-test-header>
 		<a data-pwmlang-link-family="home" href="<?php echo esc_url( home_url( '/' ) ); ?>">Home</a>
-		<a data-pwmlang-link-family="posts" href="<?php echo esc_url( get_post_type_archive_link( 'post' ) ?: home_url( '/' ) ); ?>">Posts</a>
+	<?php $posts_archive_url = get_post_type_archive_link( 'post' ); ?>
+		<a data-pwmlang-link-family="posts" href="<?php echo esc_url( is_string( $posts_archive_url ) && '' !== $posts_archive_url ? $posts_archive_url : home_url( '/' ) ); ?>">Posts</a>
 		<a data-pwmlang-link-family="feed" href="<?php echo esc_url( get_feed_link() ); ?>">Feed</a>
 		<a data-pwmlang-link-family="search" href="<?php echo esc_url( add_query_arg( 's', 'fixture', home_url( '/' ) ) ); ?>">Search</a>
-		<?php if ( has_nav_menu( 'primary' ) ) : ?>
+	<?php if ( has_nav_menu( 'primary' ) ) : ?>
 			<nav data-pwmlang-test-nav aria-label="Primary">
-				<?php
-				wp_nav_menu(
-					array(
-						'theme_location' => 'primary',
-						'container'      => false,
-						'fallback_cb'    => false,
-					)
-				);
-				?>
+		<?php
+		wp_nav_menu(
+			array(
+				'theme_location' => 'primary',
+				'container'      => false,
+				'fallback_cb'    => false,
+			)
+		);
+		?>
 			</nav>
 		<?php endif; ?>
 	</header>

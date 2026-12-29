@@ -9,56 +9,38 @@ declare( strict_types=1 );
 
 namespace PressWOW\MultiLanguage\Tests\Unit;
 
+use DomainException;
 use PHPUnit\Framework\TestCase;
 use PressWOW\MultiLanguage\Languages\Language_Mutation_Commands;
 use PressWOW\MultiLanguage\Languages\Language_Mutation_View;
+use PressWOW\MultiLanguage\Options\Multilingual_Settings_Validator;
+use PressWOW\MultiLanguage\Options\Settings_Repository;
+use wpdb;
 
-/**
- * Verifies staged aliases and write availability independently of persistence.
- */
+require_once dirname( __DIR__, 3 ) . '/Support/language-registry-options.php';
+
 final class Language_Mutation_State_Test extends TestCase {
 
-	public function test_code_change_alias_remains_canonical_until_publication(): void {
-		$state = new Language_Mutation_View(
-			$this->settings(
-				array(
-					'en' => array(
-						'state'       => 'changing',
-						'target_code' => 'gb',
-						'alias'       => 'gb',
-					),
-				)
-			)
+	public function test_staged_view_enforces_aliases_freezing_and_deletion_reservations(): void {
+		$code_mut = static fn( string $state ): array => array(
+			'en' => array(
+				'state'       => $state,
+				'target_code' => 'gb',
+			),
 		);
+		$changing = new Language_Mutation_View( $this->settings( $code_mut( 'changing' ), false ) );
+		self::assertSame( 'en', $changing->canonical_code( 'gb' ) );
+		self::assertSame( array( 'en', 'gb' ), $changing->storage_codes( 'gb' ) );
+		self::assertTrue( $changing->target_is_reserved( 'gb' ) && $changing->codes_match( 'en', 'gb' ) && $changing->accepts_content_writes( 'en' ) && $changing->is_frozen( 'gb' ) );
+		self::assertFalse( $changing->accepts_content_writes( 'de' ) );
+		self::assertSame( array( 'en' => 22 ), $changing->canonicalize_map( array( 'gb' => 22 ) ) );
 
-		self::assertSame( 'en', $state->canonical_code( 'gb' ) );
-		self::assertSame( array( 'en', 'gb' ), $state->storage_codes( 'gb' ) );
-		self::assertTrue( $state->codes_match( 'en', 'gb' ) );
-		self::assertTrue( $state->accepts_content_writes( 'en' ) );
-		self::assertTrue( $state->is_frozen( 'gb' ) );
-		self::assertSame( array( 'en' => 22 ), $state->canonicalize_map( array( 'gb' => 22 ) ) );
-	}
+		$finalizing = new Language_Mutation_View( $this->settings( $code_mut( 'finalizing' ) ) );
+		self::assertFalse( $finalizing->accepts_content_writes( 'en' ) );
+		self::assertSame( 'en', $finalizing->canonical_code( 'gb' ) );
+		self::assertSame( array( 'en', 'gb' ), $finalizing->storage_codes( 'en' ) );
 
-	public function test_finalizing_code_change_blocks_writes_but_keeps_internal_aliases(): void {
-		$state = new Language_Mutation_View(
-			$this->settings(
-				array(
-					'en' => array(
-						'state'       => 'finalizing',
-						'target_code' => 'gb',
-						'alias'       => 'gb',
-					),
-				)
-			)
-		);
-
-		self::assertFalse( $state->accepts_content_writes( 'en' ) );
-		self::assertSame( 'en', $state->canonical_code( 'gb' ) );
-		self::assertSame( array( 'en', 'gb' ), $state->storage_codes( 'en' ) );
-	}
-
-	public function test_deletion_state_is_unavailable_and_reserves_its_replacement(): void {
-		$state = new Language_Mutation_View(
+		$deleting = new Language_Mutation_View(
 			$this->settings(
 				array(
 					'de' => array(
@@ -70,76 +52,142 @@ final class Language_Mutation_State_Test extends TestCase {
 				false
 			)
 		);
-
-		self::assertTrue( $state->is_deleting( 'de' ) );
-		self::assertTrue( $state->replacement_is_reserved( 'en' ) );
-		self::assertFalse( $state->accepts_content_writes( 'de' ) );
-		self::assertSame( array( 'de' ), $state->storage_codes( 'de' ) );
+		self::assertTrue( $deleting->is_deleting( 'de' ) && $deleting->replacement_is_reserved( 'en' ) );
+		self::assertFalse( $deleting->accepts_content_writes( 'de' ) );
+		self::assertSame( array( 'de' ), $deleting->storage_codes( 'de' ) );
 	}
 
 	public function test_code_change_transitions_publish_the_target_and_retire_the_source(): void {
-		$settings = $this->settings( array() );
+		list( $commands, $repository ) = $this->commands_with_settings( $this->settings( array() ) );
+		$commands->plan_code_change( 'en', 'gb', 'code-job' );
+		self::assertSame( 'changing', $commands->mutation( 'en' )['state'] ?? null );
 
-		$settings = Language_Mutation_Commands::apply_plan_code_change( $settings, 'en', 'gb', 'code-job' );
-		self::assertSame( 'changing', ( new Language_Mutation_View( $settings ) )->mutation( 'en' )['state'] ?? null );
+		$commands->prepare_code_finalization( 'en', 'gb' );
+		self::assertFalse( ( new Language_Mutation_View( $repository->read() ) )->accepts_content_writes( 'en' ) );
 
-		$settings = Language_Mutation_Commands::apply_prepare_code_finalization( $settings, 'en', 'gb' );
-		self::assertFalse( ( new Language_Mutation_View( $settings ) )->accepts_content_writes( 'en' ) );
-
-		$settings = Language_Mutation_Commands::apply_finalize_code_change( $settings, 'en', 'gb' );
-		self::assertArrayNotHasKey( 'en', $settings['languages'] );
-		self::assertArrayHasKey( 'gb', $settings['languages'] );
-		self::assertSame( 'gb', $settings['default_language'] );
-		self::assertSame( array( 'en' ), $settings['retired_language_codes'] );
-		self::assertSame( array(), ( new Language_Mutation_View( $settings ) )->mutations() );
+		$commands->finalize_code_change( 'en', 'gb' );
+		$persisted = $repository->read();
+		self::assertArrayNotHasKey( 'en', $persisted['languages'] );
+		self::assertSame( array( 'gb', 'gb', array( 'en' ), array() ), array( $persisted['languages']['gb']['code'] ?? null, $persisted['default_language'], $persisted['retired_language_codes'], $commands->mutations() ) );
 	}
 
-	public function test_deletion_cancellation_restores_prior_activation(): void {
-		$allowed = array();
-		$checker = static function ( string $code, bool $active ) use ( &$allowed ): void {
-			$allowed[] = array( $code, $active );
-		};
+	public function test_deletion_cancellation_and_idempotent_finalization(): void {
+		list( $commands, $repository ) = $this->commands_with_settings( $this->settings( array() ) );
+		$commands->plan_delete( 'de', 'en', 'delete-job' );
+		self::assertFalse( $repository->read()['languages']['de']['active'] );
+		$commands->cancel( 'de' );
 
-		$settings = Language_Mutation_Commands::apply_plan_delete( $this->settings( array() ), 'de', 'en', 'delete-job' );
-		self::assertFalse( $settings['languages']['de']['active'] );
+		$checked = array();
+		$this->with_activation_filter(
+			static function ( bool $allowed, string $code ) use ( &$checked ): bool {
+				$checked[] = array( $code, $allowed );
+				return $allowed;
+			},
+			static function () use ( $commands ): void {
+				$commands->finalize_cancellation( 'de' );
+			}
+		);
+		self::assertTrue( $repository->read()['languages']['de']['active'] );
+		self::assertSame( array( array( 'de', true ) ), $checked );
+		self::assertNull( $commands->mutation( 'de' ) );
 
-		$settings = Language_Mutation_Commands::apply_cancel( $settings, 'de' );
-		$settings = Language_Mutation_Commands::apply_finalize_cancellation( $settings, 'de', $checker );
+		$commands->plan_delete( 'de', 'en', 'delete-job' );
+		self::assertTrue( ( new Language_Mutation_View( $repository->read() ) )->is_deleting( 'de' ) );
+		$commands->finalize_deletion( 'de', 'en' );
+		self::assertArrayNotHasKey( 'de', $repository->read()['languages'] );
+		self::assertNull( $commands->mutation( 'de' ) );
+		$commands->finalize_deletion( 'de', 'en' );
+		self::assertArrayNotHasKey( 'de', $repository->read()['languages'] );
 
-		self::assertTrue( $settings['languages']['de']['active'] );
-		self::assertSame( array( array( 'de', true ) ), $allowed );
-		self::assertNull( ( new Language_Mutation_View( $settings ) )->mutation( 'de' ) );
+		$this->expectException( DomainException::class );
+		$commands->finalize_deletion( 'en', 'de' );
 	}
 
-	public function test_failed_initial_deletion_reservation_can_be_rolled_back_exactly_once(): void {
-		$settings = Language_Mutation_Commands::apply_plan_delete( $this->settings( array() ), 'de', 'en', 'delete-job' );
-
-		$first = Language_Mutation_Commands::apply_rollback_planned( $settings, 'de', 'another-job' );
-		self::assertFalse( $first['rolled_back'] );
-
-		$second = Language_Mutation_Commands::apply_rollback_planned( $first['settings'], 'de', 'delete-job' );
-		self::assertTrue( $second['rolled_back'] );
-		self::assertTrue( $second['settings']['languages']['de']['active'] );
-
-		$third = Language_Mutation_Commands::apply_rollback_planned( $second['settings'], 'de', 'delete-job' );
-		self::assertFalse( $third['rolled_back'] );
+	/** @return array{Language_Mutation_Commands, Settings_Repository} */
+	private function commands_with_settings( array $initial ): array {
+		$repository = new Settings_Repository( $this->in_memory_options_wpdb( $initial ) );
+		return array( new Language_Mutation_Commands( \pwmlang_unit_language_validator(), $repository, new Multilingual_Settings_Validator() ), $repository );
 	}
 
-	/**
-	 * Create representative normalized settings.
-	 *
-	 * @param array<string, array<string, mixed>> $mutations Mutations.
-	 * @return array<string, mixed>
-	 */
+	private function with_activation_filter( callable $filter, callable $callback ): void {
+		$hook = 'pwmlang_allow_language_activation';
+		if ( function_exists( 'add_filter' ) ) {
+			add_filter( $hook, $filter, 10, 2 );
+			try {
+				$callback();
+			} finally {
+				remove_filter( $hook, $filter, 10 );
+			}
+			return;
+		}
+		$previous                                 = $GLOBALS['pwmlang_unit_filters'][ $hook ] ?? null;
+		$GLOBALS['pwmlang_unit_filters'][ $hook ] = $filter;
+		try {
+			$callback();
+		} finally {
+			if ( null === $previous ) {
+				unset( $GLOBALS['pwmlang_unit_filters'][ $hook ] );
+			} else {
+				$GLOBALS['pwmlang_unit_filters'][ $hook ] = $previous;
+			}
+		}
+	}
+
+	/** @return array<string, mixed> */
 	private function settings( array $mutations, bool $de_active = true ): array {
+		$lang = static fn( string $code, bool $active ): array => array(
+			'code'   => $code,
+			'active' => $active,
+		);
 		return array(
 			'languages'              => array(
-				'en' => array( 'active' => true ),
-				'de' => array( 'active' => $de_active ),
+				'en' => $lang( 'en', true ),
+				'de' => $lang( 'de', $de_active ),
 			),
 			'default_language'       => 'en',
 			'language_mutations'     => $mutations,
 			'retired_language_codes' => array(),
 		);
+	}
+
+	private function in_memory_options_wpdb( array $initial ): wpdb {
+		return new class( (string) maybe_serialize( $initial ) ) extends wpdb {
+			private ?array $pending_write = null;
+
+			public function __construct( private ?string $raw ) {}
+
+			public function prepare( $query, ...$args ): string {
+				$sql                 = (string) $query;
+				$this->pending_write = null;
+				if ( str_starts_with( $sql, 'UPDATE ' ) ) {
+					$this->pending_write = array( 'update', (string) ( $args[1] ?? '' ), (string) ( $args[4] ?? '' ) );
+				} elseif ( str_starts_with( $sql, 'INSERT IGNORE ' ) ) {
+					$this->pending_write = array( 'insert', (string) ( $args[2] ?? '' ), null );
+				}
+				return $sql;
+			}
+
+			public function get_row( $query = null, $output = ARRAY_A, $y = 0 ): ?array {
+				unset( $query, $output, $y );
+				if ( null === $this->raw ) {
+					return null;
+				}
+				return array(
+					'option_value' => $this->raw,
+					'autoload'     => 'off',
+				);
+			}
+
+			public function query( $query ): int {
+				unset( $query );
+				$write               = $this->pending_write;
+				$this->pending_write = null;
+				if ( null === $write || ( 'insert' === $write[0] && null !== $this->raw ) || ( 'update' === $write[0] && $write[2] !== $this->raw ) ) {
+					return 0;
+				}
+				$this->raw = $write[1];
+				return 1;
+			}
+		};
 	}
 }

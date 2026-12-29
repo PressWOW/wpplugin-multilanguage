@@ -10,164 +10,82 @@ declare( strict_types=1 );
 namespace PressWOW\MultiLanguage\REST;
 
 use DomainException;
-use PressWOW\MultiLanguage\Contracts\Hookable;
 use PressWOW\MultiLanguage\Languages\Language_Catalog;
 use PressWOW\MultiLanguage\Modes\Content_Mode;
 use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
 use PressWOW\MultiLanguage\Settings\Settings_Commands;
 use Throwable;
 use WP_Error;
-use WP_REST_Controller;
 use WP_REST_Request;
 use WP_REST_Response;
 
-final class Settings_Controller extends WP_REST_Controller implements Hookable {
-
-	protected $namespace = 'pwmlang/v1';
+final class Settings_Controller extends REST_Controller {
 
 	protected $rest_base = 'settings';
 
-	public function __construct(
-		private Language_Catalog $languages,
-		private Content_Mode_Registry $modes,
-		private Settings_Commands $commands,
-		private Settings_REST_Schema $rest_schema
-	) {}
+	private const REQUIRED = array(
+		'add_language'       => array( 'language' ),
+		'update_language'    => array( 'code', 'language' ),
+		'activate_language'  => array( 'code', 'active' ),
+		'set_default'        => array( 'code' ),
+		'reorder_languages'  => array( 'codes' ),
+		'change_code'        => array( 'code', 'target_code' ),
+		'delete_language'    => array( 'code', 'replacement' ),
+		'set_post_type_mode' => array( 'object_type', 'mode' ),
+		'set_taxonomy_mode'  => array( 'object_type', 'mode' ),
+	);
 
-	public function register_hooks(): void {
-		add_action( 'rest_api_init', array( $this, 'register_routes' ) );
-	}
+	public function __construct( private Language_Catalog $languages, private Content_Mode_Registry $modes, private Settings_Commands $commands ) {}
 
 	public function register_routes(): void {
-		register_rest_route(
-			$this->namespace,
-			'/' . $this->rest_base,
-			array(
-				array(
-					'methods'             => 'GET',
-					'callback'            => array( $this, 'get_settings' ),
-					'permission_callback' => array( $this, 'read_permission' ),
-					'args'                => array(),
-					'schema'              => array( $this, 'get_public_item_schema' ),
-				),
-				array(
-					'methods'             => 'POST',
-					'callback'            => array( $this, 'update_settings' ),
-					'permission_callback' => array( $this, 'mutation_permission' ),
-					'args'                => $this->rest_schema->mutation_args(),
-					'schema'              => array( $this, 'get_public_item_schema' ),
-				),
-			)
-		);
+		$perm = fn(): true|WP_Error => $this->manage_options_permission( __( 'You are not allowed to view multilingual settings.', 'presswow-multilanguage' ) );
+		$this->route( '', $this->endpoint( 'GET', 'get_settings', $perm ), $this->endpoint( 'POST', 'update_settings', $perm, REST_Schemas::settings_mutation_args() ) );
 	}
 
 	public function get_settings(): WP_REST_Response {
-		$default   = $this->languages->default();
-		$languages = array();
-		foreach ( $this->languages->all( false ) as $language ) {
-			$languages[] = $language->to_array();
-		}
-
+		$pt  = array_fill_keys( $this->modes->linked_post_types(), Content_Mode::LINKED->value ) + array_fill_keys( $this->modes->integrated_post_types(), Content_Mode::INTEGRATED->value );
+		$tax = array_fill_keys( $this->modes->linked_taxonomies(), Content_Mode::LINKED->value ) + array_fill_keys( $this->modes->integrated_taxonomies(), Content_Mode::INTEGRATED->value );
+		ksort( $pt );
+		ksort( $tax );
 		return rest_ensure_response(
 			array(
-				'languages'        => $languages,
-				'default_language' => null === $default ? '' : $default->code,
-				'post_type_modes'  => $this->mode_map( $this->modes->linked_post_types(), $this->modes->integrated_post_types() ),
-				'taxonomy_modes'   => $this->mode_map( $this->modes->linked_taxonomies(), $this->modes->integrated_taxonomies() ),
+				'languages'        => array_map( static fn( $l ): array => $l->to_array(), array_values( $this->languages->all( false ) ) ),
+				'default_language' => $this->languages->default()->code ?? '',
+				'post_type_modes'  => $pt,
+				'taxonomy_modes'   => $tax,
 			)
 		);
 	}
 
 	public function update_settings( WP_REST_Request $request ): WP_REST_Response|WP_Error {
 		$action   = (string) $request['action'];
-		$required = array(
-			'add_language'       => array( 'language' ),
-			'update_language'    => array( 'code', 'language' ),
-			'activate_language'  => array( 'code', 'active' ),
-			'set_default'        => array( 'code' ),
-			'reorder_languages'  => array( 'codes' ),
-			'change_code'        => array( 'code', 'target_code' ),
-			'delete_language'    => array( 'code', 'replacement' ),
-			'set_post_type_mode' => array( 'object_type', 'mode' ),
-			'set_taxonomy_mode'  => array( 'object_type', 'mode' ),
-		);
-		foreach ( $required[ $action ] ?? array() as $parameter ) {
-			if ( ! $request->has_param( $parameter ) ) {
-				return new WP_Error( 'pwmlang_invalid_assignment', __( 'The settings action is missing required data.', 'presswow-multilanguage' ), array( 'status' => 400 ) );
-			}
+		$required = self::REQUIRED[ $action ] ?? null;
+		if ( null === $required || ! array_all( $required, static fn( string $p ): bool => $request->has_param( $p ) ) ) {
+			return $this->error( 'pwmlang_invalid_assignment', null === $required ? __( 'The settings action is invalid.', 'presswow-multilanguage' ) : __( 'The settings action is missing required data.', 'presswow-multilanguage' ), 400 );
 		}
 		try {
-			switch ( $action ) {
-				case 'add_language':
-					$this->commands->add_language( (array) $request['language'] );
-					break;
-				case 'update_language':
-					$this->commands->update_language( (string) $request['code'], (array) $request['language'] );
-					break;
-				case 'activate_language':
-					$this->commands->activate_language( (string) $request['code'], (bool) $request['active'] );
-					break;
-				case 'set_default':
-					$this->commands->set_default_language( (string) $request['code'] );
-					break;
-				case 'reorder_languages':
-					$this->commands->reorder_languages( (array) $request['codes'] );
-					break;
-				case 'change_code':
-					$this->commands->change_language_code( (string) $request['code'], (string) $request['target_code'] );
-					break;
-				case 'delete_language':
-					$this->commands->delete_language( (string) $request['code'], (string) $request['replacement'] );
-					break;
-				case 'set_post_type_mode':
-					$this->commands->transition_post_type( (string) $request['object_type'], $this->mode( (string) $request['mode'] ) );
-					break;
-				case 'set_taxonomy_mode':
-					$this->commands->transition_taxonomy( (string) $request['object_type'], $this->mode( (string) $request['mode'] ) );
-					break;
-				default:
-					return new WP_Error( 'pwmlang_invalid_assignment', __( 'The settings action is invalid.', 'presswow-multilanguage' ), array( 'status' => 400 ) );
-			}
+			$mode = static fn(): ?Content_Mode => 'off' === (string) $request['mode'] ? null : Content_Mode::from( (string) $request['mode'] );
+			match ( $action ) {
+				'add_language'       => $this->commands->add_language( (array) $request['language'] ),
+				'update_language'    => $this->commands->update_language( (string) $request['code'], (array) $request['language'] ),
+				'activate_language'  => $this->commands->activate_language( (string) $request['code'], (bool) $request['active'] ),
+				'set_default'        => $this->commands->set_default_language( (string) $request['code'] ),
+				'reorder_languages'  => $this->commands->reorder_languages( (array) $request['codes'] ),
+				'change_code'        => $this->commands->change_language_code( (string) $request['code'], (string) $request['target_code'] ),
+				'delete_language'    => $this->commands->delete_language( (string) $request['code'], (string) $request['replacement'] ),
+				'set_post_type_mode' => $this->commands->transition_post_type( (string) $request['object_type'], $mode() ),
+				'set_taxonomy_mode'  => $this->commands->transition_taxonomy( (string) $request['object_type'], $mode() ),
+			};
 		} catch ( DomainException $error ) {
-			return new WP_Error( 'pwmlang_invalid_assignment', $error->getMessage(), array( 'status' => 400 ) );
+			return $this->error( 'pwmlang_invalid_assignment', $error->getMessage(), 400 );
 		} catch ( Throwable ) {
-			return new WP_Error( 'pwmlang_job_failed', __( 'The settings change could not be persisted.', 'presswow-multilanguage' ), array( 'status' => 500 ) );
+			return $this->error( 'pwmlang_job_failed', __( 'The settings change could not be persisted.', 'presswow-multilanguage' ), 500 );
 		}
-
 		return $this->get_settings();
-	}
-
-	public function read_permission(): true|WP_Error {
-		return current_user_can( 'manage_options' )
-		? true
-		: new WP_Error( 'pwmlang_forbidden', __( 'You are not allowed to view multilingual settings.', 'presswow-multilanguage' ), array( 'status' => is_user_logged_in() ? 403 : 401 ) );
-	}
-
-	public function mutation_permission(): true|WP_Error {
-		return $this->read_permission();
 	}
 
 	/** @return array<string, mixed> */
 	public function get_item_schema(): array {
-		return $this->rest_schema->item_schema();
-	}
-
-	private function mode( string $value ): ?Content_Mode {
-		return 'off' === $value ? null : Content_Mode::from( $value );
-	}
-
-	/**
-	 * @param array<int,string> $linked Linked types.
-	 * @param array<int,string> $integrated Integrated types.
-	 * @return array<string,string>
-	 */
-	private function mode_map( array $linked, array $integrated ): array {
-		$modes = array_fill_keys( $linked, Content_Mode::LINKED->value );
-		foreach ( $integrated as $type ) {
-			$modes[ $type ] = Content_Mode::INTEGRATED->value;
-		}
-		ksort( $modes );
-
-		return $modes;
+		return REST_Schemas::settings_item();
 	}
 }

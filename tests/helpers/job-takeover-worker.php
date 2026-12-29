@@ -7,98 +7,27 @@
 
 declare( strict_types=1 );
 
-if ( 11 !== $argc ) {
-	exit( 2 );
-}
+use PressWOW\MultiLanguage\Jobs\Job;
+use PressWOW\MultiLanguage\Jobs\Job_Handler;
+use PressWOW\MultiLanguage\Jobs\Job_Runner;
+use PressWOW\MultiLanguage\Jobs\Job_Store;
 
-[
-	,
-	$wp_root,
-	$plugin_root,
-	$db_host,
-	$db_user,
-	$db_password,
-	$db_name,
-	$table_prefix,
-	$job_id,
-	$cursor,
-	$result_file,
-] = $argv;
+require_once __DIR__ . '/support/wpdb-worker-bootstrap.php';
 
-define( 'ABSPATH', rtrim( $wp_root, '/\\' ) . '/' );
-define( 'WPINC', 'wp-includes' );
-define( 'WP_DEBUG', false );
-define( 'SAVEQUERIES', false );
+$args                              = pwmlang_worker_argv( array( 11 ) );
+[ $job_id, $cursor, $result_file ] = array_slice( $args, 8 );
+$database                          = pwmlang_bootstrap_wpdb_worker( $args );
+$result                            = array();
 
-function is_multisite(): bool {
-	return false;
-}
-
-function apply_filters( string $hook_name, mixed $value ): mixed {
-	unset( $hook_name );
-	return $value;
-}
-
-function has_filter(): bool {
-	return false;
-}
-
-function add_filter(): bool {
-	return true;
-}
-
-function maybe_serialize( mixed $value ): mixed {
-	return is_array( $value ) || is_object( $value ) ? serialize( $value ) : $value;
-}
-
-function maybe_unserialize( mixed $value ): mixed {
-	if ( ! is_string( $value ) || ! preg_match( '/^[aObis]:/', $value ) ) {
-		return $value;
-	}
-	return unserialize( $value );
-}
-
-function wp_generate_uuid4(): string {
-	$bytes    = random_bytes( 16 );
-	$bytes[6] = chr( ( ord( $bytes[6] ) & 0x0f ) | 0x40 );
-	$bytes[8] = chr( ( ord( $bytes[8] ) & 0x3f ) | 0x80 );
-	$hex      = bin2hex( $bytes );
-	return substr( $hex, 0, 8 ) . '-' . substr( $hex, 8, 4 ) . '-' . substr( $hex, 12, 4 ) . '-' . substr( $hex, 16, 4 ) . '-' . substr( $hex, 20 );
-}
-
-function wp_cache_delete(): bool {
-	return true;
-}
-
-function wp_next_scheduled(): false {
-	return false;
-}
-
-function wp_schedule_single_event(): bool {
-	return true;
-}
-
-require ABSPATH . WPINC . '/class-wpdb.php';
-require rtrim( $plugin_root, '/\\' ) . '/vendor/autoload.php';
-
-$wpdb = new wpdb( $db_user, $db_password, $db_name, $db_host );
-$wpdb->set_prefix( $table_prefix );
-
-$result = array();
 try {
-	$store       = new PressWOW\MultiLanguage\Jobs\Job_Store( $wpdb );
-	$runner      = new PressWOW\MultiLanguage\Jobs\Job_Runner( $store, $wpdb );
+	$runner = new Job_Runner( new Job_Store( $database ), $database );
 	$runner->register_handler(
 		'test-takeover',
-		new class( (int) $cursor ) {
+		new class( (int) $cursor ) implements Job_Handler {
 			public function __construct( private int $cursor ) {}
 
-			public function process(
-				PressWOW\MultiLanguage\Jobs\Job $job,
-				int $batch_size
-			): PressWOW\MultiLanguage\Jobs\Job {
+			public function process( Job $job, int $batch_size ): Job {
 				unset( $batch_size );
-
 				return $job->advance( $this->cursor, $this->cursor, array(), true, $this->cursor );
 			}
 		}
@@ -107,7 +36,7 @@ try {
 	$result['status'] = $job->status();
 	$result['cursor'] = $job->cursor();
 } catch ( Throwable $error ) {
-	$result['error'] = get_class( $error ) . ': ' . $error->getMessage();
+	$result['error'] = pwmlang_worker_error( $error );
 }
 
-file_put_contents( $result_file, json_encode( $result, JSON_THROW_ON_ERROR ) );
+pwmlang_worker_write_json( $result_file, $result );

@@ -1,27 +1,18 @@
 <?php
-/**
- * Linked surface and mixed relationship boundaries.
- *
- * @package PressWOW\MultiLanguage\Tests
- */
+/** @package PressWOW\MultiLanguage\Tests */
 
 declare( strict_types=1 );
 
 use PressWOW\MultiLanguage\Admin\Post_List;
 use PressWOW\MultiLanguage\Admin\Term_List;
-use PressWOW\MultiLanguage\Database\Schema;
 use PressWOW\MultiLanguage\Editor\Editor_Assets;
 use PressWOW\MultiLanguage\Options\Settings_Repository;
-use PressWOW\MultiLanguage\REST\Object_Language_Controller;
-use PressWOW\MultiLanguage\REST\Post_Translations_Controller;
 use PressWOW\MultiLanguage\REST\Resource_Fields;
-use PressWOW\MultiLanguage\REST\Term_Translations_Controller;
 use PressWOW\MultiLanguage\Terms\Term_Assignment_Coordinator;
-use PressWOW\MultiLanguage\Terms\Term_Translation_Creation_Service;
 
-final class Mode_Boundary_Integration_Test extends WP_UnitTestCase {
+final class Mode_Boundary_Integration_Test extends Integration_Test_Case {
 
-	private Test_Language_Runtime $languages;
+	use After_Commit_Assertion_Trait;
 
 	/** @var array<string, array<string, mixed>> */
 	private array $rest_fields = array();
@@ -30,41 +21,31 @@ final class Mode_Boundary_Integration_Test extends WP_UnitTestCase {
 		global $wp_rest_additional_fields;
 
 		parent::set_up();
-		delete_option( Settings_Repository::OPTION );
-		delete_option( Schema::VERSION_OPTION );
+		$this->seed_languages( array( 'de', 'en' ), default: 'de' );
 		wp_cache_flush();
-		pwmlang_activate();
-
-		$this->languages = Test_Service_Factory::languages();
-		$this->languages->add( $this->language( 'de', 0 ) );
-		$this->languages->add( $this->language( 'en', 1 ) );
-		$this->languages->set_default( 'de' );
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-
-		$this->rest_fields = is_array( $wp_rest_additional_fields ?? null )
-		? $wp_rest_additional_fields
-		: array();
+		$this->rest_fields = is_array( $wp_rest_additional_fields ?? null ) ? $wp_rest_additional_fields : array();
 	}
 
 	public function tear_down(): void {
-		global $post, $wp_rest_additional_fields, $wp_rest_server;
+		global $post, $wp_rest_additional_fields;
 
+		// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Resets test global state.
 		$post                      = null;
 		$wp_rest_additional_fields = $this->rest_fields;
-		$wp_rest_server            = null;
 		wp_dequeue_script( 'pwmlang-editor' );
 		wp_dequeue_style( 'pwmlang-editor' );
 		set_current_screen( 'front' );
 		parent::tear_down();
 	}
 
-	public function test_integrated_types_expose_no_linked_admin_or_editor_surfaces(): void {
-		global $post;
+	public function test_integrated_types_expose_no_linked_admin_editor_rest_or_admin_post_surfaces(): void {
+		global $post, $wp_rest_additional_fields;
 
 		$this->set_modes( 'integrated', 'integrated' );
 		$post_id = self::factory()->post->create();
-		$post    = get_post( $post_id );
-
+		// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Test simulates edit screen global post.
+		$post      = get_post( $post_id );
 		$post_list = $this->service( Post_List::class );
 		set_current_screen( 'edit-post' );
 		self::assertSame( array( 'title' => 'Title' ), $post_list->columns( array( 'title' => 'Title' ) ) );
@@ -80,195 +61,77 @@ final class Mode_Boundary_Integration_Test extends WP_UnitTestCase {
 		self::assertInstanceOf( WP_Term::class, $term );
 		self::assertSame( array( 'edit' => 'Edit' ), $term_list->row_actions( array( 'edit' => 'Edit' ), $term ) );
 
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Test fixture restores the request globals after exercising the guarded handler.
-		$previous_get = $_GET;
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Test fixture restores the request globals after exercising the guarded handler.
-		$previous_request = $_REQUEST;
-		$_GET             = array(
-			'term_id'  => (string) $term_id,
-			'taxonomy' => 'category',
-			'language' => 'en',
-		);
-		$_REQUEST         = array();
-		$creator          = ( new ReflectionClass( Term_Translation_Creation_Service::class ) )->newInstanceWithoutConstructor();
-		$action           = Explicit_Dependency_Test_Factory::term_creation_action( Test_Service_Factory::modes(), $creator );
-		try {
-			$action->handle();
-			self::fail( 'Integrated taxonomy reached term translation creation.' );
-		} catch ( WPDieException ) {
-			self::assertTrue( true );
-		} finally {
-			$_GET     = $previous_get;
-			$_REQUEST = $previous_request;
-		}
-
 		set_current_screen( 'post' );
 		$this->service( Editor_Assets::class )->enqueue();
 		self::assertFalse( wp_script_is( 'pwmlang-editor', 'enqueued' ) );
 		self::assertFalse( wp_style_is( 'pwmlang-editor', 'enqueued' ) );
-	}
 
-	public function test_integrated_types_register_no_linked_core_rest_fields(): void {
-		global $wp_rest_additional_fields, $wp_rest_server;
-
-		$this->set_modes( 'integrated', 'integrated' );
 		unset( $wp_rest_additional_fields['post'], $wp_rest_additional_fields['category'] );
-		$wp_rest_server = rest_get_server();
+		$this->ensure_rest_server();
 		$this->service( Resource_Fields::class )->register_fields();
-
-		self::assertArrayNotHasKey( 'language', $wp_rest_additional_fields['post'] ?? array() );
-		self::assertArrayNotHasKey( 'translations', $wp_rest_additional_fields['post'] ?? array() );
-		self::assertArrayNotHasKey( 'language', $wp_rest_additional_fields['category'] ?? array() );
-		self::assertArrayNotHasKey( 'translations', $wp_rest_additional_fields['category'] ?? array() );
-	}
-
-	/**
-	 * @dataProvider integrated_post_routes
-	 */
-	public function test_integrated_posts_reject_linked_rest_routes( string $method, string $route, array $body = array() ): void {
-		global $wp_rest_server;
-
-		$this->set_modes( 'integrated', 'integrated' );
-		$source         = self::factory()->post->create();
-		$target         = self::factory()->post->create();
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
-
-		$request = new WP_REST_Request( $method, sprintf( $route, $source ) );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$params = array_merge(
-			array(
-				'language'  => 'en',
-				'target_id' => $target,
-				'confirmed' => true,
-			),
-			$body
-		);
-		if ( 'GET' === $method ) {
-			$request->set_query_params( $params );
-		} else {
-			$request->set_body_params( $params );
+		foreach ( array( 'post', 'category' ) as $type ) {
+			self::assertArrayNotHasKey( 'language', $wp_rest_additional_fields[ $type ] ?? array() );
+			self::assertArrayNotHasKey( 'translations', $wp_rest_additional_fields[ $type ] ?? array() );
 		}
-		$response = rest_do_request( $request );
 
-		self::assertSame( 404, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'pwmlang_forbidden', $response->get_data()['code'] ?? '' );
-	}
-
-	/**
-	 * @return array<string, array{string,string,array<string,mixed>}>
-	 */
-	public function integrated_post_routes(): array {
-		return array(
-			'lookup'          => array( 'GET', '/pwmlang/v1/translations/post/%d', array( 'context' => 'view' ) ),
-			'create'          => array( 'POST', '/pwmlang/v1/translations/posts/%d/create', array() ),
-			'link'            => array( 'POST', '/pwmlang/v1/translations/post/%d/link', array() ),
-			'unlink'          => array( 'DELETE', '/pwmlang/v1/translations/post/%d/link', array() ),
-			'change language' => array( 'POST', '/pwmlang/v1/objects/post/%d/language', array() ),
+		$this->assert_admin_post_mode_guard(
+			'admin_post_pwmlang_create_term_translation',
+			'pwmlang_create_term_translation_' . $term_id . '_category_en',
+			array( 'term_id' => (string) $term_id ) + array( 'taxonomy' => 'category' ) + array( 'language' => 'en' ),
+			static fn(): array => get_terms( array( 'taxonomy' => 'category' ) + array( 'hide_empty' => false ) + array( 'fields' => 'ids' ) )
+		);
+		$this->assert_admin_post_mode_guard(
+			'admin_post_pwmlang_create_post_translation',
+			'pwmlang_create_post_translation_' . $post_id . '_en',
+			array( 'post_id' => (string) $post_id ) + array( 'language' => 'en' ),
+			static fn(): array => get_posts( array( 'post_type' => 'post' ) + array( 'post_status' => 'any' ) + array( 'posts_per_page' => -1 ) + array( 'fields' => 'ids' ) )
 		);
 	}
 
-	/**
-	 * @dataProvider integrated_term_routes
-	 */
-	public function test_integrated_terms_reject_linked_rest_routes( string $method, string $route, array $body = array() ): void {
-		global $wp_rest_server;
-
+	public function test_integrated_objects_reject_all_linked_rest_routes(): void {
 		$this->set_modes( 'integrated', 'integrated' );
-		$source         = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$target         = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
+		$post_src = self::factory()->post->create();
+		$post_dst = self::factory()->post->create();
+		$term_src = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
+		$term_dst = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
 
-		$request = new WP_REST_Request( $method, sprintf( $route, $source ) );
-		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$params = array_merge(
+		foreach (
 			array(
-				'taxonomy'  => 'category',
-				'language'  => 'en',
-				'target_id' => $target,
-				'confirmed' => true,
-			),
-			$body
-		);
-		if ( 'GET' === $method ) {
-			$request->set_query_params( $params );
-		} else {
-			$request->set_body_params( $params );
+				array( 'post', 'GET', '/pwmlang/v1/translations/post/%d', array( 'context' => 'view' ) ),
+				array( 'post', 'POST', '/pwmlang/v1/translations/posts/%d/create', array() ),
+				array( 'post', 'POST', '/pwmlang/v1/translations/post/%d/link', array() ),
+				array( 'post', 'DELETE', '/pwmlang/v1/translations/post/%d/link', array() ),
+				array( 'post', 'POST', '/pwmlang/v1/objects/post/%d/language', array() ),
+				array( 'term', 'GET', '/pwmlang/v1/translations/term/%d', array() ),
+				array( 'term', 'POST', '/pwmlang/v1/translations/terms/%d/create', array() ),
+				array( 'term', 'POST', '/pwmlang/v1/translations/term/%d/link', array() ),
+				array( 'term', 'DELETE', '/pwmlang/v1/translations/term/%d/link', array() ),
+				array( 'term', 'POST', '/pwmlang/v1/objects/term/%d/language', array() ),
+			) as $case
+		) {
+			$source   = 'post' === $case[0] ? $post_src : $term_src;
+			$target   = 'post' === $case[0] ? $post_dst : $term_dst;
+			$params   = array_merge( array( 'language' => 'en' ) + array( 'target_id' => $target ) + array( 'confirmed' => true ), 'term' === $case[0] ? array( 'taxonomy' => 'category' ) : array(), $case[3] );
+			$response = $this->rest_json( $case[1], sprintf( $case[2], $source ), $params );
+			self::assertSame( 404, $response->get_status(), wp_json_encode( $response->get_data() ) );
+			self::assertSame( 'pwmlang_forbidden', $response->get_data()['code'] ?? '' );
 		}
-		$response = rest_do_request( $request );
-
-		self::assertSame( 404, $response->get_status(), wp_json_encode( $response->get_data() ) );
-		self::assertSame( 'pwmlang_forbidden', $response->get_data()['code'] ?? '' );
 	}
 
-	/**
-	 * @return array<string, array{string,string,array<string,mixed>}>
-	 */
-	public function integrated_term_routes(): array {
-		return array(
-			'lookup'          => array( 'GET', '/pwmlang/v1/translations/term/%d', array() ),
-			'create'          => array( 'POST', '/pwmlang/v1/translations/terms/%d/create', array() ),
-			'link'            => array( 'POST', '/pwmlang/v1/translations/term/%d/link', array() ),
-			'unlink'          => array( 'DELETE', '/pwmlang/v1/translations/term/%d/link', array() ),
-			'change language' => array( 'POST', '/pwmlang/v1/objects/term/%d/language', array() ),
-		);
-	}
+	public function test_mixed_mode_relationships_preserve_term_and_allow_linked_term_retag(): void {
+		foreach ( array( array( 'integrated', 'linked' ), array( 'linked', 'integrated' ), array( 'integrated', 'integrated' ), array( null, 'linked' ), array( 'linked', null ) ) as $modes ) {
+			$this->set_modes( $modes[0], $modes[1] );
+			$post_id = self::factory()->post->create();
+			$term_id = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
+			$this->set_post_language( $post_id, 'en' );
+			$this->set_term_language( $term_id, 'category', 'de' );
 
-	/**
-	 * @dataProvider mixed_relationship_modes
-	 */
-	public function test_mixed_mode_relationships_preserve_the_exact_requested_term(
-		?string $post_mode,
-		?string $taxonomy_mode
-	): void {
-		global $wpdb;
-
-		$this->set_modes( $post_mode, $taxonomy_mode );
-		$post_id = self::factory()->post->create();
-		$term_id = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $post_id ) );
-		$wpdb->update( $wpdb->terms, array( 'language' => 'de' ), array( 'term_id' => $term_id ) );
-
-		$result = wp_set_object_terms( $post_id, array( $term_id ), 'category', false );
-
-		self::assertIsArray( $result );
-		self::assertSame( array( $term_id ), wp_get_object_terms( $post_id, 'category', array( 'fields' => 'ids' ) ) );
-	}
-
-	/**
-	 * @return array<string, array{?string,?string}>
-	 */
-	public function mixed_relationship_modes(): array {
-		return array(
-			'integrated post and linked taxonomy'     => array( 'integrated', 'linked' ),
-			'linked post and integrated taxonomy'     => array( 'linked', 'integrated' ),
-			'integrated post and integrated taxonomy' => array( 'integrated', 'integrated' ),
-			'off post and linked taxonomy'            => array( null, 'linked' ),
-			'linked post and off taxonomy'            => array( 'linked', null ),
-		);
-	}
-
-	public function test_integrated_post_relationship_does_not_block_linked_term_language_change(): void {
-		global $wpdb;
-
-		$this->set_modes( 'integrated', 'linked' );
-		$post_id = self::factory()->post->create();
-		$term_id = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'en' ), array( 'ID' => $post_id ) );
-		$wpdb->update( $wpdb->terms, array( 'language' => 'de' ), array( 'term_id' => $term_id ) );
-		wp_set_object_terms( $post_id, array( $term_id ), 'category', false );
-		$term_taxonomy_id = (int) $wpdb->get_var(
-			$wpdb->prepare(
-				'SELECT term_taxonomy_id FROM %i WHERE term_id = %d AND taxonomy = %s',
-				$wpdb->term_taxonomy,
-				$term_id,
-				'category'
-			)
-		);
-		$coordinator      = $this->service( Term_Assignment_Coordinator::class );
-
-		self::assertTrue( $coordinator->can_change_term_language( $term_taxonomy_id, 'en' ) );
+			self::assertIsArray( wp_set_object_terms( $post_id, array( $term_id ), 'category', false ) );
+			self::assertSame( array( $term_id ), wp_get_object_terms( $post_id, 'category', array( 'fields' => 'ids' ) ) );
+			if ( 'integrated' === $modes[0] && 'linked' === $modes[1] ) {
+				self::assertTrue( $this->service( Term_Assignment_Coordinator::class )->can_change_term_language( $this->term_taxonomy_id( $term_id, 'category' ), 'en' ) );
+			}
+		}
 	}
 
 	private function set_modes( ?string $post_mode, ?string $taxonomy_mode ): void {
@@ -278,27 +141,67 @@ final class Mode_Boundary_Integration_Test extends WP_UnitTestCase {
 		update_option( Settings_Repository::OPTION, $settings, false );
 	}
 
+	/**
+	 * @param array<string, string> $get      Simulated GET parameters (nonce added automatically).
+	 * @param callable(): array     $snapshot Captures existing object IDs before/after request.
+	 */
+	private function assert_admin_post_mode_guard( string $hook, string $nonce_action, array $get, callable $snapshot ): void {
+		self::assertNotFalse( has_action( $hook ) );
+		$nonce = wp_create_nonce( $nonce_action );
+		self::assertSame( 1, wp_verify_nonce( $nonce, $nonce_action ) );
+		$before = $snapshot();
+
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Restores request globals after testing admin-post guard.
+		$previous_get     = $_GET;
+		$previous_request = $_REQUEST;
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		$_GET             = array_merge( $get, array( '_wpnonce' => $nonce ) );
+		$_REQUEST         = array( '_wpnonce' => $nonce );
+		$die_status       = null;
+		$nonce_failed     = false;
+		$referer_listener = static function ( mixed $action, mixed $result ) use ( &$nonce_failed ): void {
+			unset( $action );
+			if ( false === $result ) {
+				$nonce_failed = true;
+			}
+		};
+		add_action( 'check_admin_referer', $referer_listener, 10, 2 );
+
+		try {
+			$this->with_filter(
+				'wp_die_handler',
+				static function () use ( &$die_status ): callable {
+					return static function ( mixed $message, mixed $title = '', mixed $args = array() ) use ( &$die_status ): never {
+						unset( $title );
+						$die_status = is_array( $args ) ? (int) ( $args['response'] ?? 500 ) : ( is_int( $args ) ? $args : 500 );
+						// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Re-raises WP test die exception.
+						throw new WPDieException( is_string( $message ) ? $message : '' );
+					};
+				},
+				static function () use ( $hook ): void {
+					// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core WordPress admin_post_{action} hook.
+					do_action( $hook );
+				}
+			);
+			self::fail( 'Expected mode guard to reject ' . $hook );
+		} catch ( WPDieException $exception ) {
+			self::assertSame( 403, $die_status );
+			self::assertNotSame( '', $exception->getMessage() );
+			self::assertFalse( $nonce_failed, 'Rejection must come from the content-mode guard, not nonce failure.' );
+		} finally {
+			remove_action( 'check_admin_referer', $referer_listener, 10 );
+			$_GET     = $previous_get;
+			$_REQUEST = $previous_request;
+		}
+		self::assertSame( $before, $snapshot() );
+	}
+
 	private function service( string $service_class ): object {
 		foreach ( pwmlang_test_runtime_services() as $service ) {
 			if ( $service instanceof $service_class ) {
 				return $service;
 			}
 		}
-
 		self::fail( 'Missing service: ' . $service_class );
-	}
-
-	/** @return array<string, mixed> */
-	private function language( string $code, int $position ): array {
-		return array(
-			'code'        => $code,
-			'locale'      => $code . '_CH',
-			'name'        => strtoupper( $code ),
-			'native_name' => strtoupper( $code ),
-			'direction'   => 'ltr',
-			'position'    => $position,
-			'active'      => true,
-			'flag'        => $code,
-		);
 	}
 }

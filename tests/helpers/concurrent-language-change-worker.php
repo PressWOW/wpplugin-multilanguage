@@ -7,101 +7,19 @@
 
 declare( strict_types=1 );
 
-if ( 13 !== $argc ) {
-	exit( 2 );
-}
+use PressWOW\MultiLanguage\Database\Post_Translation_Repository;
+use PressWOW\MultiLanguage\Database\Term_Translation_Repository;
 
-[
-	,
-	$wp_root,
-	$plugin_root,
-	$db_host,
-	$db_user,
-	$db_password,
-	$db_name,
-	$table_prefix,
-	$object_type,
-	$object_id,
-	$language,
-	$ready_file,
-	$result_file,
-] = $argv;
+require_once __DIR__ . '/support/locked-group-worker.php';
 
-define( 'ABSPATH', rtrim( $wp_root, '/\\' ) . '/' );
-define( 'WPINC', 'wp-includes' );
-define( 'WP_DEBUG', false );
-define( 'SAVEQUERIES', false );
+pwmlang_run_locked_group_worker(
+	pwmlang_worker_argv( array( 13 ) ),
+	array( 'changed' => false ),
+	static function ( wpdb $database, Post_Translation_Repository|Term_Translation_Repository $repository, string $object_type, int $object_id, string $language, array $outcome ): array {
+		unset( $database, $object_type );
+		$repository->change_language( $object_id, $language );
+		$outcome['changed'] = true;
 
-function apply_filters( string $hook_name, mixed $value ): mixed {
-	unset( $hook_name );
-	return $value;
-}
-
-function is_multisite(): bool {
-	return false;
-}
-
-function has_filter(): bool {
-	return false;
-}
-
-function add_filter(): bool {
-	return true;
-}
-
-function clean_post_cache(): void {}
-
-function clean_term_cache(): void {}
-
-function wp_cache_get(): false {
-	return false;
-}
-
-function wp_cache_add(): bool {
-	return true;
-}
-
-function wp_cache_incr(): int {
-	return 2;
-}
-
-require ABSPATH . WPINC . '/class-wpdb.php';
-require rtrim( $plugin_root, '/\\' ) . '/vendor/autoload.php';
-
-$outcome = array( 'changed' => false );
-
-try {
-	$database = new wpdb( $db_user, $db_password, $db_name, $db_host );
-	$database->set_prefix( $table_prefix );
-	$checkpoint = static function ( string $name ) use ( $ready_file ): void {
-		if ( 'group_locked' === $name ) {
-			file_put_contents( $ready_file, 'locked' );
-			usleep( 500000 );
-		}
-	};
-
-	if ( 'post' === $object_type ) {
-		( new PressWOW\MultiLanguage\Database\Post_Translation_Repository(
-			$database,
-			new PressWOW\MultiLanguage\Database\Group_Lock( $database ),
-			new PressWOW\MultiLanguage\Database\Cache_Versions(),
-			null,
-			$checkpoint
-		) )
-			->change_language( (int) $object_id, $language );
-	} else {
-		( new PressWOW\MultiLanguage\Database\Term_Translation_Repository(
-			$database,
-			new PressWOW\MultiLanguage\Database\Group_Lock( $database ),
-			new PressWOW\MultiLanguage\Database\Cache_Versions(),
-			null,
-			$checkpoint
-		) )
-			->change_language( (int) $object_id, $language );
+		return $outcome;
 	}
-	$outcome['changed'] = true;
-} catch ( Throwable $error ) {
-	$outcome['error'] = get_class( $error ) . ': ' . $error->getMessage();
-}
-
-file_put_contents( $result_file, json_encode( $outcome, JSON_THROW_ON_ERROR ) );
+);

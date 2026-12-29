@@ -7,102 +7,50 @@
 
 declare( strict_types=1 );
 
-if ( ! in_array( $argc, array( 14, 16 ), true ) ) {
-	exit( 2 );
-}
+use PressWOW\MultiLanguage\Content\Pending_Remapping_Migrator;
+use PressWOW\MultiLanguage\Content\Pending_Remapping_Runner;
+use PressWOW\MultiLanguage\Content\Post_Language_Change_Exception;
+use PressWOW\MultiLanguage\Content\Post_Language_Changer;
+use PressWOW\MultiLanguage\Contracts\Post_Language_Remapper;
+use PressWOW\MultiLanguage\Integration\Post_Language_Change_Error_Mapper;
 
-[
-	,
-	$wp_root,
-	$plugin_root,
-	$db_host,
-	$db_user,
-	$db_password,
-	$db_name,
-	$table_prefix,
-	$user_id,
-	$post_id,
-	$language,
-	$hold,
-	$ready_file,
-	$result_file,
-] = $argv;
-$mode      = 16 === $argc ? $argv[14] : 'change';
-$call_file = 16 === $argc ? $argv[15] : '';
+require_once __DIR__ . '/support/worker-barrier.php';
 
-define( 'ABSPATH', rtrim( $wp_root, '/\\' ) . '/' );
-define( 'WPINC', 'wp-includes' );
-define( 'DB_NAME', $db_name );
-define( 'DB_USER', $db_user );
-define( 'DB_PASSWORD', $db_password );
-define( 'DB_HOST', $db_host );
-define( 'DB_CHARSET', 'utf8mb4' );
-define( 'DB_COLLATE', '' );
-define( 'AUTH_KEY', 'worker-auth-key' );
-define( 'SECURE_AUTH_KEY', 'worker-secure-auth-key' );
-define( 'LOGGED_IN_KEY', 'worker-logged-in-key' );
-define( 'NONCE_KEY', 'worker-nonce-key' );
-define( 'AUTH_SALT', 'worker-auth-salt' );
-define( 'SECURE_AUTH_SALT', 'worker-secure-auth-salt' );
-define( 'LOGGED_IN_SALT', 'worker-logged-in-salt' );
-define( 'NONCE_SALT', 'worker-nonce-salt' );
-define( 'WP_DEBUG', false );
-define( 'WP_DEBUG_DISPLAY', false );
-define( 'WP_USE_THEMES', false );
+$args        = pwmlang_worker_argv( array( 14, 16 ) );
+$worker_mode = 16 === count( $args ) ? $args[14] : 'change';
+$call_file   = 16 === count( $args ) ? $args[15] : '';
+[ $user_id, $worker_post_id, $language, $hold, $ready_file, $result_file ] = array_slice( $args, 8, 6 );
 
-$GLOBALS['table_prefix'] = $table_prefix;
-require ABSPATH . 'wp-settings.php';
-require rtrim( $plugin_root, '/\\' ) . '/vendor/autoload.php';
-require rtrim( $plugin_root, '/\\' ) . '/tests/phpunit/support/Translation_Service_Test_Factory.php';
+$pwmlang_wp_worker = array(
+	'args'              => $args,
+	'load_test_factory' => true,
+);
+require __DIR__ . '/support/wp-worker-bootstrap.php';
 
 $outcome = array();
 
 try {
 	wp_set_current_user( (int) $user_id );
-	$settings     = new PressWOW\MultiLanguage\Options\Settings_Repository( $GLOBALS['wpdb'] );
-	$languages    = new PressWOW\MultiLanguage\Languages\Language_Catalog(
-		new PressWOW\MultiLanguage\Languages\Language_Validator(
-			new PressWOW\MultiLanguage\Languages\Flag_Registry()
-		),
-		$settings
-	);
-	$availability = new PressWOW\MultiLanguage\Languages\Language_Availability( $settings );
-	$types        = new PressWOW\MultiLanguage\Modes\Content_Mode_Registry(
-		new PressWOW\MultiLanguage\Modes\Configuration\Type_Registry(),
-		new PressWOW\MultiLanguage\Modes\Configuration\Taxonomy_Registry(),
-		$settings
-	);
-	$checkpoint   = static function ( string $name ) use ( $hold, $ready_file ): void {
+	[ , $languages, $availability, $types ] = pwmlang_worker_language_services( $GLOBALS['wpdb'] );
+	$checkpoint                             = static function ( string $name ) use ( $hold, $ready_file ): void {
 		if ( '1' === $hold && 'membership_language_updated' === $name ) {
-			file_put_contents( $ready_file, 'pending-written' );
+			pwmlang_worker_write_file( $ready_file, 'pending-written' );
 			usleep( 800000 );
 		}
 	};
-	$repository   = new PressWOW\MultiLanguage\Database\Post_Translation_Repository(
-		$GLOBALS['wpdb'],
-		new PressWOW\MultiLanguage\Database\Group_Lock( $GLOBALS['wpdb'] ),
-		new PressWOW\MultiLanguage\Database\Cache_Versions(),
-		null,
-		$checkpoint
-	);
-	$translations = Translation_Service_Test_Factory::posts(
-		$repository,
-		$languages,
-		$availability,
-		new PressWOW\MultiLanguage\Database\Cache_Versions(),
-		$GLOBALS['wpdb']
-	);
-	$remapper     = static function () use ( $mode, $hold, $ready_file, $call_file ): void {
-		if ( 'retry' !== $mode ) {
+	[ , $versions, $repository ]            = pwmlang_worker_repos( $GLOBALS['wpdb'], $checkpoint );
+	$translations                           = Translation_Service_Test_Factory::posts( $repository, $languages, $availability, $versions, $GLOBALS['wpdb'] );
+	$remapper                               = static function () use ( $worker_mode, $hold, $ready_file, $call_file ): void {
+		if ( 'retry' !== $worker_mode ) {
 			throw new RuntimeException( 'leave remapping pending' );
 		}
-		file_put_contents( $call_file, getmypid() . PHP_EOL, FILE_APPEND | LOCK_EX );
+		pwmlang_worker_write_file( $call_file, getmypid() . PHP_EOL, FILE_APPEND | LOCK_EX );
 		if ( '1' === $hold ) {
-			file_put_contents( $ready_file, 'remapping' );
+			pwmlang_worker_write_file( $ready_file, 'remapping' );
 			usleep( 800000 );
 		}
 	};
-	$remapper_contract = new class( $remapper ) implements PressWOW\MultiLanguage\Contracts\Post_Language_Remapper {
+	$remapper_contract                      = new class( $remapper ) implements Post_Language_Remapper {
 		private Closure $callback;
 
 		public function __construct( callable $callback ) {
@@ -113,36 +61,19 @@ try {
 			( $this->callback )( $changed_post_id, $old_language, $new_language );
 		}
 	};
-	$pending_store      = new PressWOW\MultiLanguage\Content\Pending_Remapping_Migrator( $GLOBALS['wpdb'] );
-	$runner             = new PressWOW\MultiLanguage\Content\Pending_Remapping_Runner(
-		$translations,
-		$pending_store,
-		$types,
-		$GLOBALS['wpdb'],
-		$remapper_contract
-	);
-	$changer            = new PressWOW\MultiLanguage\Content\Post_Language_Changer(
-		$translations,
-		$runner,
-		$types
-	);
-	$result       = 'retry' === $mode
-		? $runner->retry( (int) $post_id )
-		: $changer->change( (int) $post_id, $language );
-	if ( $result instanceof WP_Error ) {
-		$outcome['error_code'] = $result->get_error_code();
-		$outcome['status']     = $result->get_error_data()['status'] ?? null;
-	} else {
-		$outcome['old_language']       = $result->old_language();
-		$outcome['new_language']       = $result->new_language();
-		$outcome['remapping_complete'] = $result->remapping_complete();
-	}
-} catch ( PressWOW\MultiLanguage\Content\Post_Language_Change_Exception $error ) {
-	$mapped                = PressWOW\MultiLanguage\Integration\Post_Language_Change_Error_Mapper::map( $error );
+	$runner                                 = new Pending_Remapping_Runner( $translations, new Pending_Remapping_Migrator( $GLOBALS['wpdb'] ), $types, $GLOBALS['wpdb'], $remapper_contract );
+	$changer                                = new Post_Language_Changer( $translations, $runner, $types );
+	$result                                 = 'retry' === $worker_mode ? $runner->retry( (int) $worker_post_id ) : $changer->change( (int) $worker_post_id, $language );
+
+	$outcome['old_language']       = $result->old_language();
+	$outcome['new_language']       = $result->new_language();
+	$outcome['remapping_complete'] = $result->remapping_complete();
+} catch ( Post_Language_Change_Exception $error ) {
+	$mapped                = Post_Language_Change_Error_Mapper::map( $error );
 	$outcome['error_code'] = $mapped->get_error_code();
 	$outcome['status']     = $mapped->get_error_data()['status'] ?? null;
 } catch ( Throwable $error ) {
-	$outcome['exception'] = get_class( $error ) . ': ' . $error->getMessage();
+	$outcome['exception'] = pwmlang_worker_error( $error );
 }
 
-file_put_contents( $result_file, json_encode( $outcome, JSON_THROW_ON_ERROR ) );
+pwmlang_worker_write_json( $result_file, $outcome );

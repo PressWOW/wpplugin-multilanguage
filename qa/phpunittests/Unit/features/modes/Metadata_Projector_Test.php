@@ -8,8 +8,17 @@
 declare( strict_types=1 );
 
 use PHPUnit\Framework\TestCase;
+use PressWOW\MultiLanguage\Context\Language_Context;
+use PressWOW\MultiLanguage\Context\Scoped_Context;
+use PressWOW\MultiLanguage\Languages\Language_Catalog;
+use PressWOW\MultiLanguage\Modes\Configuration\Taxonomy_Registry;
+use PressWOW\MultiLanguage\Modes\Configuration\Type_Registry;
+use PressWOW\MultiLanguage\Modes\Content_Mode_Registry;
 use PressWOW\MultiLanguage\Modes\Integrated\Language_Tag_Parser;
 use PressWOW\MultiLanguage\Modes\Integrated\Metadata_Projector;
+use PressWOW\MultiLanguage\Modes\Integrated\Projection_Context;
+
+require_once dirname( __DIR__, 3 ) . '/Support/language-registry-options.php';
 
 final class Metadata_Projector_Test extends TestCase {
 
@@ -18,46 +27,40 @@ final class Metadata_Projector_Test extends TestCase {
 		$resource = stream_context_create();
 		self::assertIsResource( $resource );
 		$repeated = '[de]Wiederholt[/de][en]Repeated[/en]';
-		$value    = array(
-			'scalar' => '[de]Hallo[/de][en]Hello[/en]',
-			'list'   => array(
-				'[de]Eins[/de][en]One[/en]',
-				array(
-					'nested'   => 'Shared [de]Wert[/de][en]Value[/en]',
-					'repeated' => array( $repeated, array( 'again' => $repeated ) ),
-					'int'      => 7,
-					'float'    => 2.5,
-					'bool'     => false,
-					'null'     => null,
-					'object'   => $object,
-					'handle'   => $resource,
-				),
-			),
+		$leaf     = static fn( string $nested, string $rep ): array => array(
+			'nested'   => $nested,
+			'repeated' => array( $rep, array( 'again' => $rep ) ),
+			'int'      => 7,
+			'float'    => 2.5,
+			'bool'     => false,
+			'null'     => null,
+			'object'   => $object,
+			'handle'   => $resource,
 		);
 
-		$projector = ( new ReflectionClass( Metadata_Projector::class ) )->newInstanceWithoutConstructor();
-		$property  = new ReflectionProperty( Metadata_Projector::class, 'parser' );
-		$property->setValue( $projector, new Language_Tag_Parser() );
-		$method = new ReflectionMethod( Metadata_Projector::class, 'project_value' );
+		$settings  = pwmlang_unit_settings_repository();
+		$projector = new Metadata_Projector(
+			new Content_Mode_Registry( new Type_Registry(), new Taxonomy_Registry(), $settings ),
+			new Language_Catalog( pwmlang_unit_language_validator(), $settings ),
+			new Scoped_Context( new Language_Context( 'en', false, 'request' ) ),
+			new Language_Tag_Parser(),
+			new Projection_Context()
+		);
 
 		self::assertSame(
 			array(
 				'scalar' => 'Hello',
-				'list'   => array(
-					'One',
-					array(
-						'nested'   => 'Shared Value',
-						'repeated' => array( 'Repeated', array( 'again' => 'Repeated' ) ),
-						'int'      => 7,
-						'float'    => 2.5,
-						'bool'     => false,
-						'null'     => null,
-						'object'   => $object,
-						'handle'   => $resource,
-					),
-				),
+				'list'   => array( 'One', $leaf( 'Shared Value', 'Repeated' ) ),
 			),
-			$method->invoke( $projector, $value, 'en', 'de', array( 'de', 'en' ) )
+			$projector->project_value(
+				array(
+					'scalar' => '[de]Hallo[/de][en]Hello[/en]',
+					'list'   => array( '[de]Eins[/de][en]One[/en]', $leaf( 'Shared [de]Wert[/de][en]Value[/en]', $repeated ) ),
+				),
+				'en',
+				'de',
+				array( 'de', 'en' )
+			)
 		);
 	}
 }

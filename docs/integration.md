@@ -5,8 +5,8 @@
 - No dependency on other PressWOW plugins. Optional consumers must check availability with `function_exists()` and keep a neutral fallback.
 - Public surfaces are limited to this document. Namespaced classes, protected `_pwmlang_*` metadata, normalized tables, locks, cron hooks, job payloads, and internal options are private.
 - Post and attachment IDs are WordPress post IDs. Term boundaries use public WordPress `term_id` plus taxonomy; internal `term_taxonomy_id` values never reach a registration callback.
-- Consumers must ignore unknown response fields. During the `0.x` series, fields and endpoints may be added, while changing or removing existing names or argument order requires a documented deprecation path.
-- There are no `pll_*` compatibility shims.
+- Consumers must ignore unknown response fields. New fields and endpoints may be added. Changes to existing names or argument order require a documented deprecation path.
+- Use the native helpers and hooks below. The plugin provides no compatibility aliases.
 
 ## Constants and Console Updates
 
@@ -23,7 +23,7 @@
 
 ## PHP API
 
-Guarded helpers return an empty string, `0`, `array()`, `false`, or `null` when unavailable:
+The runtime loads these functions during successful initialization on `plugins_loaded`. Call them after startup and check `function_exists()` before use. If the plugin cannot start, its helpers may be undefined.
 
 ```php
 pwmlang_get_languages( bool $active_only = true ): array
@@ -63,7 +63,7 @@ Language records contain `code`, `locale`, `name`, `native_name`, `direction`, `
 
 `pwmlang_get_post_type_mode( string $post_type ): string` and `pwmlang_get_taxonomy_mode( string $taxonomy ): string` always return `linked`, `integrated`, or `off`. The guarded fallback is `off` when the plugin runtime is unavailable. Empty, invalid, unregistered, unavailable, and unconfigured type names also return `off`.
 
-`pwmlang_with_language()` accepts active registered languages and restores context in `finally`. `pwmlang_with_all_languages()` requires an authenticated user able to edit at least one enabled post type or taxonomy.
+`pwmlang_with_language()` accepts active registered languages and restores context in `finally`. `pwmlang_with_all_languages()` requires a logged-in user with the edit capability for at least one linked post type or taxonomy. Invalid or unauthorized scopes return `null` without invoking the callback.
 
 ### Classic Navigation Menu Locations
 
@@ -87,7 +87,7 @@ if ( isset( $exact_group[ $cached_language ] ) ) {
 
 ### Raw Post-Content Projection
 
-`pwmlang_get_projected_post_content( int $post_id, ?string $language = null ): string` returns raw unrendered `post_content` suitable for `parse_blocks( $content )`. Passing `null` uses the current language context (falling back to default language); non-`null` values require an active registered language and are scoped in `finally`. Integrated posts resolve `[xx]` tags; Linked and off modes return that exact object without translation lookup. The helper never calls `the_content`, does not render blocks or expand shortcodes, and checks `current_user_can( 'edit_post', $post_id )` or `is_post_publicly_viewable()` (plus publicly readable active language for linked posts).
+`pwmlang_get_projected_post_content( int $post_id, ?string $language = null ): string` returns raw unrendered `post_content` suitable for `parse_blocks( $content )`. Passing `null` uses the current language context (falling back to default language); the resolved language must be active. Integrated posts resolve `[xx]` tags in a temporary language scope. Linked and off modes return the exact post’s raw content without translation lookup. The helper never calls `the_content`, does not render blocks or expand shortcodes, and checks `current_user_can( 'edit_post', $post_id )` or `is_post_publicly_viewable()` (plus publicly readable active language for linked posts).
 
 It then applies `pwmlang_can_read_projected_post_content( bool $allowed, WP_Post $post, int $post_id, string $language ): bool` so consumers can authorize a published integrated or off-mode record (for example a private reusable source). This filter cannot authorize drafts, trash, or linked objects. A strict `false`, non-boolean result, or throwing callback fails closed. Missing/forbidden posts, invalid/inactive languages, unavailable runtime, a recursive call for the same post, or an exception raised during a WordPress capability filter, authorization filter, or projection returns `''` (and guards are removed in `finally`).
 
@@ -102,7 +102,7 @@ Shortcode forms `[translation-url de]` and `[translation-url lang="de"]` normali
 
 ## Type Support and Queries
 
-Declare post type support via `register_post_type( ..., array( 'supports' => array( ..., 'multilanguage' ) ) )` or `add_post_type_support( 'book', 'multilanguage' )`, and taxonomy support via `'multilanguage' => true` in `register_taxonomy()`. Linked post types require block-editor support for the translation sidebar.
+Declare post type support via `register_post_type( ..., array( 'supports' => array( ..., 'multilanguage' ) ) )` or `add_post_type_support( 'book', 'multilanguage' )`, and taxonomy support via `'multilanguage' => true` in `register_taxonomy()`. With an active default language, the registration check on `init` (priority 100 during admin, cron or WP-CLI requests) can enable linked mode for eligible, unconfigured types. Existing integrated configurations are preserved. The translation sidebar requires the block editor.
 
 `WP_Query`, `WP_Term_Query`, `WP_Comment_Query`, and enabled core REST collections accept `language` (no `lang` alias); `language=all` is permitted only in authenticated admin/editor or `pwmlang_with_all_languages()` scopes. Authenticated core REST `context=edit` requests may query one inactive language only when `include` targets one editable object. On linked hierarchical post types, Gutenberg and Quick Edit parent lists are constrained to the edited post's language, and cross-language parents normalize to `0`.
 
@@ -112,34 +112,40 @@ Base path: `/wp-json/pwmlang/v1`. Cookie requests rely on `X-WP-Nonce` (`wp_rest
 
 | Method and path | Purpose | Permission |
 | --- | --- | --- |
-| `GET /languages` | List language records | Public; inactive records require `manage_options` |
-| `GET /context` | Read request language and source | Public |
-| `POST /context` | Set active language or admin `all` | Authenticated user able to edit an enabled type |
-| `GET /translations/{post|term}/{id}` | Read translation map (`occupied_languages`; post `context=edit` adds `grouped` and `members`; Term `context=edit` returns `rest_invalid_param` with HTTP 400) | Exact visibility; post `context=edit` requires edit access |
+| `GET /languages` | List active language records with `writable`. Request `active=false` to include inactive records. | Public. Inactive records require `manage_options` |
+| `GET /context` | Read `language`, `default_language`, `all_languages` and `source` | Public |
+| `POST /context` | Set the request context to an active language or `all` | Authenticated user with edit access to a linked post type or taxonomy |
+| `GET /translations/{post\|term}/{id}` | Read translation resources. Terms reject `context=edit` with HTTP 400 (`rest_invalid_param`). | Exact visibility; post `context=edit` requires edit access |
 | `GET /translations/post/{id}/candidates?search={query}` | Search same-type link candidates (`1`-`100` chars, max `20` from `200` DB rows) | Editable source and candidate group |
 | `POST /translations/posts/{id}/create` | Create draft translation copy | Source edit and target create caps |
 | `POST /translations/terms/{id}/create` | Create term translation | Source edit and taxonomy manage/edit caps |
-| `POST /translations/{post|term}/{id}/link` | Link target (`confirmation_token` HTTP 409 for post group moves/replacements) | Edit every affected member |
-| `DELETE /translations/{post|term}/{id}/link` | Unlink object | Edit every affected member |
-| `POST /objects/{post|term}/{id}/language` | Change object language | Edit every affected member |
+| `POST /translations/{post\|term}/{id}/link` | Link target (`confirmation_token` HTTP 409 for post group moves/replacements) | Edit every affected member |
+| `DELETE /translations/{post\|term}/{id}/link` | Unlink object | Edit every affected member |
+| `POST /objects/{post\|term}/{id}/language` | Change object language | Edit every affected member |
 | `GET /settings` | Read `languages`, `default_language`, `post_type_modes`, `taxonomy_modes` | `manage_options` |
 | `POST /settings` | Mutate via `add_language`, `update_language`, `activate_language`, `set_default`, `reorder_languages`, `change_code`, `delete_language`, `set_post_type_mode`, `set_taxonomy_mode` | `manage_options` |
-| `GET /fields` | List registered sync fields | `manage_options` |
+| `GET /fields` | List fields for `kind` (post, term, attachment or option). Supply `type` for non-option results. | `manage_options` |
 | `GET /jobs` | List public-safe job state | `manage_options` |
 | `POST /jobs/{id}/run` | Run one job batch | `manage_options` |
 | `POST /jobs/{id}/retry` | Retry failed job | `manage_options` |
 
-Translation resources contain `language`, `id`, `url`, `editable`, and nullable `edit_url`. Core `wp/v2` `language` and `translations` fields are response-only. `WP_Error` codes include `pwmlang_invalid_language`, `pwmlang_forbidden` (HTTP 401, 403, or 404), `pwmlang_confirmation_required` (HTTP 409), `pwmlang_translation_exists`, `pwmlang_group_conflict`, `pwmlang_invalid_assignment`, `pwmlang_language_remapping_pending`, `pwmlang_invalid_content_mode`, `pwmlang_attachment_frozen`, `pwmlang_term_parent_language_mismatch`, `pwmlang_job_locked`, `pwmlang_job_failed`, and `pwmlang_post_not_found`.
+For term operations, supply the taxonomy alongside the term ID. To link objects, pass `target_id` and `language`. If a post move or replacement returns HTTP 409 with `effects` and `confirmation_token`, review the effects before resubmitting with that token. Term links use the boolean `confirmed` parameter.
+
+Translation reads return `kind`, `id`, `language`, `grouped`, `members` and `translations`. In view context, `grouped` is null and `members` is empty. Post edit context supplies a grouping flag and member states. Only `active_editable` and `active_viewable` members disclose object details. Entries in `occupied_hidden`, `trashed` or `stale_missing_object` state expose only language and state.
+
+Each translation in these responses contains `language`, `id`, `url`, `editable` and nullable `edit_url`. Core `wp/v2` fields `language` and `translations` are response-only. Core translation entries contain only `language`, `id` and `url`.
+
+`WP_Error` codes include `pwmlang_invalid_language`, `pwmlang_forbidden` (HTTP 401, 403, or 404), `pwmlang_confirmation_required` (HTTP 409), `pwmlang_translation_exists`, `pwmlang_group_conflict`, `pwmlang_invalid_assignment`, `pwmlang_language_remapping_pending`, `pwmlang_invalid_content_mode`, `pwmlang_attachment_frozen`, `pwmlang_term_parent_language_mismatch`, `pwmlang_job_locked`, `pwmlang_job_failed`, and `pwmlang_post_not_found`.
 
 ## WordPress Abilities API and Entity Fields
 
 Category `presswow-multilanguage` (`wp_abilities_api_categories_init`) and read-only public REST abilities (`wp_abilities_api_init`):
 
-- `presswow-multilanguage/get-languages`: optional `{ active_only: boolean }` (`active_only: false` requires `manage_options`, else `edit_posts`); returns `{ default_language, languages }` with `writable` flag.
+- `presswow-multilanguage/get-languages`: optional `{ active_only: boolean }` (requires `edit_posts`, plus `manage_options` for `active_only: false`); returns `{ default_language, languages }` with `writable` flag.
 - `presswow-multilanguage/get-post-language`: `{ post_id }` (`edit_posts` + `edit_post`, or 404 `pwmlang_post_not_found`); returns `{ post_id, post_type, mode, language }`.
 - `presswow-multilanguage/get-translations`: `{ post_id }` (`edit_posts` + `edit_post`, or 404 `pwmlang_post_not_found`); returns `{ post_id, language, translations }`.
 
-On `wp_entity_fields_api_init`, registers the `language` DataViews entity field (`origin: 'presswow-multilanguage'`) on REST-exposed linked post types.
+When active languages exist, the plugin registers a non-sortable `language` DataViews field for REST-exposed linked post types on `wp_entity_fields_api_init`. The field lists active language codes and names.
 
 ## Filters and Synchronization Contracts
 
@@ -160,7 +166,7 @@ On `wp_entity_fields_api_init`, registers the `language` DataViews entity field 
 | `pwmlang_canonical_is_owned` | `bool $owned` | Defer canonical output to another plugin |
 | `pwmlang_canonical_url` | `string $url, string $code` | Filter multilingual canonical URL |
 | `pwmlang_hreflang_entries` | `array $entries, int $object_id` | Filter BCP 47 locale-to-URL map |
-| `pwmlang_excluded_paths` | `array $patterns` | Exclude virtual root paths/regexes from folder routing |
+| `pwmlang_excluded_paths` | `array $patterns, string $relative, string $path` | Exclude exact paths or `#…#` regular expressions from folder routing |
 | `pwmlang_should_translate_attachment` | `bool $translate, int $attachment_id, array $post_data` | Opt generated attachments out of translation records |
 
 ### Post Taxonomy Assignments
@@ -208,7 +214,7 @@ Contract for `pwmlang_post_taxonomy_assignments( array $registrations, string $p
 
 ## Public Actions
 
-Lifecycle actions fire after plugin/caller commit (post events pass empty taxonomy; term events pass `term_id` + taxonomy):
+Translation membership and language changes publish after commit. Term events pass the public term ID and taxonomy. `pwmlang_object_synchronized` always passes six arguments. The sixth argument is the taxonomy name for terms and an empty string for posts and attachments.
 
 - `pwmlang_translation_created( string $object_kind, int $source_id, int $target_id, string $target_code, string $taxonomy )`
 - `pwmlang_translation_linked( string $object_kind, string $group_id, int $object_id, string $code, string $taxonomy )`
@@ -228,7 +234,7 @@ Lifecycle actions fire after plugin/caller commit (post events pass empty taxono
 
 ## Caveats and Compatibility
 
-- Integrated string values remain raw tagged data in administration, persistence, WordPress command-line, cron, and REST contexts. Projection occurs on frontend output and explicit language callbacks.
+- Integrated string values remain raw tagged data in administration, persistence, WordPress command-line, cron, and REST contexts. Automatic projection is limited to frontend output. For explicit raw content projection, use `pwmlang_get_projected_post_content()`.
 - Native REST schemas control metadata visibility; the plugin does not inject projected metadata into REST responses.
-- Comments inherit parent post language (`comment language`) without translation groups or moderation status changes.
+- Comments inherit the language of a linked parent post. They have no translation groups and retain their moderation status.
 - `pwmlang_settings` remains internal behind `Settings_Repository`; unknown values survive updates and autoload behavior is private.

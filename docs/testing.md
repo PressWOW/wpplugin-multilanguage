@@ -1,36 +1,52 @@
-# Testing: PressWOW Multi-Language
+# Testing PressWOW Multi-Language
 
-Multi-Language exposes the shared Composer (`composer qa`, `composer test:unit`, `composer test:integration`, `composer test`, `composer release:gate`, `composer ci:local`, `composer coverage:php`) and npm (`npm run build`, `npm run lint`, `npm run audit:prod`, `npm run audit:dev`, `npm run test`, `npm run test:js`, `npm run test:php`, `npm run test:e2e`, `npm run test:e2e:headed`, `npm run test:e2e:subdirectory`, `npm run test:e2e:compat`, `npm run release:gate`) scripts. Run npm and Docker-backed wp-env commands sequentially through the workspace wrappers:
+Use PHP 8.5, WordPress 7.2, Node 26 and pnpm 12.30.1. From the plugin worktree, install with `composer install` and `pnpm install --frozen-lockfile`. Run `./bin/check --full --no-cache` for a fresh primary gate. Run the subdirectory and real SEO suites separately.
+
+## Test tiers
+
+| Tier | Scope | Commands |
+| --- | --- | --- |
+| 1 | PHP syntax, coding standards, static analysis and isolated PHPUnit under `qa/phpunittests/`. Jest runs the editor, settings and list-table tests in `tests/js/`. | `composer qa`, `composer test:unit`, `pnpm run test:js` |
+| 2 | WordPress integration under `tests/phpunit/`, including database transactions, concurrent workers, REST permissions, routing, synchronization, attachments and jobs. | `composer test:integration` or `pnpm run test:php` |
+| 3 | Playwright journeys under `tests/e2e/`, with one worker and separate WordPress environments. | Use the locked commands below. |
+
+`Plugin_Structure_Test` checks kernel delegation and uninstall behavior. Shared kernel behavior is tested in the plugins workspace. The root `phpunit.xml.dist` lists integration and unit suites. The wp-env PHPUnit runner selects the integration suite to avoid running unit tests twice.
+
+For REST authentication, verify that credentials created with `WP_Application_Passwords` authenticate requests without a cookie nonce and that endpoint capability checks still apply.
+
+The `jest-axe` check in `tests/js/settings.test.js` covers the scrollable wrapper for wide multilingual list tables. Browser tests use `@axe-core/playwright` to scan selected regions of the settings screens, language deletion page, menu locations table and Gutenberg sidebar. The browser helper attaches violation details on failure.
+
+Build with `pnpm run build`. Run `pnpm run lint` for JS, Playwright and CSS checks. Use `pnpm run audit:prod` and `pnpm run audit:dev` for production and full dependency audits.
+
+## Docker and browser tests
+
+Run standalone Docker commands sequentially under the shared workspace lock.
 
 ```bash
-composer qa
-composer test:unit
-~/projects/presswow/plugins/scripts/with-wp-env-lock composer test:integration
-~/projects/presswow/plugins/scripts/with-wp-env-lock npm run test:e2e
-~/projects/presswow/plugins/scripts/with-wp-env-lock npm run test:e2e:subdirectory
-~/projects/presswow/plugins/scripts/with-wp-env-lock npm run test:e2e:compat
+lock=~/projects/presswow/plugins/scripts/with-wp-env-lock
+export PRESSWOW_WP_ENV_LOCK_KEY=presswow-docker
+"$lock" composer test:integration
+"$lock" pnpm run test:e2e
+"$lock" pnpm run test:e2e:subdirectory
+"$lock" pnpm run test:e2e:compat
 ```
 
-## Test Suites
-
-- **Pure PHPUnit (`qa/phpunittests/`)**: Runs without WordPress (`composer test:unit -- --filter Plugin_Structure_Test`), covering isolated bootstrap/requirements/update-client/uninstall subprocess probes (`Plugin_Structure_Test`), idempotent `Plugin::init()`, deferred textdomain loading, lazy audience partitioning (`ALWAYS`, `FRONTEND`, `JOBS`, `ADMIN`, `REST`), `Console_Update_Client_Test`, behavioral `Release_Contract_Test` (`--security --dry-run` symlink rejection), `Settings_Boundary_Test`, schema/repository/sync/routing policies, integrated tag parsing, and cookie/lastmod edge cases.
-- **WordPress integration (`tests/phpunit/`)**: Uses root `phpunit.xml.dist` (`npm run test:php -- --filter Rest_Contracts_Integration_Test`), covering `Plugin_Composition_Integration_Test`, deactivation unscheduling of `pwmlang_retry_comment_language` and `pwmlang_run_jobs`, schema/transactions (`in_transaction` vs `SAVEPOINT`), locks, `notoptions`/generation-keyed read caching, late `pwmlang_option_paths` registration on `after_setup_theme` and `init`, `Link_Resolver` short-circuiting, negative translation-map caching, conditional `pwmlang_language` cookies, `Language_Path` exclusions, Abilities API and DataViews entity fields, REST application-password auth, post/term/comment/option/attachment/sync lifecycles, `wp_set_object_terms()` sealed-capability lookups, consumer taxonomy assignments, `pwmlang_get_authoritative_post_translations()`, `pwmlang_get_projected_post_content()`, integrated attachment caption projection, classic nav menu locations, multilingual core XML sitemaps, early frontend locale resolution, static front-page slug canonical redirects, comment status counts, `Post_Status_Counts_Integration_Test`, translation URL tokens, strict hook/superglobal boundaries, direct admin page rendering (no production `pwmlang_render_*_test` hooks), and background job leases.
-- **Jest/jsdom (`tests/js/`)**: Covers Settings UI, Gutenberg translation sidebar state, 250ms candidate-search debounce/abort/sequence guards, confirmation/focus/permissions, inline-edit language scoping, and `jest-axe` accessibility (ignores `.wp-env-home/` and `.worktrees/`).
-- **Playwright (`tests/e2e/`)**: Runs sequentially with one Playwright worker across primary, subdirectory, and PressWOW SEO compatibility suites. Covers public routing, static front-page slug redirects, early frontend locale resolution, multilingual XML sitemaps, per-language classic navigation menus, integrated projections, REST security, language operations, Copy Rules, media modals/uploads, lifecycle recovery, native Quick/Bulk Edit taxonomy and parent scoping, Gutenberg sidebar workflows, and compatibility with PressWOW SEO. Failed assertions attach console errors, page errors, failed requests, and HTTP 5xx responses; `allowExpectedResponse` rejects unexpected 4xx responses.
-
-## Disposable Environments
-
-| Environment | Config | Port | State directory |
+| Environment | Configuration | Port | State directory |
 | --- | --- | ---: | --- |
-| Development | `.wp-env.json` | 8998 | `.wp-env-home` |
+| Plugin development | `.wp-env.json` | 8998 | `.wp-env-home` |
 | Integration | `.wp-env.test.json` | 8999 | `.wp-env-home` |
 | Primary browser | `.wp-env.test.json` | 8999 | `.wp-env-home/primary` |
 | Subdirectory browser | `.wp-env.subdirectory.json` | 9009 | `.wp-env-home/subdirectory` |
-| PressWOW SEO compatibility | Dedicated compatibility configuration | 9019 | Temporary isolated state |
+| SEO compatibility | Generated `wp-env.compat.json` | 9019 | Temporary directory under `artifacts/` |
 
-`tests/e2e/mu-plugins/pwmlang-e2e-helper.php` (`pwmlang-e2e/v1`) and `tests/e2e/theme` (`presswow-multilanguage-test`) are mapped only in test environments, gated by `manage_options`, `wp_rest` nonce, and `PWMLANG_E2E_SECRET` for fault injection, and excluded from release ZIPs. `npm run test:e2e:compat` snapshots the sibling `presswow-seo` checkout read-only and must run before publishing a release.
+`playwright.config.js` selects one project via `PRESSWOW_E2E_PROJECT`. The primary project excludes `tests/e2e/subdirectory.spec.js`. The subdirectory project selects only that file, even with flags such as `--retries=1`. It checks detection, assets, localized URLs, SEO output, editor workflows and inactive languages under `/site/`.
 
-## Coverage and Packaging
+The compatibility runner uses the primary project with only `features/compatibility/presswow-seo.spec.js`. It takes a read-only snapshot of `$PRESSWOW_ROOT/seo`, defaulting to `~/projects/presswow/plugins/seo`. Set `SEO_SOURCE` to override the checkout. Run this suite before release.
 
-- `composer coverage:php` starts `.wp-env.test.json` with `--xdebug=coverage`, verifies Xdebug coverage mode, runs root `phpunit.xml.dist` (including `presswow-multilanguage.php` and `src/` while excluding `vendor`, `tests`, `qa`, and `bin`), and prints PHPUnit’s complete text report to standard output.
-- `@wordpress/*` packages belong in `devDependencies`; `build/*.asset.php` and compiled bundles ship while `node_modules` and `src/js` are excluded from releases. `composer qa` checks PHP syntax, PHPStan level 6 (`treatPhpDocTypesAsCertain: false`), and PHPCS (`WordPress-Core`, `WordPress-Extra`, and `WordPress.WP.I18n` for `presswow-multilanguage`); JS checks enforce zero warnings (`--max-warnings=0`); `bin/build.php --security --dry-run` rejects runtime symlinks before packaging.
+The test MU plugin exposes `pwmlang-e2e/v1` endpoints for fixture setup and reset. They require an authenticated administrator with `manage_options` and a REST nonce. Sensitive controls also check `PWMLANG_E2E_SECRET`. The test theme and MU plugin stay out of the release.
+
+## Coverage and packaging
+
+Run `"$lock" composer coverage:php` with the lock settings above for the Xdebug report using the root PHPUnit configuration. Use `./bin/sync-public --check` to verify the public export.
+
+Run `php bin/build.php --security --dry-run` from a clean worktree under the same Docker lock. The runner checks runtime symlinks and runs the release gate. It exits before version changes and ZIP creation. Actual packaging installs production Composer dependencies and smoke-tests the ZIP. Compiled bundles and their `.asset.php` files ship alongside PHP and CSS. JS sources, package-manager files, development dependencies, test environments and tooling stay out.

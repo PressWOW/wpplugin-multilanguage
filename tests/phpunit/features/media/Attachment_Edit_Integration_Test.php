@@ -1,146 +1,78 @@
 <?php
-/**
- * Shared attachment edit integration tests.
- *
- * @package PressWOW\MultiLanguage\Tests
- */
-
 declare( strict_types=1 );
 
+use PressWOW\MultiLanguage\Database\After_Commit_Publications;
 use PressWOW\MultiLanguage\Database\Cache_Versions;
-use PressWOW\MultiLanguage\Database\Post_Translation_Repository;
 use PressWOW\MultiLanguage\Database\Schema;
-use PressWOW\MultiLanguage\Jobs\Job_Store;
-use PressWOW\MultiLanguage\Languages\Flag_Registry;
-use PressWOW\MultiLanguage\Languages\Language_Validator;
 use PressWOW\MultiLanguage\Media\Attachment_Deletion_Protector;
 use PressWOW\MultiLanguage\Media\Attachment_Edit_Coordinator;
-use PressWOW\MultiLanguage\Media\Attachment_Field_Registry;
 use PressWOW\MultiLanguage\Media\Attachment_Metadata_Synchronizer;
 use PressWOW\MultiLanguage\Media\Attachment_Reference_Index;
+use PressWOW\MultiLanguage\Sync\Sync_Plan;
 use PressWOW\MultiLanguage\Translations\Post_Translations;
 
 // phpcs:disable WordPress.Security.NonceVerification -- Tests construct and verify core AJAX payloads explicitly.
 
-/**
- * Proves one physical edit with group-wide final metadata.
- */
-final class Attachment_Edit_Integration_Test extends WP_UnitTestCase {
+final class Attachment_Edit_Integration_Test extends Integration_Test_Case {
+
+	use After_Commit_Assertion_Trait;
 
 	private Post_Translations $translations;
-
 	private Attachment_Metadata_Synchronizer $metadata;
-
 	private Attachment_Edit_Coordinator $edits;
-
 	private Attachment_Reference_Index $paths;
-
 	private string $file = '';
 
 	public function set_up(): void {
 		global $wpdb;
+
 		parent::set_up();
-		delete_option( Test_Language_Runtime::OPTION );
-		delete_option( Job_Store::OPTION );
-		delete_option( Schema::VERSION_OPTION );
-		wp_cache_flush();
-		pwmlang_activate();
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
 		$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_post_translations" );
-		remove_all_actions( 'attachment_updated' );
-		remove_all_actions( 'wp_after_insert_post' );
-		remove_all_actions( 'added_post_meta' );
-		remove_all_actions( 'updated_post_meta' );
-		remove_all_actions( 'deleted_post_meta' );
-		remove_all_filters( 'wp_update_attachment_metadata' );
-		remove_all_filters( 'wp_save_image_editor_file' );
-		remove_all_filters( 'update_attached_file' );
-		remove_all_filters( 'intermediate_image_sizes_advanced' );
-		remove_all_filters( 'wp_get_attachment_metadata' );
-		remove_all_actions( 'wp_ajax_image-editor' );
-		remove_all_actions( 'wp_ajax_media-create-image-subsizes' );
-
-		$languages = Test_Service_Factory::languages();
-		foreach ( array( 'de', 'en' ) as $position => $code ) {
-			$languages->add(
-				array(
-					'code'        => $code,
-					'locale'      => $code . '_CH',
-					'name'        => strtoupper( $code ),
-					'native_name' => strtoupper( $code ),
-					'direction'   => 'ltr',
-					'position'    => $position,
-					'active'      => true,
-					'flag'        => $code,
-				)
-			);
+		foreach ( array( 'attachment_updated', 'wp_after_insert_post', 'added_post_meta', 'updated_post_meta', 'deleted_post_meta', 'wp_ajax_image-editor', 'wp_ajax_media-create-image-subsizes', 'wp_update_attachment_metadata', 'wp_save_image_editor_file', 'update_attached_file', 'intermediate_image_sizes_advanced', 'wp_get_attachment_metadata' ) as $hook ) {
+			remove_all_filters( $hook );
 		}
-		$languages->set_default( 'de' );
-		$settings                       = get_option( Test_Language_Runtime::OPTION, array() );
-		$settings['post_type_modes'] = array( 'attachment' => 'linked' );
-		$settings['field_selections']['attachment']['attachment'] = array(
-			'copy' => array( 'title', 'caption', 'description', 'alt_text', 'parent' ),
-			'link' => array( 'title', 'attached_file', 'mime_type', 'metadata', 'original_image', 'backup_sizes', 'parent' ),
+		$selection = array_combine(
+			array( 'copy', 'link' ),
+			array( array( 'title', 'caption', 'description', 'alt_text', 'parent' ), array( 'title', 'attached_file', 'mime_type', 'metadata', 'original_image', 'backup_sizes', 'parent' ) )
 		);
-		update_option( Test_Language_Runtime::OPTION, $settings, false );
+		$this->seed_languages( array( self::language( 'de', 'de_CH', 'DE', 'DE', position: 0 ), self::language( 'en', 'en_CH', 'EN', 'EN', position: 1 ) ), 'de', array( 'attachment' => 'linked' ), array(), array( 'attachment' => array( 'attachment' => $selection ) ) );
 
-		$this->translations = Translation_Service_Test_Factory::posts(
-			Explicit_Dependency_Test_Factory::posts( $wpdb ),
-			$languages->catalog,
-			$languages->availability,
-			new Cache_Versions(),
-			$wpdb
+		$languages          = Test_Service_Factory::languages();
+		$this->translations = Translation_Service_Test_Factory::posts( Explicit_Dependency_Test_Factory::posts( $wpdb ), $languages->catalog, $languages->availability, new Cache_Versions(), $wpdb );
+		$plan               = new Sync_Plan(
+			Explicit_Dependency_Test_Factory::fields( post_id_mapper: fn( mixed $value, int $_source, int $_target, string $language ): int => $this->translations->get_translation( (int) $value, $language ) ?? 0 ),
+			$languages->settings
 		);
-		$fields             = new Attachment_Field_Registry( null, $settings );
-		$this->metadata     = Explicit_Dependency_Test_Factory::attachment_metadata( $this->translations, $fields );
+		$this->metadata     = Explicit_Dependency_Test_Factory::attachment_metadata( $this->translations, $plan, $wpdb );
 		$this->paths        = new Attachment_Reference_Index( $wpdb, new Schema( $wpdb ) );
-		$this->edits        = Explicit_Dependency_Test_Factory::attachment_edit(
-			$this->translations,
-			$this->metadata,
-			array( $this->paths, 'normalize' ),
-			$wpdb
-		);
+		$this->edits        = Explicit_Dependency_Test_Factory::attachment_edit( $this->translations, $this->metadata, array( $this->paths, 'normalize' ), $wpdb );
 		$this->metadata->register_hooks();
 		$this->edits->register_hooks();
 	}
 
 	public function tear_down(): void {
-		remove_action( 'added_post_meta', array( $this->metadata, 'meta_changed' ), 20 );
-		remove_action( 'updated_post_meta', array( $this->metadata, 'meta_changed' ), 20 );
-		remove_action( 'deleted_post_meta', array( $this->metadata, 'meta_deleted' ), 20 );
-		remove_action( 'wp_after_insert_post', array( $this->metadata, 'post_saved' ), 40 );
-		remove_action( 'attachment_updated', array( $this->metadata, 'attachment_saved' ), 40 );
-		remove_action( 'delete_attachment', array( $this->metadata, 'deletion_started' ), 0 );
-		remove_action( 'deleted_post', array( $this->metadata, 'deletion_finished' ), 0 );
-		remove_filter( 'wp_save_image_editor_file', array( $this->edits, 'before_editor_save' ), PHP_INT_MIN );
-		remove_filter( 'update_attached_file', array( $this->edits, 'before_file_update' ), PHP_INT_MIN );
-		remove_action( 'wp_ajax_image-editor', array( $this->edits, 'guard_image_editor_request' ), 0 );
-		remove_action( 'wp_ajax_media-create-image-subsizes', array( $this->edits, 'guard_subsize_request' ), 0 );
+		foreach ( array( 'added_post_meta', 'updated_post_meta', 'deleted_post_meta', 'wp_after_insert_post', 'delete_attachment', 'deleted_post', 'wp_save_image_editor_file', 'update_attached_file', 'wp_ajax_image-editor', 'wp_ajax_media-create-image-subsizes' ) as $hook ) {
+			remove_all_filters( $hook );
+		}
 		$this->edits->release_core_locks();
 		if ( '' !== $this->file && is_file( $this->file ) ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Test fixture cleanup.
-			unlink( $this->file );
+			wp_delete_file( $this->file );
 		}
 		parent::tear_down();
 	}
 
 	public function test_physical_edit_elects_one_member_once_and_propagates_final_metadata(): void {
 		global $wpdb;
+
 		$members  = $this->group();
 		$calls    = array();
-		$metadata = array(
-			'file'   => get_post_meta( $members['de'], '_wp_attached_file', true ),
-			'width'  => 1200,
-			'height' => 800,
-			'sizes'  => array(),
-		);
-
+		$metadata = array_combine( array( 'file', 'width', 'height', 'sizes' ), array( get_post_meta( $members['de'], '_wp_attached_file', true ), 1200, 800, array() ) );
 		$wpdb->query( 'COMMIT' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
+		After_Commit_Publications::flush_deferred( $wpdb );
 		$metadata_events = array();
 		$listener        = static function ( mixed ...$arguments ) use ( &$metadata_events ): void {
-			$keys = 'pwmlang_object_synchronized' === current_action() ? $arguments[3] : $arguments[2];
-			if ( array( 'metadata' ) === $keys ) {
+			if ( array( 'metadata' ) === ( 'pwmlang_object_synchronized' === current_action() ? $arguments[3] : $arguments[2] ) ) {
 				$metadata_events[] = current_action();
 			}
 		};
@@ -151,20 +83,13 @@ final class Attachment_Edit_Integration_Test extends WP_UnitTestCase {
 				$members['en'],
 				static function ( int $editor ) use ( &$calls, $metadata ): array {
 					$calls[] = $editor;
-
 					return $metadata;
 				}
 			);
-
-			self::assertSame( $metadata, $result );
-			self::assertSame( array( min( $members ) ), $calls );
-			self::assertSame( array(), $metadata_events );
+			self::assertSame( array( $metadata, array( min( $members ) ), array() ), array( $result, $calls, $metadata_events ) );
 			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			self::assertSame(
-				array( 'pwmlang_attachment_synchronized', 'pwmlang_object_synchronized' ),
-				$metadata_events
-			);
+			After_Commit_Publications::flush_deferred( $wpdb );
+			self::assertSame( array( 'pwmlang_attachment_synchronized', 'pwmlang_object_synchronized' ), $metadata_events );
 			foreach ( $members as $member_id ) {
 				self::assertSame( $metadata, wp_get_attachment_metadata( $member_id ) );
 				self::assertSame( $this->file, get_attached_file( $member_id ) );
@@ -179,286 +104,136 @@ final class Attachment_Edit_Integration_Test extends WP_UnitTestCase {
 		}
 	}
 
-	public function test_configured_descriptive_link_is_bidirectional_while_file_count_stays_one(): void {
-		$members = $this->group();
-		wp_update_post(
-			array(
-				'ID'         => $members['en'],
-				'post_title' => 'Linked title',
-			)
-		);
+	public function test_configured_descriptive_link_and_field_selections_obey_configuration(): void {
+		$members                       = $this->group();
+		list( $parent_de, $parent_en ) = $this->with_filter( 'pwmlang_should_translate_attachment', '__return_false', fn(): array => array( $this->insert_attachment( 'German parent' ), $this->insert_attachment( 'English parent' ) ) );
+		$this->link_pair( $parent_de, $parent_en );
 
-		self::assertSame( 'Linked title', get_post_field( 'post_title', $members['de'] ) );
-		self::assertSame( $this->file, get_attached_file( $members['de'] ) );
-		self::assertSame( $this->file, get_attached_file( $members['en'] ) );
-	}
-
-	public function test_every_independent_and_linked_attachment_field_obeys_its_selection(): void {
-		global $wpdb;
-		$members = $this->group();
-		add_filter( 'pwmlang_should_translate_attachment', '__return_false' );
-		try {
-			$parent_de = wp_insert_attachment(
-				array(
-					'post_title'  => 'German parent',
-					'post_status' => 'inherit',
-				)
-			);
-			$parent_en = wp_insert_attachment(
-				array(
-					'post_title'  => 'English parent',
-					'post_status' => 'inherit',
-				)
-			);
-		} finally {
-			remove_filter( 'pwmlang_should_translate_attachment', '__return_false' );
-		}
-		foreach ( array(
-			'de' => $parent_de,
-			'en' => $parent_en,
-		) as $language => $id ) {
-			$wpdb->query(
-				$wpdb->prepare(
-					'UPDATE %i SET language = %s WHERE ID = %d',
-					$wpdb->posts,
-					$language,
-					$id
-				)
-			);
-			clean_post_cache( $id );
-		}
-		$this->translations->attach( $parent_de, 'de' );
-		$this->translations->attach( $parent_en, 'en', $parent_de );
-		wp_update_post(
-			array(
-				'ID'             => $members['en'],
-				'post_title'     => 'Shared title',
-				'post_excerpt'   => 'Independent caption',
-				'post_content'   => 'Independent description',
-				'post_mime_type' => 'image/webp',
-				'post_parent'    => $parent_en,
-			)
-		);
+		wp_update_post( array_combine( array( 'ID', 'post_title', 'post_excerpt', 'post_content', 'post_mime_type', 'post_parent' ), array( $members['en'], 'Shared title', 'Independent caption', 'Independent description', 'image/webp', $parent_en ) ) );
 		update_post_meta( $members['en'], '_wp_attachment_image_alt', 'Independent alternative text' );
 		update_post_meta( $members['en'], '_wp_original_image', 'original.png' );
-		update_post_meta(
-			$members['en'],
-			'_wp_attachment_backup_sizes',
-			array(
-				'full-orig' => array(
-					'file'   => 'backup.png',
-					'width'  => 32,
-					'height' => 32,
-				),
-			)
-		);
+		update_post_meta( $members['en'], '_wp_attachment_backup_sizes', array( 'full-orig' => array_combine( array( 'file', 'width', 'height' ), array( 'backup.png', 32, 32 ) ) ) );
 
-		self::assertSame( 'Shared title', get_post_field( 'post_title', $members['de'] ) );
-		self::assertSame( 'image/webp', get_post_field( 'post_mime_type', $members['de'] ) );
-		self::assertSame( $parent_en, (int) get_post_field( 'post_parent', $members['en'] ) );
-		self::assertSame( $parent_de, (int) get_post_field( 'post_parent', $members['de'] ) );
-		self::assertSame( '', get_post_field( 'post_excerpt', $members['de'] ) );
-		self::assertSame( '', get_post_field( 'post_content', $members['de'] ) );
-		self::assertSame( '', get_post_meta( $members['de'], '_wp_attachment_image_alt', true ) );
-		self::assertSame( 'original.png', get_post_meta( $members['de'], '_wp_original_image', true ) );
 		self::assertSame(
-			get_post_meta( $members['en'], '_wp_attachment_backup_sizes', true ),
-			get_post_meta( $members['de'], '_wp_attachment_backup_sizes', true )
+			array( $this->file, $this->file, 'Shared title', 'image/webp', $parent_en, $parent_de, '', '' ),
+			array( get_attached_file( $members['de'] ), get_attached_file( $members['en'] ), get_post_field( 'post_title', $members['de'] ), get_post_field( 'post_mime_type', $members['de'] ), (int) get_post_field( 'post_parent', $members['en'] ), (int) get_post_field( 'post_parent', $members['de'] ), get_post_field( 'post_excerpt', $members['de'] ), get_post_field( 'post_content', $members['de'] ) )
+		);
+		self::assertSame(
+			array( '', 'original.png', get_post_meta( $members['en'], '_wp_attachment_backup_sizes', true ) ),
+			array( get_post_meta( $members['de'], '_wp_attachment_image_alt', true ), get_post_meta( $members['de'], '_wp_original_image', true ), get_post_meta( $members['de'], '_wp_attachment_backup_sizes', true ) )
 		);
 	}
 
 	public function test_core_regeneration_editor_restore_and_replace_boundaries_use_the_shared_path_lock(): void {
-		global $wpdb;
 		require_once ABSPATH . 'wp-admin/includes/image.php';
-		$members                = $this->group();
-		$_POST['attachment_id'] = (string) $members['de'];
-		$_POST['_ajax_nonce']   = wp_create_nonce( 'media-form' );
-		$_REQUEST               = $_POST;
-		self::assertTrue( $this->edits->prepare_subsize_request() );
-		$metadata = wp_generate_attachment_metadata( $members['de'], $this->file );
-		$_POST    = array();
-		$_REQUEST = array();
+		$members  = $this->group();
+		$metadata = $this->with_editor_post(
+			$this->subsize_payload( $members['de'] ),
+			function () use ( $members ): mixed {
+				self::assertTrue( $this->edits->prepare_subsize_request() );
+				return wp_generate_attachment_metadata( $members['de'], $this->file );
+			}
+		);
 		self::assertIsArray( $metadata );
 		wp_update_attachment_metadata( $members['de'], $metadata );
 		foreach ( $members as $member ) {
 			self::assertSame( $metadata, wp_get_attachment_metadata( $member ) );
 		}
-		$this->assert_path_is_locked( $this->file );
-		$this->edits->release_core_locks();
+		$this->assert_locked_and_release( $this->file );
 
-		self::assertNull(
-			apply_filters(
-				'wp_save_image_editor_file',
-				null,
-				$this->file,
-				new stdClass(),
-				'image/png',
-				$members['en']
-			)
+		self::assertNull( apply_filters( 'wp_save_image_editor_file', null, $this->file, new stdClass(), 'image/png', $members['en'] ) );
+		$this->assert_locked_and_release( $this->file );
+
+		$this->with_editor_post(
+			$this->editor_payload( $members['de'], 'restore' ),
+			function () use ( $members ): void {
+				self::assertTrue( $this->edits->prepare_image_editor_request() );
+				wp_get_attachment_metadata( $members['de'] );
+			}
 		);
-		$this->assert_path_is_locked( $this->file );
-		$this->edits->release_core_locks();
+		$this->assert_locked_and_release( $this->file );
 
-		$_POST['action']      = 'image-editor';
-		$_POST['do']          = 'restore';
-		$_POST['postid']      = (string) $members['de'];
-		$_POST['_ajax_nonce'] = wp_create_nonce( 'image_editor-' . $members['de'] );
-		$_REQUEST             = $_POST;
-		self::assertTrue( $this->edits->prepare_image_editor_request() );
-		wp_get_attachment_metadata( $members['de'] );
-		$_POST    = array();
-		$_REQUEST = array();
-		$this->assert_path_is_locked( $this->file );
-		$this->edits->release_core_locks();
-
-		$uploads     = wp_upload_dir();
-		$replacement = trailingslashit( $uploads['path'] ) . wp_unique_filename( $uploads['path'], 'physical-replacement.png' );
-		$this->write_png( $replacement );
-		$filtered = apply_filters( 'update_attached_file', $replacement, $members['de'] );
-		self::assertSame( $replacement, $filtered );
-		$this->assert_path_is_locked( $this->file );
-		$this->assert_path_is_locked( $replacement );
-		$this->edits->release_core_locks();
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Test fixture cleanup.
-		unlink( $replacement );
+		$replacement = $this->temp_png( 'physical-replacement.png' );
+		try {
+			self::assertSame( $replacement, apply_filters( 'update_attached_file', $replacement, $members['de'] ) );
+			$this->assert_locked_and_release( $this->file, $replacement );
+		} finally {
+			wp_delete_file( $replacement );
+		}
 	}
 
-	public function test_unverified_restore_parameters_never_acquire_a_path_lock(): void {
-		$members         = $this->group();
-		$_POST['action'] = 'image-editor';
-		$_POST['do']     = 'restore';
-		$_POST['postid'] = (string) $members['de'];
-		$_REQUEST        = $_POST;
+	/** @dataProvider provide_invalid_editor_requests */
+	public function test_invalid_or_array_shaped_editor_parameters_fail_without_locking_or_mutating( string $method, string $id_key, bool $array_id, mixed $operation, string $nonce_mode, bool $with_action ): void {
+		$id      = $this->group()['de'];
+		$before  = wp_get_attachment_metadata( $id );
+		$payload = array( $id_key => $array_id ? array( (string) $id ) : (string) $id );
+		if ( $with_action ) {
+			$payload['action'] = 'image-editor';
+		}
+		if ( null !== $operation ) {
+			$payload['do'] = $operation;
+		}
+		if ( 'missing' !== $nonce_mode ) {
+			$nonce                  = wp_create_nonce( 'postid' === $id_key ? 'image_editor-' . $id : 'media-form' );
+			$payload['_ajax_nonce'] = 'array' === $nonce_mode ? array( $nonce ) : $nonce;
+		}
 
-		self::assertFalse( $this->edits->prepare_image_editor_request() );
-		$this->assert_path_is_available( $this->file );
-		$_POST    = array();
-		$_REQUEST = array();
+		self::assertFalse( $this->with_editor_post( $payload, fn(): mixed => $this->edits->{$method}() ) );
+		$this->path_lock( $this->file, static function (): void {} );
+		self::assertSame( $before, wp_get_attachment_metadata( $id ) );
 	}
 
-	public function test_array_shaped_editor_parameters_fail_without_locking_or_mutating(): void {
+	/** @return array<string, array{0: string, 1: string, 2: bool, 3: mixed, 4: string, 5: bool}> */
+	public static function provide_invalid_editor_requests(): array {
+		return array(
+			'missing_nonce_restore'   => array( 'prepare_image_editor_request', 'postid', false, 'restore', 'missing', true ),
+			'array_do_operation'      => array( 'prepare_image_editor_request', 'postid', false, array( 'restore' ), 'valid', false ),
+			'array_editor_nonce'      => array( 'prepare_image_editor_request', 'postid', false, 'restore', 'array', false ),
+			'array_subsize_nonce'     => array( 'prepare_subsize_request', 'attachment_id', false, null, 'array', false ),
+			'array_subsize_object_id' => array( 'prepare_subsize_request', 'attachment_id', true, null, 'valid', false ),
+		);
+	}
+
+	/** @dataProvider provide_frozen_lock_cases */
+	public function test_busy_path_lock_freezes_editor_subsize_and_replacement_requests( string $mode ): void {
 		$members = $this->group();
 		$before  = wp_get_attachment_metadata( $members['de'] );
-
-		$requests = array(
-			array(
-				'postid'      => (string) $members['de'],
-				'do'          => array( 'restore' ),
-				'_ajax_nonce' => wp_create_nonce( 'image_editor-' . $members['de'] ),
-			),
-			array(
-				'postid'      => (string) $members['de'],
-				'do'          => 'restore',
-				'_ajax_nonce' => array( wp_create_nonce( 'image_editor-' . $members['de'] ) ),
-			),
-		);
-		try {
-			foreach ( $requests as $request ) {
-				$_POST    = $request;
-				$_REQUEST = $request;
-				self::assertFalse( $this->edits->prepare_image_editor_request() );
-				$this->assert_path_is_available( $this->file );
+		$this->path_lock(
+			$this->file,
+			function () use ( $members, $before, $mode ): void {
+				if ( 'editor_save' === $mode ) {
+					$result = $this->with_editor_post( $this->editor_payload( $members['en'], 'save' ), fn(): bool|WP_Error => $this->edits->prepare_image_editor_request() );
+				} else {
+					$result = $this->with_editor_post( $this->subsize_payload( $members['de'] ), fn(): bool|WP_Error => $this->edits->prepare_subsize_request() );
+					self::assertSame( $this->file, $this->edits->before_file_update( dirname( $this->file ) . '/blocked-replacement.png', $members['de'] ) );
+				}
+				self::assertWPError( $result );
+				self::assertSame( 'pwmlang_attachment_frozen', $result->get_error_code() );
+				self::assertSame( $before, wp_get_attachment_metadata( $members['de'] ) );
+				self::assertSame( $this->file, get_attached_file( $members['de'] ) );
 			}
-
-			$_POST = array(
-				'attachment_id' => (string) $members['de'],
-				'_ajax_nonce'   => array( wp_create_nonce( 'media-form' ) ),
-			);
-			$_REQUEST = $_POST;
-			self::assertFalse( $this->edits->prepare_subsize_request() );
-			$this->assert_path_is_available( $this->file );
-
-			$_POST = array(
-				'attachment_id' => array( (string) $members['de'] ),
-				'_ajax_nonce'   => wp_create_nonce( 'media-form' ),
-			);
-			$_REQUEST = $_POST;
-			self::assertFalse( $this->edits->prepare_subsize_request() );
-			$this->assert_path_is_available( $this->file );
-			self::assertSame( $before, wp_get_attachment_metadata( $members['de'] ) );
-		} finally {
-			$_POST    = array();
-			$_REQUEST = array();
-		}
+		);
 	}
 
-	public function test_verified_editor_request_is_frozen_when_another_owner_holds_the_path(): void {
-		global $wpdb;
-		$members    = $this->group();
-		$before     = wp_get_attachment_metadata( $members['de'] );
-		$normalized = $this->paths->normalize( $this->file );
-		self::assertIsString( $normalized );
-		$lock   = Attachment_Deletion_Protector::lock_name( $wpdb->prefix, $normalized );
-		$locker = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-		self::assertSame( 1, (int) $locker->get_var( $locker->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, 0 ) ) );
-		try {
-			$_POST['action']      = 'image-editor';
-			$_POST['do']          = 'save';
-			$_POST['postid']      = (string) $members['en'];
-			$_POST['_ajax_nonce'] = wp_create_nonce( 'image_editor-' . $members['en'] );
-			$_REQUEST             = $_POST;
-			$result               = $this->edits->prepare_image_editor_request();
-
-			self::assertWPError( $result );
-			self::assertSame( $before, wp_get_attachment_metadata( $members['de'] ) );
-			self::assertSame( $this->file, get_attached_file( $members['de'] ) );
-		} finally {
-			$_POST    = array();
-			$_REQUEST = array();
-			$locker->get_var( $locker->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
-			$locker->close();
-		}
-	}
-
-	public function test_frozen_subsize_and_replacement_actions_preserve_existing_state(): void {
-		global $wpdb;
-		$members    = $this->group();
-		$before     = wp_get_attachment_metadata( $members['de'] );
-		$normalized = $this->paths->normalize( $this->file );
-		self::assertIsString( $normalized );
-		$lock        = Attachment_Deletion_Protector::lock_name( $wpdb->prefix, $normalized );
-		$replacement = dirname( $this->file ) . '/blocked-replacement.png';
-		$locker      = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-		self::assertSame( 1, (int) $locker->get_var( $locker->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, 0 ) ) );
-		try {
-			$_POST['attachment_id'] = (string) $members['de'];
-			$_POST['_ajax_nonce']    = wp_create_nonce( 'media-form' );
-			$_REQUEST                = $_POST;
-
-			self::assertWPError( $this->edits->prepare_subsize_request() );
-			self::assertSame( $this->file, $this->edits->before_file_update( $replacement, $members['de'] ) );
-			self::assertSame( $before, wp_get_attachment_metadata( $members['de'] ) );
-			self::assertSame( $this->file, get_attached_file( $members['de'] ) );
-		} finally {
-			$_POST    = array();
-			$_REQUEST = array();
-			$locker->get_var( $locker->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
-			$locker->close();
-		}
+	/** @return array<string, array{0: string}> */
+	public static function provide_frozen_lock_cases(): array {
+		return array(
+			'editor_save'             => array( 'editor_save' ),
+			'subsize_and_replacement' => array( 'subsize_and_replacement' ),
+		);
 	}
 
 	public function test_busy_subsize_filter_preserves_the_requested_sizes(): void {
 		$members = $this->group();
-		$sizes   = array(
-			'thumbnail' => array(
-				'width'  => 150,
-				'height' => 150,
-				'crop'   => true,
-			),
-		);
-
-		self::assertSame(
-			$sizes,
-			apply_filters( 'intermediate_image_sizes_advanced', $sizes, array(), $members['de'] )
-		);
+		$sizes   = array( 'thumbnail' => array_combine( array( 'width', 'height', 'crop' ), array( 150, 150, true ) ) );
+		self::assertSame( $sizes, apply_filters( 'intermediate_image_sizes_advanced', $sizes, array(), $members['de'] ) );
 	}
 
 	public function test_real_rotate_crop_restore_and_replace_keep_every_member_on_one_effective_file(): void {
 		require_once ABSPATH . 'wp-admin/includes/image.php';
 		require_once ABSPATH . 'wp-admin/includes/image-edit.php';
-		$members  = $this->group();
-		$metadata = wp_generate_attachment_metadata( $members['de'], $this->file );
-		wp_update_attachment_metadata( $members['de'], $metadata );
+		$members = $this->group();
+		wp_update_attachment_metadata( $members['de'], wp_generate_attachment_metadata( $members['de'], $this->file ) );
 
 		$rotated = $this->run_image_edit( $members['de'], array( array( 'r' => 90 ) ) );
 		self::assertFalse( isset( $rotated->error ) );
@@ -466,170 +241,141 @@ final class Attachment_Edit_Integration_Test extends WP_UnitTestCase {
 		self::assertNotSame( $this->file, $rotated_file );
 		$this->assert_group_file_and_metadata_match( $members );
 
-		$cropped = $this->run_image_edit(
-			$members['en'],
-			array(
-				array(
-					'c' => array(
-						'x' => 0,
-						'y' => 0,
-						'w' => 16,
-						'h' => 16,
-						'r' => 1,
-					),
-				),
-			)
-		);
+		$cropped = $this->run_image_edit( $members['en'], array( array( 'c' => array_combine( array( 'x', 'y', 'w', 'h', 'r' ), array( 0, 0, 16, 16, 1 ) ) ) ) );
 		self::assertFalse( isset( $cropped->error ) );
 		$cropped_file = get_attached_file( $members['de'] );
 		self::assertSame( 16, (int) wp_get_attachment_metadata( $members['de'] )['width'] );
 		$this->assert_group_file_and_metadata_match( $members );
 
-		$this->prepare_editor_request( $members['de'], 'restore' );
-		$restored = wp_restore_image( $members['de'] );
-		self::assertFalse( isset( $restored->error ) );
+		self::assertFalse( isset( $this->run_image_edit( $members['de'] )->error ) );
 		$this->assert_group_file_and_metadata_match( $members );
-		$this->edits->release_core_locks();
 
-		$uploads     = wp_upload_dir();
-		$replacement = trailingslashit( $uploads['path'] ) . wp_unique_filename( $uploads['path'], 'real-replacement.png' );
-		$this->write_png( $replacement );
-		self::assertNotFalse( update_attached_file( $members['fr'] ?? $members['en'], $replacement ) );
-		wp_update_attachment_metadata(
-			$members['en'],
-			wp_generate_attachment_metadata( $members['en'], $replacement )
-		);
-		$this->assert_group_file_and_metadata_match( $members );
-		self::assertSame( $replacement, get_attached_file( $members['de'] ) );
-		$this->edits->release_core_locks();
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Test fixture cleanup.
-		unlink( $replacement );
-		foreach ( array_unique( array( $rotated_file, $cropped_file ) ) as $edited_file ) {
-			if ( $this->file !== $edited_file && is_file( $edited_file ) ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Test fixture cleanup.
-				unlink( $edited_file );
+		$replacement = $this->temp_png( 'real-replacement.png' );
+		try {
+			self::assertNotFalse( update_attached_file( $members['en'], $replacement ) );
+			wp_update_attachment_metadata( $members['en'], wp_generate_attachment_metadata( $members['en'], $replacement ) );
+			$this->assert_group_file_and_metadata_match( $members );
+			self::assertSame( $replacement, get_attached_file( $members['de'] ) );
+			$this->edits->release_core_locks();
+		} finally {
+			wp_delete_file( $replacement );
+			foreach ( array_unique( array( $rotated_file, $cropped_file ) ) as $edited_file ) {
+				if ( $this->file !== $edited_file && is_file( $edited_file ) ) {
+					wp_delete_file( $edited_file );
+				}
 			}
 		}
 	}
 
-	/**
-	 * @return array<string, int>
-	 */
+	/** @return array<string, int> */
 	private function group(): array {
-		global $wpdb;
-		$uploads    = wp_upload_dir();
-		$this->file = trailingslashit( $uploads['path'] ) . wp_unique_filename( $uploads['path'], 'physical-edit.png' );
-		$this->write_png( $this->file );
-		add_filter( 'pwmlang_should_translate_attachment', '__return_false' );
-		try {
-			$de = wp_insert_attachment(
-				array(
-					'post_title'     => 'German',
-					'post_status'    => 'inherit',
-					'post_mime_type' => 'image/png',
-				),
-				$this->file
-			);
-			$en = wp_insert_attachment(
-				array(
-					'post_title'     => 'English',
-					'post_status'    => 'inherit',
-					'post_mime_type' => 'image/png',
-				),
-				$this->file
-			);
-		} finally {
-			remove_filter( 'pwmlang_should_translate_attachment', '__return_false' );
-		}
-		foreach ( array(
-			'de' => $de,
-			'en' => $en,
-		) as $language => $id ) {
+		$this->file = $this->temp_png( 'physical-edit.png' );
+		$members    = $this->with_filter( 'pwmlang_should_translate_attachment', '__return_false', fn(): array => array_combine( array( 'de', 'en' ), array( $this->insert_attachment( 'German', $this->file, 'image/png' ), $this->insert_attachment( 'English', $this->file, 'image/png' ) ) ) );
+		foreach ( $members as $id ) {
 			update_attached_file( $id, $this->file );
-			$wpdb->query(
-				$wpdb->prepare(
-					'UPDATE %i SET language = %s WHERE ID = %d',
-					$wpdb->posts,
-					$language,
-					$id
-				)
-			);
 		}
-		$this->translations->attach( $de, 'de' );
-		$this->translations->attach( $en, 'en', $de );
-
-		return array(
-			'de' => $de,
-			'en' => $en,
-		);
+		$this->link_pair( $members['de'], $members['en'] );
+		return $members;
 	}
 
-	private function assert_path_is_locked( string $file ): void {
-		global $wpdb;
-		$normalized = $this->paths->normalize( $file );
-		self::assertIsString( $normalized );
-		$lock   = Attachment_Deletion_Protector::lock_name( $wpdb->prefix, $normalized );
-		$locker = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-		try {
-			self::assertSame( 0, (int) $locker->get_var( $locker->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, 0 ) ) );
-		} finally {
-			$locker->close();
+	private function insert_attachment( string $title, string $file = '', string $mime = '' ): int {
+		$args = array_combine( array( 'post_title', 'post_status' ), array( $title, 'inherit' ) );
+		if ( '' !== $mime ) {
+			$args['post_mime_type'] = $mime;
 		}
+		return '' !== $file ? wp_insert_attachment( $args, $file ) : wp_insert_attachment( $args );
 	}
 
-	private function assert_path_is_available( string $file ): void {
-		global $wpdb;
-		$normalized = $this->paths->normalize( $file );
-		self::assertIsString( $normalized );
-		$lock   = Attachment_Deletion_Protector::lock_name( $wpdb->prefix, $normalized );
-		$locker = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-		try {
-			self::assertSame( 1, (int) $locker->get_var( $locker->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, 0 ) ) );
-			$locker->get_var( $locker->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
-		} finally {
-			$locker->close();
-		}
+	private function link_pair( int $de_id, int $en_id ): void {
+		$this->set_post_language( $de_id, 'de' );
+		$this->set_post_language( $en_id, 'en' );
+		$this->translations->attach( $de_id, 'de' );
+		$this->translations->attach( $en_id, 'en', $de_id );
 	}
 
-	private function write_png( string $file ): void {
-		$image = imagecreatetruecolor( 32, 32 );
+	private function temp_png( string $name ): string {
+		$uploads = wp_upload_dir();
+		$file    = trailingslashit( $uploads['path'] ) . wp_unique_filename( $uploads['path'], $name );
+		$image   = imagecreatetruecolor( 32, 32 );
 		self::assertNotFalse( $image );
 		imagefilledrectangle( $image, 0, 0, 31, 31, imagecolorallocate( $image, 20, 80, 160 ) );
 		imagepng( $image, $file );
+		return $file;
 	}
 
-	/**
-	 * @param array<int, array<string, mixed>> $history Image editor operations.
-	 */
-	private function run_image_edit( int $attachment_id, array $history ): object {
-		$this->prepare_editor_request( $attachment_id, 'save' );
-		$_REQUEST['history'] = wp_json_encode( $history );
-		$_REQUEST['target']  = 'all';
-		$result              = wp_save_image( $attachment_id );
-		$_POST               = array();
-		$_REQUEST            = array();
-		$this->edits->release_core_locks();
+	private function with_editor_post( array $payload, callable $callback ): mixed {
+		$_POST    = $payload;
+		$_REQUEST = $payload;
+		try {
+			return $callback();
+		} finally {
+			$_POST    = array();
+			$_REQUEST = array();
+		}
+	}
 
+	private function path_lock( string $file, ?callable $while_held = null, int $expected = 1 ): void {
+		global $wpdb;
+
+		$normalized = $this->paths->normalize( $file );
+		self::assertIsString( $normalized );
+		$lock   = Attachment_Deletion_Protector::lock_name( $wpdb->prefix, $normalized );
+		$locker = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		try {
+			self::assertSame( $expected, (int) $locker->get_var( $locker->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, 0 ) ) );
+			if ( 1 === $expected ) {
+				try {
+					if ( null !== $while_held ) {
+						$while_held();
+					}
+				} finally {
+					$locker->get_var( $locker->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+				}
+			}
+		} finally {
+			$locker->close();
+		}
+	}
+
+	private function assert_locked_and_release( string ...$files ): void {
+		foreach ( $files as $file ) {
+			$this->path_lock( $file, null, 0 );
+		}
+		$this->edits->release_core_locks();
+	}
+
+	/** @param array<int, array<string, mixed>>|null $history */
+	private function run_image_edit( int $attachment_id, ?array $history = null ): object {
+		$payload = $this->editor_payload( $attachment_id, null === $history ? 'restore' : 'save' );
+		if ( null !== $history ) {
+			$payload['history'] = wp_json_encode( $history );
+			$payload['target']  = 'all';
+		}
+		$result = $this->with_editor_post(
+			$payload,
+			function () use ( $attachment_id, $history ): object {
+				self::assertTrue( $this->edits->prepare_image_editor_request() );
+				return null === $history ? wp_restore_image( $attachment_id ) : wp_save_image( $attachment_id );
+			}
+		);
+		$this->edits->release_core_locks();
 		return $result;
 	}
 
-	private function prepare_editor_request( int $attachment_id, string $operation ): void {
-		$_POST['action']      = 'image-editor';
-		$_POST['do']          = $operation;
-		$_POST['postid']      = (string) $attachment_id;
-		$_POST['_ajax_nonce'] = wp_create_nonce( 'image_editor-' . $attachment_id );
-		$_REQUEST             = $_POST;
-		self::assertTrue( $this->edits->prepare_image_editor_request() );
+	/** @return array<string, string> */
+	private function editor_payload( int $attachment_id, string $operation ): array {
+		return array_combine( array( 'action', 'do', 'postid', '_ajax_nonce' ), array( 'image-editor', $operation, (string) $attachment_id, wp_create_nonce( 'image_editor-' . $attachment_id ) ) );
 	}
 
-	/**
-	 * @param array<string, int> $members Attachment group.
-	 */
+	/** @return array<string, string> */
+	private function subsize_payload( int $attachment_id ): array {
+		return array_combine( array( 'attachment_id', '_ajax_nonce' ), array( (string) $attachment_id, wp_create_nonce( 'media-form' ) ) );
+	}
+
+	/** @param array<string, int> $members */
 	private function assert_group_file_and_metadata_match( array $members ): void {
-		$files    = array_map( 'get_attached_file', $members );
-		$metadata = array_map( 'wp_get_attachment_metadata', $members );
-		self::assertCount( 1, array_unique( $files ) );
-		self::assertCount( 1, array_unique( array_map( 'serialize', $metadata ) ) );
+		self::assertCount( 1, array_unique( array_map( 'get_attached_file', $members ) ) );
+		self::assertCount( 1, array_unique( array_map( 'serialize', array_map( 'wp_get_attachment_metadata', $members ) ) ) );
 	}
 }
 

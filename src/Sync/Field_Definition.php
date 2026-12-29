@@ -1,9 +1,5 @@
 <?php
-/**
- * Explicit synchronization field definition.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
@@ -11,229 +7,138 @@ namespace PressWOW\MultiLanguage\Sync;
 
 use Closure;
 use DomainException;
+use PressWOW\MultiLanguage\Sync\Adapters\Cache_Invalidating_Adapter;
+use PressWOW\MultiLanguage\Sync\Adapters\Field_Adapter;
+use PressWOW\MultiLanguage\Sync\Adapters\Meta_Adapter;
+use PressWOW\MultiLanguage\Sync\Adapters\Presence_Aware_Adapter;
+use PressWOW\MultiLanguage\Sync\Adapters\Reservable_Adapter;
+use PressWOW\MultiLanguage\Sync\Adapters\Snapshot_Adapter;
 use Throwable;
 
-/**
- * Immutable field metadata and storage behavior.
- */
+/** Immutable field metadata and storage behavior. */
 final class Field_Definition {
 
 	private ?Closure $validator;
-
 	private ?Closure $mapper;
 
-	/**
-	 * Constructor.
-	 *
-	 * @param object        $adapter   Object exposing read(int) and write(int, mixed).
-	 * @param callable|null $validator External-input validator.
-	 * @param callable|null $mapper    Stored-value target-language mapper.
-	 */
-	public function __construct(
-		private string $object_kind,
-		private string $key,
-		private string $label,
-		private object $adapter,
-		private bool $copy_allowed,
-		private bool $link_allowed,
-		?callable $validator = null,
-		?callable $mapper = null,
-		private bool $copy_default = false,
-		private bool $link_default = false
-	) {
-		if ( ! in_array( $this->object_kind, array( 'post', 'term', 'attachment' ), true ) ) {
-			throw new DomainException( 'Synchronization fields require a supported object kind.' );
+	public function __construct( public readonly string $object_kind, public readonly string $key, public readonly string $label, public readonly Field_Adapter $adapter, public readonly bool $copy_allowed, public readonly bool $link_allowed, ?callable $validator = null, ?callable $mapper = null, public readonly bool $copy_default = false, public readonly bool $link_default = false ) {
+		if ( ! in_array( $this->object_kind, array( 'post', 'term', 'attachment' ), true ) || '' === $this->key || 1 !== preg_match( '/^[a-z][a-z0-9_.:-]*$/D', $this->key ) || '' === trim( $this->label ) || ( ! $this->copy_allowed && ! $this->link_allowed ) || ( $this->copy_default && ! $this->copy_allowed ) || ( $this->link_default && ! $this->link_allowed ) ) {
+			throw new DomainException( 'Synchronization field definition metadata or capabilities are invalid.' );
 		}
-		if ( '' === $this->key || 1 !== preg_match( '/^[a-z][a-z0-9_.:-]*$/D', $this->key ) ) {
-			throw new DomainException( 'Synchronization fields require a stable field key.' );
-		}
-		if ( '' === trim( $this->label ) || ! method_exists( $this->adapter, 'read' ) || ! method_exists( $this->adapter, 'write' ) ) {
-			throw new DomainException( 'Synchronization fields require a label and storage adapter.' );
-		}
-		if ( ! $this->copy_allowed && ! $this->link_allowed ) {
-			throw new DomainException( 'Synchronization fields must support copying or linking.' );
-		}
-		if ( ( $this->copy_default && ! $this->copy_allowed ) || ( $this->link_default && ! $this->link_allowed ) ) {
-			throw new DomainException( 'Synchronization field defaults must be allowed.' );
-		}
-
-		$this->validator = null === $validator ? null : Closure::fromCallable( $validator );
-		$this->mapper    = null === $mapper ? null : Closure::fromCallable( $mapper );
+		$this->validator = null === $validator ? null : $validator( ... );
+		$this->mapper    = null === $mapper ? null : $mapper( ... );
 	}
 
 	public function object_kind(): string {
 		return $this->object_kind;
 	}
-
 	public function key(): string {
 		return $this->key;
 	}
-
 	public function label(): string {
 		return $this->label;
 	}
-
 	public function copy_allowed(): bool {
 		return $this->copy_allowed;
 	}
-
 	public function link_allowed(): bool {
 		return $this->link_allowed;
 	}
-
 	public function copy_default(): bool {
 		return $this->copy_default;
 	}
-
 	public function link_default(): bool {
 		return $this->link_default;
 	}
-
+	public function meta_key(): ?string {
+		return $this->adapter instanceof Meta_Adapter ? $this->adapter->meta_key() : null;
+	}
 	public function read( int $object_id ): mixed {
 		return $this->adapter->read( $object_id );
 	}
-
 	public function write( int $object_id, mixed $value ): void {
 		$this->adapter->write( $object_id, $value );
 	}
 
 	public function snapshot_for_restore( int $object_id, mixed $planned_value = null ): mixed {
 		unset( $planned_value );
-
-		return method_exists( $this->adapter, 'snapshot' )
-		? $this->adapter->snapshot( $object_id )
-		: $this->read( $object_id );
+		return $this->adapter instanceof Snapshot_Adapter ? $this->adapter->snapshot( $object_id ) : $this->read( $object_id );
 	}
 
 	public function has_snapshot_reservation(): bool {
-		return method_exists( $this->adapter, 'prepare_snapshot_reservation' )
-		&& method_exists( $this->adapter, 'activate_snapshot_reservation' );
+		return $this->adapter instanceof Reservable_Adapter;
 	}
 
 	/** @return array{snapshot: mixed, keys: array<int, string>} */
 	public function prepare_snapshot_reservation( int $object_id, mixed $planned_value ): array {
-		if ( ! $this->has_snapshot_reservation() ) {
-			throw new DomainException( 'The synchronization field does not support target reservation discovery.' );
-		}
-		$reservation = $this->adapter->prepare_snapshot_reservation( $object_id, $planned_value );
-		if ( ! is_array( $reservation ) || ! is_array( $reservation['keys'] ?? null ) || ! array_key_exists( 'snapshot', $reservation ) ) {
-			throw new DomainException( 'The synchronization field returned an invalid target reservation.' );
-		}
-
+		$reservation = $this->reservable( 'discovery' )->prepare_snapshot_reservation( $object_id, $planned_value );
 		return array(
 			'snapshot' => $reservation['snapshot'],
 			'keys'     => array_values( array_map( 'strval', $reservation['keys'] ) ),
 		);
 	}
 
-	/** @param array<int, string> $reserved_keys Complete target union. */
+	/** @param array<int, string> $reserved_keys */
 	public function activate_snapshot_reservation( int $object_id, array $reserved_keys ): void {
-		if ( ! $this->has_snapshot_reservation() ) {
-			throw new DomainException( 'The synchronization field does not support target reservation activation.' );
-		}
-		$this->adapter->activate_snapshot_reservation( $object_id, $reserved_keys );
+		$this->reservable( 'activation' )->activate_snapshot_reservation( $object_id, $reserved_keys );
 	}
 
 	public function restore_snapshot( int $object_id, mixed $snapshot ): void {
-		if ( method_exists( $this->adapter, 'restore' ) ) {
+		if ( $this->adapter instanceof Snapshot_Adapter ) {
 			$this->adapter->restore( $object_id, $snapshot );
-			return;
+		} else {
+			$this->write( $object_id, $snapshot );
 		}
-		$this->write( $object_id, $snapshot );
 	}
 
 	public function snapshot_matches( int $object_id, mixed $snapshot ): bool {
-		return method_exists( $this->adapter, 'snapshot_matches' )
-		? true === $this->adapter->snapshot_matches( $object_id, $snapshot )
-		: self::values_equal( $this->read( $object_id ), $snapshot );
+		return $this->adapter instanceof Snapshot_Adapter ? $this->adapter->snapshot_matches( $object_id, $snapshot ) : self::values_equal( $this->read( $object_id ), $snapshot );
 	}
 
 	public function release_snapshot( int $object_id, mixed $snapshot ): void {
-		if ( method_exists( $this->adapter, 'release_snapshot' ) ) {
+		if ( $this->adapter instanceof Reservable_Adapter ) {
 			$this->adapter->release_snapshot( $object_id, $snapshot );
 		}
 	}
 
 	public function invalidate_snapshot_cache( int $object_id, mixed $snapshot ): void {
-		if ( method_exists( $this->adapter, 'invalidate_snapshot_cache' ) ) {
+		if ( $this->adapter instanceof Cache_Invalidating_Adapter ) {
 			$this->adapter->invalidate_snapshot_cache( $object_id, $snapshot );
 		}
 	}
 
-	/**
-	 * Compare an expected canonical value with the adapter's stored value.
-	 */
 	public function stored_value_matches( int $object_id, mixed $expected ): bool {
-		if ( method_exists( $this->adapter, 'stored_value_exists' ) && ! $this->adapter->stored_value_exists( $object_id ) ) {
-			return false;
-		}
-
-		return self::values_equal( $this->read( $object_id ), $expected );
+		return ( ! $this->adapter instanceof Presence_Aware_Adapter || $this->adapter->stored_value_exists( $object_id ) ) && self::values_equal( $this->read( $object_id ), $expected );
 	}
 
-	/**
-	 * Compare the canonical source value used in operation identity.
-	 *
-	 * Presence-aware adapters still distinguish an absent target from an
-	 * explicitly stored empty value in stored_value_matches(). Operation
-	 * identity contains only the canonical read value, so currentness must use
-	 * that same representation.
-	 */
 	public function source_value_matches( int $object_id, mixed $expected ): bool {
 		return self::values_equal( $this->read( $object_id ), $expected );
 	}
 
-	/**
-	 * Validate only an external/settings value, never a canonical stored value.
-	 */
 	public function validate_external( mixed $value ): bool {
-		if ( null === $this->validator ) {
-			return true;
-		}
-
 		try {
-			return true === ( $this->validator )( $value );
+			return null === $this->validator || true === ( $this->validator )( $value );
 		} catch ( Throwable ) {
 			return false;
 		}
 	}
 
-	/**
-	 * Map language-dependent IDs while preserving every other stored value.
-	 */
-	public function map_for_target(
-		mixed $value,
-		int $source_id,
-		int $target_id,
-		string $target_language
-	): mixed {
-		if ( null === $this->mapper ) {
-			return $value;
-		}
+	public function map_for_target( mixed $value, int $source_id, int $target_id, string $target_language ): mixed {
+		return null === $this->mapper ? $value : ( $this->mapper )( $value, $source_id, $target_id, $target_language );
+	}
 
-		return ( $this->mapper )( $value, $source_id, $target_id, $target_language );
+	private function reservable( string $action ): Reservable_Adapter {
+		// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Fixed internal action label.
+		return $this->adapter instanceof Reservable_Adapter ? $this->adapter : throw new DomainException( "The synchronization field does not support target reservation {$action}." );
 	}
 
 	private static function values_equal( mixed $first, mixed $second ): bool {
 		if ( $first === $second ) {
 			return true;
 		}
-		if ( is_int( $first ) && is_string( $second ) ) {
-			return (string) $first === $second;
+		if ( ( is_int( $first ) && is_string( $second ) ) || ( is_string( $first ) && is_int( $second ) ) ) {
+			return (string) $first === (string) $second;
 		}
-		if ( is_string( $first ) && is_int( $second ) ) {
-			return $first === (string) $second;
-		}
-		if ( is_array( $first ) && is_array( $second ) && array_keys( $first ) === array_keys( $second ) ) {
-			foreach ( $first as $key => $value ) {
-				if ( ! self::values_equal( $value, $second[ $key ] ) ) {
-					return false;
-				}
-			}
-
-			return true;
-		}
-
-		return false;
+		return is_array( $first ) && is_array( $second ) && array_keys( $first ) === array_keys( $second ) && array_all( $first, static fn( mixed $v, int|string $k ): bool => self::values_equal( $v, $second[ $k ] ) );
 	}
 }

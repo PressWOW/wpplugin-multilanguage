@@ -1,98 +1,64 @@
-/**
- * REST client for editor translation operations.
- */
-
 import apiFetch from '@wordpress/api-fetch';
 import { __ } from '@wordpress/i18n';
 
-const SAFE_ERRORS = {
-	pwmlang_forbidden: __(
-		'You cannot edit every affected object.',
-		'presswow-multilanguage'
-	),
-	pwmlang_translation_exists: __(
-		'The target language already has a translation.',
-		'presswow-multilanguage'
-	),
-	pwmlang_confirmation_required: __(
-		'Confirm the affected translation-group changes.',
-		'presswow-multilanguage'
-	),
-	pwmlang_group_conflict: __(
-		'The translation group changed. Reload and try again.',
-		'presswow-multilanguage'
-	),
-	pwmlang_invalid_language: __(
-		'The requested language is unavailable.',
-		'presswow-multilanguage'
-	),
-	pwmlang_invalid_assignment: __(
-		'The translation could not be assigned.',
-		'presswow-multilanguage'
-	),
-	pwmlang_language_remapping_pending: __(
-		'A language update is still finishing. Try again shortly.',
-		'presswow-multilanguage'
-	),
-	pwmlang_rest_nonce_required: __(
-		'Your session expired. Reload the editor and try again.',
-		'presswow-multilanguage'
-	),
-};
+const BASE = '/pwmlang/v1';
+const SAFE_CODES = new Set(
+	'forbidden translation_exists confirmation_required group_conflict invalid_language invalid_assignment language_remapping_pending'
+		.split( ' ' )
+		.map( ( s ) => `pwmlang_${ s }` )
+);
 
-function normalizeError( error ) {
+export function normalizeError( error ) {
 	const code =
-		'string' === typeof error?.code ? error.code : 'pwmlang_request_failed';
-	const status = Number.isInteger( error?.data?.status )
-		? error.data.status
-		: 0;
-
+		typeof error?.code === 'string' ? error.code : 'pwmlang_request_failed';
+	let message = __(
+		'The translation request failed. Reload and try again.',
+		'presswow-multilanguage'
+	);
+	if ( code === 'pwmlang_rest_nonce_required' ) {
+		message = __(
+			'Your session expired. Reload the editor and try again.',
+			'presswow-multilanguage'
+		);
+	} else if (
+		SAFE_CODES.has( code ) &&
+		typeof error?.message === 'string' &&
+		error.message.trim()
+	) {
+		message = error.message;
+	}
 	return {
 		code,
-		status,
+		status: Number.isInteger( error?.data?.status ) ? error.data.status : 0,
 		effects: Array.isArray( error?.data?.effects )
 			? error.data.effects
 			: [],
 		confirmationToken:
-			'string' === typeof error?.data?.confirmation_token
+			typeof error?.data?.confirmation_token === 'string'
 				? error.data.confirmation_token
 				: '',
-		message:
-			SAFE_ERRORS[ code ] ||
-			__(
-				'The translation request failed. Reload and try again.',
-				'presswow-multilanguage'
-			),
+		message,
 	};
 }
 
-async function request( config, options ) {
+async function req( cfg, path, opts = {} ) {
 	try {
 		return await apiFetch( {
-			...options,
-			headers: { 'X-WP-Nonce': config.nonce },
+			path: BASE + path,
+			...opts,
+			headers: { 'X-WP-Nonce': cfg.nonce },
 		} );
-	} catch ( error ) {
-		if ( 'AbortError' === error?.name ) {
-			throw error;
-		}
-		throw normalizeError( error );
+	} catch ( err ) {
+		throw err?.name === 'AbortError' ? err : normalizeError( err );
 	}
 }
 
-export async function getEditorState( config, signal ) {
-	const common = signal ? { signal } : {};
+export async function getEditorState( cfg, signal ) {
+	const opts = signal ? { signal } : {};
 	const [ languages, translations ] = await Promise.all( [
-		request( config, {
-			path: '/pwmlang/v1/languages?active=true',
-			...common,
-		} ),
-		request( config, {
-			path: `/pwmlang/v1/translations/post/${ config.postId }?context=edit`,
-			...common,
-		} ),
+		req( cfg, '/languages?active=true', opts ),
+		req( cfg, `/translations/post/${ cfg.postId }?context=edit`, opts ),
 	] );
-
 	return {
 		...translations,
 		languages: Array.isArray( languages ) ? languages : [],
@@ -102,37 +68,28 @@ export async function getEditorState( config, signal ) {
 	};
 }
 
-export function createTranslation( config, language ) {
-	return request( config, {
-		path: `/pwmlang/v1/translations/posts/${ config.postId }/create`,
+export const createTranslation = ( cfg, language ) =>
+	req( cfg, `/translations/posts/${ cfg.postId }/create`, {
 		method: 'POST',
 		data: { language },
 	} );
-}
 
-export function changeLanguage( config, language ) {
-	return request( config, {
-		path: `/pwmlang/v1/objects/post/${ config.postId }/language`,
+export const changeLanguage = ( cfg, language ) =>
+	req( cfg, `/objects/post/${ cfg.postId }/language`, {
 		method: 'POST',
 		data: { language },
 	} );
-}
 
-export function unlinkTranslation( config ) {
-	return request( config, {
-		path: `/pwmlang/v1/translations/post/${ config.postId }/link`,
-		method: 'DELETE',
-	} );
-}
+export const unlinkTranslation = ( cfg ) =>
+	req( cfg, `/translations/post/${ cfg.postId }/link`, { method: 'DELETE' } );
 
-export function linkTranslation(
-	config,
+export const linkTranslation = (
+	cfg,
 	targetId,
 	language,
 	confirmationToken = ''
-) {
-	return request( config, {
-		path: `/pwmlang/v1/translations/post/${ config.postId }/link`,
+) =>
+	req( cfg, `/translations/post/${ cfg.postId }/link`, {
 		method: 'POST',
 		data: {
 			target_id: targetId,
@@ -140,14 +97,12 @@ export function linkTranslation(
 			confirmation_token: confirmationToken,
 		},
 	} );
-}
 
-export function searchLinkCandidates( config, search, signal ) {
-	const query = encodeURIComponent( search.slice( 0, 100 ) );
-	return request( config, {
-		path: `/pwmlang/v1/translations/post/${ config.postId }/candidates?search=${ query }`,
-		signal,
-	} );
-}
-
-export { normalizeError };
+export const searchLinkCandidates = ( cfg, search, signal ) =>
+	req(
+		cfg,
+		`/translations/post/${ cfg.postId }/candidates?search=${ encodeURIComponent( search.slice( 0, 100 ) ) }`,
+		{
+			signal,
+		}
+	);

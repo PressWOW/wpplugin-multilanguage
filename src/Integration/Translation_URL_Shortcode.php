@@ -11,26 +11,15 @@ namespace PressWOW\MultiLanguage\Integration;
 
 use PressWOW\MultiLanguage\Contracts\Hookable;
 
-/**
- * Emits a translation URL token for later frontend resolution.
- */
 final class Translation_URL_Shortcode implements Hookable {
 
 	public function register_hooks(): void {
 		add_shortcode( 'translation-url', array( $this, 'render' ) );
 	}
 
-	/**
-	 * Convert shortcode attributes into a normalized translation URL token.
-	 *
-	 * @param array<string|int,mixed>|string $attributes Shortcode attributes.
-	 */
+	/** @param array<string|int, mixed>|string $attributes */
 	public function render( array|string $attributes ): string {
-		$attributes = is_array( $attributes ) ? $attributes : array();
-		$language   = isset( $attributes['lang'] )
-		? (string) $attributes['lang']
-		: (string) ( $attributes[0] ?? '' );
-		$language   = sanitize_key( $language );
+		$language = is_array( $attributes ) ? sanitize_key( (string) ( $attributes['lang'] ?? $attributes[0] ?? '' ) ) : '';
 
 		return '' === $language ? '' : '//translation-url-' . $language;
 	}

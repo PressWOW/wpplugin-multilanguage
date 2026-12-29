@@ -9,32 +9,24 @@ declare( strict_types=1 );
 
 require_once __DIR__ . '/Query_Test_Case.php';
 
-/**
- * Verifies language is exposed and translated on core REST collections.
- */
 final class Rest_Query_Integration_Test extends PWMLANG_Query_Test_Case {
 
-	public function test_editor_parent_collection_uses_the_exact_edited_page_language(): void {
-		global $wp_rest_server;
+	public function set_up(): void {
+		parent::set_up();
+		$this->ensure_rest_server();
+	}
 
+	public function test_editor_parent_collection_uses_the_exact_edited_page_language(): void {
 		$this->set_language_settings( array( 'page' ), array() );
-		$english_child = self::factory()->post->create(
-			array(
-				'post_type'   => 'page',
-				'post_status' => 'publish',
-			)
-		);
-		$this->set_post_language( $english_child, 'en' );
+		$child = $this->seed_post( 'en', 'page' );
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
 
 		$request = new WP_REST_Request( 'GET', '/wp/v2/pages' );
 		$request->set_query_params(
 			array(
 				'language'       => 'all',
-				'parent_exclude' => array( $english_child ),
-				'exclude'        => array( $english_child ),
+				'parent_exclude' => array( $child ),
+				'exclude'        => array( $child ),
 				'per_page'       => 100,
 			)
 		);
@@ -44,201 +36,114 @@ final class Rest_Query_Integration_Test extends PWMLANG_Query_Test_Case {
 		self::assertTrue( $args['_pwmlang_rest_request'] ?? false );
 	}
 
-	public function test_post_collection_exposes_language_and_filters_results(): void {
-		global $wp_rest_server;
-		$en = self::factory()->post->create();
-		$de = self::factory()->post->create();
-		$this->set_post_language( $en, 'en' );
-		$this->set_post_language( $de, 'de' );
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
+	/** @dataProvider rest_collection_cases */
+	public function test_collections_expose_language_and_enforce_filter_and_all_boundaries( string $route, string $language, ?string $role, array $present, array $absent, bool $exact ): void {
+		$en_post = $this->seed_post( 'en' );
+		$de_post = $this->seed_post( 'de' );
+		$en_cat  = $this->seed_term( 'category', 'en' );
+		$de_cat  = $this->seed_term( 'category', 'de' );
+		$en_c    = self::factory()->comment->create( array( 'comment_post_ID' => $en_post ) );
+		$de_c    = self::factory()->comment->create( array( 'comment_post_ID' => $en_post ) );
+		$this->set_comment_language( $en_c, 'en' );
+		$this->set_comment_language( $de_c, 'de' );
+		$seeded = array(
+			'en_post' => $en_post,
+			'de_post' => $de_post,
+			'en_cat'  => $en_cat,
+			'de_cat'  => $de_cat,
+			'en_c'    => $en_c,
+			'de_c'    => $de_c,
+		);
+		if ( null !== $role ) {
+			wp_set_current_user( self::factory()->user->create( array( 'role' => $role ) ) );
+		}
 
-		$request = new WP_REST_Request( 'GET', '/wp/v2/posts' );
-		$request->set_param( 'language', 'de' );
-		$response = rest_do_request( $request );
-
+		$response = $this->rest_json( 'GET', $route, array( 'language' => $language ), null !== $role );
 		self::assertSame( 200, $response->get_status() );
-		self::assertSame( array( $de ), wp_list_pluck( $response->get_data(), 'id' ) );
-		$options = rest_do_request( new WP_REST_Request( 'OPTIONS', '/wp/v2/posts' ) );
-		self::assertArrayHasKey( 'language', $options->get_data()['endpoints'][0]['args'] );
+		$ids = wp_list_pluck( $response->get_data(), 'id' );
+		if ( $exact ) {
+			self::assertSame( array_map( static fn( string $k ): int => $seeded[ $k ], $present ), $ids );
+			return;
+		}
+		foreach ( $present as $key ) {
+			self::assertContains( $seeded[ $key ], $ids );
+		}
+		foreach ( $absent as $key ) {
+			self::assertNotContains( $seeded[ $key ], $ids );
+		}
 	}
 
-	public function test_anonymous_all_cannot_bypass_rest_filtering(): void {
-		global $wp_rest_server;
-		$en = self::factory()->post->create();
-		$de = self::factory()->post->create();
-		$this->set_post_language( $en, 'en' );
-		$this->set_post_language( $de, 'de' );
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
-
-		$request = new WP_REST_Request( 'GET', '/wp/v2/posts' );
-		$request->set_param( 'language', 'all' );
-		$data = rest_do_request( $request )->get_data();
-		self::assertContains( $en, wp_list_pluck( $data, 'id' ) );
-		self::assertNotContains( $de, wp_list_pluck( $data, 'id' ) );
+	/** @return array<string, array{string, string, ?string, array<int, string>, array<int, string>, bool}> */
+	public static function rest_collection_cases(): array {
+		return array(
+			'posts filtered by language'  => array( '/wp/v2/posts', 'de', null, array( 'de_post' ), array(), true ),
+			'anonymous all stays default' => array( '/wp/v2/posts', 'all', null, array( 'en_post' ), array( 'de_post' ), false ),
+			'editor all sees all posts'   => array( '/wp/v2/posts', 'all', 'editor', array( 'en_post', 'de_post' ), array(), false ),
+			'categories filtered'         => array( '/wp/v2/categories', 'de', null, array( 'de_cat' ), array(), true ),
+			'comments filtered'           => array( '/wp/v2/comments', 'de', null, array( 'de_c' ), array(), true ),
+		);
 	}
 
-	public function test_unknown_and_hostile_rest_languages_are_rejected_without_changing_all_semantics(): void {
-		global $wp_rest_server;
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
+	public function test_schema_hostile_rejection_and_staged_alias_handling(): void {
+		self::assertArrayHasKey( 'language', $this->rest_json( 'OPTIONS', '/wp/v2/posts', array(), false )->get_data()['endpoints'][0]['args'] );
+		self::assertArrayNotHasKey( 'language', $this->rest_json( 'OPTIONS', '/wp/v2/pages', array(), false )->get_data()['endpoints'][0]['args'] );
 
 		foreach ( array( 'zz', '../../de', 'de<script>' ) as $language ) {
-			$request = new WP_REST_Request( 'GET', '/wp/v2/posts' );
-			$request->set_param( 'language', $language );
-			$response = rest_do_request( $request );
+			$response = $this->rest_json( 'GET', '/wp/v2/posts', array( 'language' => $language ), false );
 			self::assertSame( 400, $response->get_status(), $language );
 			self::assertSame( 'rest_invalid_param', $response->get_data()['code'] );
 		}
+		self::assertSame( 200, $this->rest_json( 'GET', '/wp/v2/posts', array( 'language' => 'all' ), false )->get_status() );
 
-		$all = new WP_REST_Request( 'GET', '/wp/v2/posts' );
-		$all->set_param( 'language', 'all' );
-		self::assertSame( 200, rest_do_request( $all )->get_status() );
-	}
-
-	public function test_staged_active_alias_is_accepted_while_inactive_language_remains_rejected(): void {
-		global $wpdb, $wp_rest_server;
-
-		$languages = Test_Service_Factory::languages();
-		$post_id   = self::factory()->post->create();
-		$languages->plan_code_change( 'de', 'it', 'rest-query-alias' );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'it' ), array( 'ID' => $post_id ) );
-		clean_post_cache( $post_id );
-
-		$wp_rest_server = null;
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
-
-		$alias = new WP_REST_Request( 'GET', '/wp/v2/posts' );
-		$alias->set_param( 'language', 'it' );
-		$response = rest_do_request( $alias );
+		Test_Service_Factory::languages()->mutations->plan_code_change( 'de', 'it', 'rest-query-alias' );
+		$post_id  = $this->seed_post( 'it' );
+		$response = $this->rest_json( 'GET', '/wp/v2/posts', array( 'language' => 'it' ), false );
 		self::assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
 		self::assertSame( array( $post_id ), wp_list_pluck( $response->get_data(), 'id' ) );
-
-		$inactive = new WP_REST_Request( 'GET', '/wp/v2/posts' );
-		$inactive->set_param( 'language', 'fr' );
-		self::assertSame( 400, rest_do_request( $inactive )->get_status() );
+		self::assertSame( 400, $this->rest_json( 'GET', '/wp/v2/posts', array( 'language' => 'fr' ), false )->get_status() );
 	}
 
 	public function test_inactive_language_requires_one_exact_editable_post_or_term_in_edit_context(): void {
-		global $wp_rest_server;
-
-		$allowed_post = self::factory()->post->create();
-		$denied_post  = self::factory()->post->create();
-		$allowed_term = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$denied_term  = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$this->set_post_language( $allowed_post, 'fr' );
-		$this->set_post_language( $denied_post, 'fr' );
-		$this->set_term_language( $allowed_term, 'fr' );
-		$this->set_term_language( $denied_term, 'fr' );
-		$user_id = self::factory()->user->create( array( 'role' => 'editor' ) );
+		$allowed_post = $this->seed_post( 'fr' );
+		$denied_post  = $this->seed_post( 'fr' );
+		$allowed_term = $this->seed_term( 'category', 'fr' );
+		$denied_term  = $this->seed_term( 'category', 'fr' );
+		$user_id      = self::factory()->user->create( array( 'role' => 'editor' ) );
 		wp_set_current_user( $user_id );
-		$deny_exact = static function ( array $caps, string $cap, int $mapped_user_id, array $args ) use ( $denied_post, $denied_term, $user_id ): array {
-			$object_id = (int) ( $args[0] ?? 0 );
-			if (
-				$user_id === $mapped_user_id
-				&& (
-					( 'edit_post' === $cap && $denied_post === $object_id )
-					|| ( 'edit_term' === $cap && $denied_term === $object_id )
-				)
-			) {
-				return array( 'do_not_allow' );
-			}
 
-			return $caps;
-		};
-		add_filter( 'map_meta_cap', $deny_exact, 10, 4 );
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
-		try {
-			$options         = rest_do_request( new WP_REST_Request( 'OPTIONS', '/wp/v2/categories' ) );
-			$language_schema = $options->get_data()['endpoints'][0]['args']['language'];
-			self::assertArrayNotHasKey( 'enum', $language_schema );
-			self::assertStringNotContainsString( 'fr', wp_json_encode( $language_schema ) );
+		$deny_exact = static fn( array $caps, string $cap, int $uid, array $args ): array => $user_id === $uid && ( ( 'edit_post' === $cap && (int) ( $args[0] ?? 0 ) === $denied_post ) || ( 'edit_term' === $cap && (int) ( $args[0] ?? 0 ) === $denied_term ) )
+			? array( 'do_not_allow' )
+			: $caps;
 
-			foreach (
-				array(
-					array( '/wp/v2/posts', $allowed_post, $denied_post ),
-					array( '/wp/v2/categories', $allowed_term, $denied_term ),
-				) as $case
-			) {
-				$allowed = new WP_REST_Request( 'GET', $case[0] );
-				$allowed->set_query_params(
-					array(
-						'context'  => 'edit',
-						'include'  => array( $case[1] ),
-						'language' => 'fr',
-					)
-				);
-				$allowed_response = rest_do_request( $allowed );
-				self::assertSame( 200, $allowed_response->get_status(), wp_json_encode( $allowed_response->get_data() ) );
-				self::assertSame( array( $case[1] ), wp_list_pluck( $allowed_response->get_data(), 'id' ) );
+		$this->with_filter(
+			'map_meta_cap',
+			$deny_exact,
+			function () use ( $allowed_post, $denied_post, $allowed_term, $denied_term ): void {
+				$schema = $this->rest_json( 'OPTIONS', '/wp/v2/categories', array(), false )->get_data()['endpoints'][0]['args']['language'];
+				self::assertArrayNotHasKey( 'enum', $schema );
+				self::assertStringNotContainsString( 'fr', (string) wp_json_encode( $schema ) );
 
-				$denied = new WP_REST_Request( 'GET', $case[0] );
-				$denied->set_query_params(
-					array(
-						'context'  => 'edit',
-						'include'  => array( $case[2] ),
-						'language' => 'fr',
-					)
-				);
-				self::assertSame( 400, rest_do_request( $denied )->get_status() );
-			}
+				foreach ( array( array( '/wp/v2/posts', $allowed_post, $denied_post ), array( '/wp/v2/categories', $allowed_term, $denied_term ) ) as list( $route, $allowed_id, $denied_id ) ) {
+					$ok = $this->edit_fr( $route, $allowed_id );
+					self::assertSame( 200, $ok->get_status(), wp_json_encode( $ok->get_data() ) );
+					self::assertSame( array( $allowed_id ), wp_list_pluck( $ok->get_data(), 'id' ) );
+					self::assertSame( 400, $this->edit_fr( $route, $denied_id )->get_status() );
+				}
+				self::assertSame( 400, $this->edit_fr( '/wp/v2/categories' )->get_status() );
+			},
+			10,
+			4
+		);
+	}
 
-			$broad = new WP_REST_Request( 'GET', '/wp/v2/categories' );
-			$broad->set_query_params(
-				array(
-					'context'  => 'edit',
-					'language' => 'fr',
-				)
-			);
-			self::assertSame( 400, rest_do_request( $broad )->get_status() );
-		} finally {
-			remove_filter( 'map_meta_cap', $deny_exact, 10 );
+	private function edit_fr( string $route, ?int $id = null ): WP_REST_Response {
+		$params = array(
+			'context'  => 'edit',
+			'language' => 'fr',
+		);
+		if ( null !== $id ) {
+			$params['include'] = array( $id );
 		}
-	}
-
-	public function test_authenticated_editor_can_request_all_but_disabled_types_do_not_expose_language(): void {
-		global $wp_rest_server;
-		$en = self::factory()->post->create();
-		$de = self::factory()->post->create();
-		$this->set_post_language( $en, 'en' );
-		$this->set_post_language( $de, 'de' );
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
-
-		$request = new WP_REST_Request( 'GET', '/wp/v2/posts' );
-		$request->set_param( 'language', 'all' );
-		$ids = wp_list_pluck( rest_do_request( $request )->get_data(), 'id' );
-		self::assertContains( $en, $ids );
-		self::assertContains( $de, $ids );
-
-		$options = rest_do_request( new WP_REST_Request( 'OPTIONS', '/wp/v2/pages' ) );
-		self::assertArrayNotHasKey( 'language', $options->get_data()['endpoints'][0]['args'] );
-	}
-
-	public function test_term_and_comment_rest_collections_translate_language_to_core_queries(): void {
-		global $wp_rest_server;
-		$post    = self::factory()->post->create();
-		$en_term = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$de_term = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$en      = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$de      = self::factory()->comment->create( array( 'comment_post_ID' => $post ) );
-		$this->set_term_language( $en_term, 'en' );
-		$this->set_term_language( $de_term, 'de' );
-		$this->set_comment_language( $en, 'en' );
-		$this->set_comment_language( $de, 'de' );
-		$wp_rest_server = rest_get_server();
-		do_action( 'rest_api_init' );
-
-		$terms = new WP_REST_Request( 'GET', '/wp/v2/categories' );
-		$terms->set_param( 'language', 'de' );
-		self::assertSame( array( $de_term ), wp_list_pluck( rest_do_request( $terms )->get_data(), 'id' ) );
-
-		$comments = new WP_REST_Request( 'GET', '/wp/v2/comments' );
-		$comments->set_param( 'language', 'de' );
-		self::assertSame( array( $de ), wp_list_pluck( rest_do_request( $comments )->get_data(), 'id' ) );
+		return $this->rest_json( 'GET', $route, $params );
 	}
 }

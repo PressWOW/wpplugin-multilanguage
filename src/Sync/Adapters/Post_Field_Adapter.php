@@ -1,9 +1,5 @@
 <?php
-/**
- * Core post-field storage adapter.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
@@ -14,20 +10,17 @@ use RuntimeException;
 use WP_Error;
 use WP_Post;
 
-/**
- * Reads and writes an allowlisted native post field.
- */
-final class Post_Field_Adapter {
+/** Reads and writes an allowlisted native post or attachment field. */
+final class Post_Field_Adapter implements Cache_Invalidating_Adapter {
 
-	/**
-	 * Stable key to WordPress post field.
-	 *
-	 * @var array<string, string>
-	 */
+	/** @var array<string, string> */
 	private const FIELDS = array(
 		'title'          => 'post_title',
 		'content'        => 'post_content',
 		'excerpt'        => 'post_excerpt',
+		'caption'        => 'post_excerpt',
+		'description'    => 'post_content',
+		'mime_type'      => 'post_mime_type',
 		'author'         => 'post_author',
 		'status'         => 'post_status',
 		'comment_status' => 'comment_status',
@@ -48,38 +41,30 @@ final class Post_Field_Adapter {
 		if ( ! $post instanceof WP_Post ) {
 			throw new RuntimeException( 'The synchronized post no longer exists.' );
 		}
+		return 'publication_date' !== $this->field ? $post->{self::FIELDS[ $this->field ]} : array(
+			'post_date'     => $post->post_date,
+			'post_date_gmt' => $post->post_date_gmt,
+		);
+	}
 
-		if ( 'publication_date' === $this->field ) {
-			return array(
-				'post_date'     => $post->post_date,
-				'post_date_gmt' => $post->post_date_gmt,
-			);
+	/** @return array<string, mixed> */
+	public function column_values( mixed $value ): array {
+		if ( 'publication_date' !== $this->field ) {
+			return array( self::FIELDS[ $this->field ] => $value );
 		}
-
-		$property = self::FIELDS[ $this->field ];
-
-		return $post->{$property};
+		return ! is_array( $value ) || ! isset( $value['post_date'], $value['post_date_gmt'] ) ? throw new RuntimeException( 'The stored publication date is invalid.' ) : array(
+			'post_date'     => (string) $value['post_date'],
+			'post_date_gmt' => (string) $value['post_date_gmt'],
+		);
 	}
 
 	public function write( int $object_id, mixed $value ): void {
-		if ( 'publication_date' === $this->field ) {
-			if ( ! is_array( $value ) || ! isset( $value['post_date'], $value['post_date_gmt'] ) ) {
-				throw new RuntimeException( 'The stored publication date is invalid.' );
-			}
-			$data = array(
-				'ID'            => $object_id,
-				'post_date'     => (string) $value['post_date'],
-				'post_date_gmt' => (string) $value['post_date_gmt'],
-			);
-		} else {
-			$data = array(
-				'ID'                         => $object_id,
-				self::FIELDS[ $this->field ] => $value,
-			);
-		}
+		self::write_batch( $object_id, $this->column_values( $value ) );
+	}
 
-		$result = wp_update_post( wp_slash( $data ), true );
-		if ( $result instanceof WP_Error ) {
+	/** @param array<string, mixed> $columns */
+	public static function write_batch( int $object_id, array $columns ): void {
+		if ( array() !== $columns && wp_update_post( wp_slash( array( 'ID' => $object_id ) + $columns ), true ) instanceof WP_Error ) {
 			throw new RuntimeException( 'The synchronized post field could not be written.' );
 		}
 	}

@@ -2,163 +2,94 @@
  * Gutenberg save coordination tests.
  */
 
-let mockEditor;
-let mockActions;
-let mockCoreSelectors;
-let mockListeners;
-
-jest.mock(
-	'@wordpress/api-fetch',
-	() => ( { __esModule: true, default: jest.fn() } ),
-	{ virtual: true }
-);
-
-jest.mock(
-	'@wordpress/data',
-	() => ( {
-		select: ( store ) =>
-			'core' === store ? mockCoreSelectors : mockEditor,
-		dispatch: () => mockActions,
-		subscribe: ( listener ) => {
-			mockListeners.add( listener );
-			return () => mockListeners.delete( listener );
-		},
-	} ),
-	{ virtual: true }
-);
-
-jest.mock(
-	'@wordpress/i18n',
-	() => ( { __: ( text ) => text } ),
-	{ virtual: true }
-);
-
 import apiFetch from '@wordpress/api-fetch';
-import { saveCurrentPost } from '../../src/js/editor/save';
+import { saveCurrentPost as save } from '../../src/js/editor/save';
+import { deferred } from './helpers/wp-mocks';
 
-describe( 'saveCurrentPost', () => {
-	let saving;
-	let dirty;
-	let failed;
-	let currentPost;
+const SAVE_ERR = 'pwmlang_editor_save_failed';
+let mock;
+let mockSave;
+let st;
 
-	beforeEach( () => {
-		saving = false;
-		dirty = false;
-		failed = false;
-		currentPost = { id: 12, type: 'post', status: 'draft' };
-		mockListeners = new Set();
-		mockEditor = {
-			isSavingPost: () => saving,
-			isEditedPostDirty: () => dirty,
-			didPostSaveRequestFail: () => failed,
-			getCurrentPost: () => currentPost,
-		};
-		mockActions = { savePost: jest.fn() };
-		mockCoreSelectors = {
-			getEntityConfig: jest.fn().mockReturnValue( {
-				baseURL: '/wp/v2/posts',
-			} ),
-		};
-		apiFetch.mockReset();
+jest.mock( '@wordpress/api-fetch', () => require( './helpers/wp-mocks' ).af() );
+jest.mock( '@wordpress/i18n', () => require( './helpers/wp-mocks' ).i18n() );
+jest.mock( '@wordpress/data', () => ( {
+	select: ( s ) => ( 'core' === s ? mock.core : mock.editor ),
+	dispatch: () => ( { savePost: mockSave } ),
+	subscribe: ( fn ) => {
+		mock.listeners.add( fn );
+		return () => mock.listeners.delete( fn );
+	},
+} ) );
+
+const set = ( o ) => Object.assign( st, o );
+const expectErr = ( p, code ) => expect( p ).rejects.toMatchObject( { code } );
+const settleInFlight = ( failed = false ) => {
+	st.saving = true;
+	const p = save();
+	set( { failed, saving: false } );
+	mock.listeners.forEach( ( fn ) => fn() );
+	return p;
+};
+
+beforeEach( () => {
+	mockSave = jest.fn();
+	const post = { id: 12, type: 'post', status: 'draft' };
+	st = { saving: false, dirty: false, failed: false, post };
+	mock = {
+		listeners: new Set(),
+		core: { getEntityConfig: () => ( { baseURL: '/wp/v2/posts' } ) },
+		editor: {
+			isSavingPost: () => st.saving,
+			isEditedPostDirty: () => st.dirty,
+			didPostSaveRequestFail: () => st.failed,
+			getCurrentPost: () => st.post,
+		},
+	};
+	apiFetch.mockReset();
+} );
+
+test( 'awaits an in-flight save and rejects if it fails', async () => {
+	await expect( settleInFlight() ).resolves.toBeUndefined();
+	expect( mockSave ).not.toHaveBeenCalled();
+	await expectErr( settleInFlight( true ), SAVE_ERR );
+} );
+
+test( 'rejects failed triggered save and re-saves when dirtied mid-save', async () => {
+	st.dirty = true;
+	mockSave.mockImplementationOnce( async () =>
+		set( { failed: true, dirty: false } )
+	);
+	await expectErr( save(), SAVE_ERR );
+	set( { failed: false, dirty: true } );
+	const first = deferred();
+	mockSave
+		.mockImplementationOnce( () => {
+			st.saving = true;
+			return first.promise;
+		} )
+		.mockImplementationOnce( async () => set( { dirty: false } ) );
+	const pending = save();
+	set( { dirty: true, saving: false } );
+	first.resolve();
+	await expect( pending ).resolves.toBeUndefined();
+	expect( mockSave ).toHaveBeenCalledTimes( 3 );
+} );
+
+test( 'promotes clean auto-draft via REST, ignores clean drafts, and handles failures', async () => {
+	await expect( save() ).resolves.toBeUndefined();
+	expect( apiFetch ).not.toHaveBeenCalled();
+	st.post.status = 'auto-draft';
+	const draft = { status: 'draft', title: '' };
+	apiFetch.mockResolvedValueOnce( { ...st.post, ...draft } );
+	await expect( save() ).resolves.toEqual( { promoted: true } );
+	expect( apiFetch ).toHaveBeenCalledWith( {
+		path: '/wp/v2/posts/12',
+		method: 'POST',
+		data: draft,
 	} );
-
-	const publish = () =>
-		[ ...mockListeners ].forEach( ( listener ) => listener() );
-
-	test( 'awaits an already-running save without starting an overlapping save', async () => {
-		saving = true;
-		const result = saveCurrentPost();
-		saving = false;
-		publish();
-		await expect( result ).resolves.toBeUndefined();
-		expect( mockActions.savePost ).not.toHaveBeenCalled();
-	} );
-
-	test( 'rejects when an already-running save finishes with failure', async () => {
-		saving = true;
-		const result = saveCurrentPost();
-		failed = true;
-		saving = false;
-		publish();
-		await expect( result ).rejects.toMatchObject( {
-			code: 'pwmlang_editor_save_failed',
-		} );
-		expect( mockActions.savePost ).not.toHaveBeenCalled();
-	} );
-
-	test( 'rejects when a save started by the translation workflow fails', async () => {
-		dirty = true;
-		mockActions.savePost.mockImplementation( async () => {
-			failed = true;
-			dirty = false;
-		} );
-
-		await expect( saveCurrentPost() ).rejects.toMatchObject( {
-			code: 'pwmlang_editor_save_failed',
-		} );
-		expect( mockActions.savePost ).toHaveBeenCalledTimes( 1 );
-	} );
-
-	test( 'promotes a clean auto-draft through its canonical REST boundary', async () => {
-		currentPost.status = 'auto-draft';
-		apiFetch.mockResolvedValue( {
-			...currentPost,
-			status: 'draft',
-			title: '',
-		} );
-
-		await expect( saveCurrentPost() ).resolves.toEqual( {
-			promoted: true,
-		} );
-		expect( apiFetch ).toHaveBeenCalledWith( {
-			path: '/wp/v2/posts/12',
-			method: 'POST',
-			data: { status: 'draft', title: '' },
-		} );
-		expect( mockActions.savePost ).not.toHaveBeenCalled();
-	} );
-
-	test( 'rejects honestly when clean auto-draft promotion fails', async () => {
-		currentPost.status = 'auto-draft';
-		apiFetch.mockRejectedValue( new Error( 'Promotion failed.' ) );
-
-		await expect( saveCurrentPost() ).rejects.toMatchObject( {
-			code: 'pwmlang_editor_save_failed',
-		} );
-		expect( mockActions.savePost ).not.toHaveBeenCalled();
-	} );
-
-	test( 'leaves an ordinary clean draft unchanged', async () => {
-		await expect( saveCurrentPost() ).resolves.toBeUndefined();
-		expect( apiFetch ).not.toHaveBeenCalled();
-		expect( mockActions.savePost ).not.toHaveBeenCalled();
-	} );
-
-	test( 'saves again when edits become dirty during the first save', async () => {
-		dirty = true;
-		let finishFirst;
-		mockActions.savePost
-			.mockImplementationOnce(
-				() =>
-					new Promise( ( resolve ) => {
-						finishFirst = () => {
-							saving = false;
-							resolve();
-						};
-						saving = true;
-					} )
-			)
-			.mockImplementationOnce( async () => {
-				saving = true;
-				dirty = false;
-				saving = false;
-			} );
-
-		const result = saveCurrentPost();
-		dirty = true;
-		finishFirst();
-		await expect( result ).resolves.toBeUndefined();
-		expect( mockActions.savePost ).toHaveBeenCalledTimes( 2 );
-	} );
+	apiFetch.mockRejectedValueOnce( new Error( 'fail' ) );
+	await expectErr( save(), SAVE_ERR );
+	mock.editor = null;
+	await expectErr( save(), 'pwmlang_editor_unavailable' );
 } );

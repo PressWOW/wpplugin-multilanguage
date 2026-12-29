@@ -1,332 +1,263 @@
 import { __ } from '@wordpress/i18n';
 
-/**
- * Make wide multilingual list tables keyboard-scrollable and named.
- *
- * @param {Document|HTMLElement} root DOM root.
- */
+const $ = ( r, s ) => r.querySelector( s );
+const $$ = ( r, s ) => [ ...r.querySelectorAll( s ) ];
+const CTRLS = 'input, textarea, select, button';
+const esc = ( v ) =>
+	globalThis.CSS?.escape?.( v ) ?? v.replace( /[^a-zA-Z0-9_-]/g, '' );
+const isLang = ( l ) => /^[a-z]{2}$/.test( l );
+const mkEl = ( doc, tag, props ) =>
+	Object.assign( doc.createElement( tag ), props );
+
+const setHidden = ( el, hide ) => {
+	el.hidden = hide;
+	$$( el, CTRLS ).forEach(
+		( i ) =>
+			( i.disabled = hide || i.dataset.pwmlangOriginallyDisabled === '1' )
+	);
+};
+
+const postLang = ( id, root ) =>
+	$( root, `#inline_${ id } .pwmlang_post_language` )?.textContent?.trim() ||
+	[ ...( $( root, `#post-${ id }` )?.classList || [] ) ]
+		.find( ( n ) => n.startsWith( 'pwmlang-language-' ) )
+		?.slice( 17 ) ||
+	'';
+
+const markTax = ( cfg, root ) => {
+	const mark = ( el, tax ) => {
+		if ( ! el ) {
+			return;
+		}
+		el.dataset.pwmlangLinkedTaxonomy = tax;
+		$$( el, CTRLS ).forEach(
+			( i ) =>
+				( i.dataset.pwmlangOriginallyDisabled ??= i.disabled
+					? '1'
+					: '0' )
+		);
+	};
+	( cfg.linkedTaxonomies || [] ).forEach( ( tax ) => {
+		const s = esc( tax );
+		$$( root, `.inline-edit-categories ul.${ s }-checklist` ).forEach(
+			( el ) => mark( el, tax )
+		);
+		$$( root, `textarea[data-wp-taxonomy="${ s }"]` ).forEach( ( i ) =>
+			mark( i.closest( '.inline-edit-tags-wrap' ), tax )
+		);
+	} );
+};
+
+const applyScope = ( ed, cfg, lang, msg ) => {
+	if ( ! ed ) {
+		return;
+	}
+	markTax( cfg, ed );
+	$$( ed, '[data-pwmlang-inline-edit-status]' ).forEach( ( n ) =>
+		n.remove()
+	);
+	const ctrls = $$( ed, '[data-pwmlang-linked-taxonomy]' );
+	ctrls.forEach( ( ctrl ) => {
+		setHidden( ctrl, ! lang );
+		if ( lang ) {
+			$$( ctrl, '[data-pwmlang-language]' ).forEach( ( item ) =>
+				setHidden( item, item.dataset.pwmlangLanguage !== lang )
+			);
+		}
+	} );
+	if ( ! lang && ctrls.length ) {
+		const p = mkEl( ed.ownerDocument, 'p', {
+			className: 'notice notice-warning pwmlang-inline-edit-status',
+			textContent: msg,
+		} );
+		p.dataset.pwmlangInlineEditStatus = '1';
+		p.setAttribute( 'role', 'status' );
+		ctrls[ 0 ].before( p );
+	}
+};
+
+const unknownMsg = ( cfg ) =>
+	cfg.unknownLanguageMessage ||
+	__(
+		'Taxonomy changes are unavailable because the post language could not be determined.',
+		'presswow-multilanguage'
+	);
+
 export function initListTables( root = document ) {
-	root.querySelectorAll( '.wp-list-table' ).forEach( ( table ) => {
+	$$( root, '.wp-list-table' ).forEach( ( table ) => {
 		if (
-			! table.querySelector( '[class*="column-pwmlang_"]' ) ||
+			! $( table, '[class*="column-pwmlang_"]' ) ||
 			table.parentElement?.classList.contains( 'pwmlang-list-table-wrap' )
 		) {
 			return;
 		}
-		const wrapper = table.ownerDocument.createElement( 'div' );
-		wrapper.className = 'pwmlang-list-table-wrap';
-		wrapper.tabIndex = 0;
-		wrapper.setAttribute(
+		const wrap = mkEl( table.ownerDocument, 'div', {
+			className: 'pwmlang-list-table-wrap',
+			tabIndex: 0,
+		} );
+		wrap.setAttribute(
 			'aria-label',
 			__(
 				'Scrollable multilingual content list',
 				'presswow-multilanguage'
 			)
 		);
-		table.before( wrapper );
-		wrapper.append( table );
+		table.before( wrap );
+		wrap.append( table );
 	} );
 }
 
-function validLanguage( language ) {
-	return /^[a-z]{2}$/.test( language );
-}
-
-function taxonomySelector( taxonomy ) {
-	if (
-		typeof globalThis.CSS !== 'undefined' &&
-		typeof globalThis.CSS.escape === 'function'
-	) {
-		return globalThis.CSS.escape( taxonomy );
-	}
-
-	return taxonomy.replace( /[^a-zA-Z0-9_-]/g, '' );
-}
-
-function rememberDisabledState( control ) {
-	control
-		.querySelectorAll( 'input, textarea, select, button' )
-		.forEach( ( input ) => {
-			if ( input.dataset.pwmlangOriginallyDisabled === undefined ) {
-				input.dataset.pwmlangOriginallyDisabled = input.disabled
-					? '1'
-					: '0';
-			}
-		} );
-}
-
-function markLinkedTaxonomyControls( config, root ) {
-	( config.linkedTaxonomies || [] ).forEach( ( taxonomy ) => {
-		const escaped = taxonomySelector( taxonomy );
-		root.querySelectorAll(
-			`.inline-edit-categories ul.${ escaped }-checklist`
-		).forEach( ( control ) => {
-			control.dataset.pwmlangLinkedTaxonomy = taxonomy;
-			rememberDisabledState( control );
-		} );
-		root.querySelectorAll(
-			`textarea[data-wp-taxonomy="${ escaped }"]`
-		).forEach( ( input ) => {
-			const control = input.closest( '.inline-edit-tags-wrap' );
-			if ( control ) {
-				control.dataset.pwmlangLinkedTaxonomy = taxonomy;
-				rememberDisabledState( control );
-			}
-		} );
-	} );
-}
-
-function restoreInputState( control ) {
-	control
-		.querySelectorAll( 'input, textarea, select, button' )
-		.forEach( ( input ) => {
-			input.disabled = input.dataset.pwmlangOriginallyDisabled === '1';
-		} );
-}
-
-function removeStatus( editor ) {
-	editor
-		.querySelectorAll( '[data-pwmlang-inline-edit-status]' )
-		.forEach( ( status ) => status.remove() );
-}
-
-function showUnavailable( editor, message ) {
-	removeStatus( editor );
-	const controls = editor.querySelectorAll(
-		'[data-pwmlang-linked-taxonomy]'
+export function scopeQuickEditTaxonomies( postId, cfg, root = document ) {
+	const l = postLang( postId, root );
+	applyScope(
+		$( root, `#edit-${ postId }` ),
+		cfg,
+		isLang( l ) ? l : '',
+		unknownMsg( cfg )
 	);
-	controls.forEach( ( control ) => {
-		control.hidden = true;
-		control
-			.querySelectorAll( 'input, textarea, select, button' )
-			.forEach( ( input ) => {
-				input.disabled = true;
-			} );
+}
+
+export function scopeBulkEditTaxonomies( cfg, root = document ) {
+	const langs = $$(
+		root,
+		'#the-list .check-column input[type="checkbox"]:checked'
+	).map( ( i ) => postLang( i.value, root ) );
+	const ok = langs.length > 0 && langs.every( isLang );
+	const mixed =
+		cfg.mixedLanguageMessage ||
+		__(
+			'Taxonomy changes are unavailable when selected posts use different languages.',
+			'presswow-multilanguage'
+		);
+	applyScope(
+		$( root, '#bulk-edit' ),
+		cfg,
+		ok && new Set( langs ).size === 1 ? langs[ 0 ] : '',
+		ok ? mixed : unknownMsg( cfg )
+	);
+}
+
+export function filterQuickEditParentOptions( postId, root = document ) {
+	const l = postLang( postId, root );
+	const sel = l && $( root, `#edit-${ postId } select[name="post_parent"]` );
+	if ( ! sel ) {
+		return;
+	}
+	[ ...sel.options ].forEach( ( o ) => {
+		if (
+			! [ '0', '-1' ].includes( o.value ) &&
+			o.dataset.pwmlangLanguage !== l
+		) {
+			o.remove();
+		}
 	} );
-	if ( ! controls.length ) {
-		return;
-	}
-	const status = editor.ownerDocument.createElement( 'p' );
-	status.className = 'notice notice-warning pwmlang-inline-edit-status';
-	status.dataset.pwmlangInlineEditStatus = '1';
-	status.setAttribute( 'role', 'status' );
-	status.textContent = message;
-	controls[ 0 ].before( status );
-}
-
-function showLanguage( editor, language ) {
-	removeStatus( editor );
-	editor
-		.querySelectorAll( '[data-pwmlang-linked-taxonomy]' )
-		.forEach( ( control ) => {
-			control.hidden = false;
-			restoreInputState( control );
-			control
-				.querySelectorAll( '[data-pwmlang-language]' )
-				.forEach( ( item ) => {
-					const visible = item.dataset.pwmlangLanguage === language;
-					item.hidden = ! visible;
-					item.querySelectorAll(
-						'input, textarea, select, button'
-					).forEach( ( input ) => {
-						input.disabled =
-							! visible ||
-							input.dataset.pwmlangOriginallyDisabled === '1';
-					} );
-				} );
-		} );
-}
-
-function postLanguage( postId, root ) {
-	return (
-		root.querySelector( `#inline_${ postId } .pwmlang_post_language` )
-			?.textContent || ''
-	).trim();
-}
-
-export function scopeQuickEditTaxonomies( postId, config, root = document ) {
-	const editor = root.querySelector( `#edit-${ postId }` );
-	if ( ! editor ) {
-		return;
-	}
-	markLinkedTaxonomyControls( config, editor );
-	const language = postLanguage( postId, root );
-	if ( ! validLanguage( language ) ) {
-		showUnavailable( editor, config.unknownLanguageMessage );
-		return;
-	}
-	showLanguage( editor, language );
-}
-
-export function scopeBulkEditTaxonomies( config, root = document ) {
-	const editor = root.querySelector( '#bulk-edit' );
-	if ( ! editor ) {
-		return;
-	}
-	markLinkedTaxonomyControls( config, editor );
-	const ids = Array.from(
-		root.querySelectorAll(
-			'#the-list .check-column input[type="checkbox"]:checked'
-		)
-	).map( ( input ) => input.value );
-	const languages = ids.map( ( id ) => postLanguage( id, root ) );
-	if (
-		! languages.length ||
-		languages.some( ( language ) => ! validLanguage( language ) )
-	) {
-		showUnavailable( editor, config.unknownLanguageMessage );
-		return;
-	}
-	const shared = new Set( languages );
-	if ( shared.size !== 1 ) {
-		showUnavailable( editor, config.mixedLanguageMessage );
-		return;
-	}
-	showLanguage( editor, languages[ 0 ] );
 }
 
 export function initNativeInlineEditTaxonomies(
-	config,
+	cfg,
 	root = document,
-	browserWindow = window
+	win = window
 ) {
-	const inlineEdit = browserWindow.inlineEditPost;
-	if ( ! inlineEdit || inlineEdit.pwmlangTaxonomiesInitialized ) {
+	const ie = win.inlineEditPost;
+	if ( ! ie || ie.pwmlangTaxonomiesInitialized ) {
 		return;
 	}
-	markLinkedTaxonomyControls( config, root );
-	const originalEdit = inlineEdit.edit;
-	const originalBulk = inlineEdit.setBulk;
-	inlineEdit.edit = function ( item ) {
-		const postId =
-			typeof item === 'object'
-				? inlineEdit.getId?.( item )
-				: String( item );
-		const result = originalEdit.apply( this, arguments );
-		scopeQuickEditTaxonomies( postId, config, root );
-		return result;
+	markTax( cfg, root );
+	const hook = ( key, after ) => {
+		const orig = ie[ key ];
+		ie[ key ] = function ( item ) {
+			const res = orig.apply( this, arguments );
+			after( item );
+			return res;
+		};
 	};
-	inlineEdit.setBulk = function () {
-		const result = originalBulk.apply( this, arguments );
-		scopeBulkEditTaxonomies( config, root );
-		return result;
-	};
-	root.addEventListener( 'click', ( event ) => {
-		if ( event.target.closest?.( '#bulk-edit .ntdelbutton' ) ) {
-			scopeBulkEditTaxonomies( config, root );
+	hook( 'edit', ( item ) => {
+		const id =
+			typeof item === 'object' ? ie.getId?.( item ) : String( item );
+		scopeQuickEditTaxonomies( id, cfg, root );
+		filterQuickEditParentOptions( id, root );
+	} );
+	hook( 'setBulk', () => scopeBulkEditTaxonomies( cfg, root ) );
+	root.addEventListener( 'click', ( e ) => {
+		if ( e.target.closest?.( '#bulk-edit .ntdelbutton' ) ) {
+			scopeBulkEditTaxonomies( cfg, root );
 		}
 	} );
-	inlineEdit.pwmlangTaxonomiesInitialized = true;
+	ie.pwmlangTaxonomiesInitialized = true;
 }
 
-/**
- * Remove parent candidates outside the clicked page's stored language.
- *
- * @param {number}               postId Edited post ID.
- * @param {Document|HTMLElement} root   DOM root.
- */
-export function filterQuickEditParentOptions( postId, root = document ) {
-	const row = root.querySelector( `#post-${ postId }` );
-	const editor = root.querySelector( `#edit-${ postId }` );
-	const languageClass = [ ...( row?.classList || [] ) ].find( ( name ) =>
-		name.startsWith( 'pwmlang-language-' )
-	);
-	const language = languageClass?.slice( 'pwmlang-language-'.length );
-	const parent = editor?.querySelector( 'select[name="post_parent"]' );
-	if ( ! language || ! parent ) {
+const appendId = ( body, id ) => {
+	if ( typeof body === 'string' ) {
+		return /(?:^|&)action=find_posts(?:&|$)/.test( body ) &&
+			! /(?:^|&)pwmlang_attachment_id=/.test( body )
+			? `${ body }&pwmlang_attachment_id=${ encodeURIComponent( id ) }`
+			: body;
+	}
+	if (
+		( body instanceof URLSearchParams || body instanceof FormData ) &&
+		body.get( 'action' ) === 'find_posts' &&
+		! body.has( 'pwmlang_attachment_id' )
+	) {
+		body.append( 'pwmlang_attachment_id', String( id ) );
+	}
+	return body;
+};
+
+export function initAttachmentParentSearch( root = document, win = window ) {
+	const Xhr = win?.XMLHttpRequest;
+	if ( typeof Xhr?.prototype?.send !== 'function' ) {
 		return;
 	}
-	[ ...parent.options ].forEach( ( option ) => {
-		if ( [ '0', '-1' ].includes( option.value ) ) {
-			return;
-		}
-		if ( option.dataset.pwmlangLanguage !== language ) {
-			option.remove();
-		}
-	} );
-}
-
-/**
- * Add the attachment selected by core's native media-list action to find-posts.
- *
- * WordPress stores the ID in #affected but does not include it in the AJAX
- * request, so the server otherwise cannot derive the attachment language.
- *
- * @param {Document|HTMLElement}            root   DOM root.
- * @param {(...args: unknown[]) => unknown} jquery WordPress's jQuery instance.
- */
-export function initAttachmentParentSearch(
-	root = document,
-	jquery = window.jQuery
-) {
-	if ( typeof jquery?.ajaxPrefilter !== 'function' ) {
-		return;
+	if ( ! Xhr.prototype.pwmlangSendPatched ) {
+		const send = Xhr.prototype.send;
+		Xhr.prototype.send = function ( body ) {
+			const el = $( Xhr.prototype.pwmlangRoot || root, '#affected' );
+			const id = Number.parseInt( el?.value ?? '', 10 );
+			return send.call(
+				this,
+				el?.name === 'media[]' && id > 0 ? appendId( body, id ) : body
+			);
+		};
+		Xhr.prototype.pwmlangSendPatched = true;
 	}
-	jquery.ajaxPrefilter( ( options, originalOptions ) => {
-		if ( originalOptions?.data?.action !== 'find_posts' ) {
-			return;
-		}
-		const affected = root.querySelector( '#affected' );
-		const attachmentId = Number.parseInt( affected?.value ?? '', 10 );
-		if ( affected?.name !== 'media[]' || attachmentId < 1 ) {
-			return;
-		}
-
-		const parameter = `pwmlang_attachment_id=${ encodeURIComponent(
-			attachmentId
-		) }`;
-		if ( typeof options.data === 'string' ) {
-			options.data += `${ options.data ? '&' : '' }${ parameter }`;
-		} else if ( options.data && typeof options.data === 'object' ) {
-			options.data.pwmlang_attachment_id = attachmentId;
-		}
-	} );
+	Xhr.prototype.pwmlangRoot = root;
 }
 
-/**
- * Scope WordPress's cloned Quick Edit parent dropdown to the clicked row.
- *
- * @param {Document|HTMLElement} root DOM root.
- */
 export function initQuickEditParentFilter( root = document ) {
-	const list = root.querySelector( '#the-list' );
-	if ( ! list || 'true' === list.dataset.pwmlangParentFilter ) {
+	const list = $( root, '#the-list' );
+	if ( ! list || list.dataset.pwmlangParentFilter ) {
 		return;
 	}
 	list.dataset.pwmlangParentFilter = 'true';
-	list.addEventListener( 'click', ( event ) => {
-		const trigger = event.target.closest?.( '.editinline' );
-		const row = trigger?.closest( 'tr[id^="post-"]' );
-		const postId = Number.parseInt( row?.id.slice( 5 ) || '', 10 );
-		if ( Number.isInteger( postId ) && 0 < postId ) {
-			queueMicrotask( () =>
-				filterQuickEditParentOptions( postId, root )
-			);
+	list.addEventListener( 'click', ( e ) => {
+		const row = e.target
+			.closest?.( '.editinline' )
+			?.closest( 'tr[id^="post-"]' );
+		const id = Number.parseInt( row?.id.slice( 5 ) || '', 10 );
+		if ( id > 0 ) {
+			queueMicrotask( () => filterQuickEditParentOptions( id, root ) );
 		}
 	} );
 }
 
-export function initAdminList( root = document, browserWindow = window ) {
+export function initAdminList( root = document, win = window ) {
 	initListTables( root );
-	initQuickEditParentFilter( root );
-	initAttachmentParentSearch( root, browserWindow.jQuery );
-	if ( browserWindow.pwmlangAdminList ) {
-		initNativeInlineEditTaxonomies(
-			browserWindow.pwmlangAdminList,
-			root,
-			browserWindow
-		);
+	if ( win.pwmlangAdminList ) {
+		initNativeInlineEditTaxonomies( win.pwmlangAdminList, root, win );
+	}
+	if ( ! win.inlineEditPost?.pwmlangTaxonomiesInitialized ) {
+		initQuickEditParentFilter( root );
+	}
+	if ( $( root, '#affected' ) ) {
+		initAttachmentParentSearch( root, win );
 	}
 }
 
-function initialize() {
-	initAdminList( document, window );
-}
-
 if ( typeof document !== 'undefined' && typeof window !== 'undefined' ) {
+	const start = () => initAdminList( document, window );
 	if ( document.readyState === 'loading' ) {
-		document.addEventListener( 'DOMContentLoaded', initialize );
+		document.addEventListener( 'DOMContentLoaded', start );
 	} else {
-		initialize();
+		start();
 	}
 }

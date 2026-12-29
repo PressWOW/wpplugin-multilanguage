@@ -1,9 +1,5 @@
 <?php
-/**
- * Post insertion language lifecycle.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
@@ -13,7 +9,6 @@ use DomainException;
 use PressWOW\MultiLanguage\Content\Reference\Reference_Candidate;
 use PressWOW\MultiLanguage\Content\Reference\Reference_Failure_Mode;
 use PressWOW\MultiLanguage\Content\Reference\Reference_Kind;
-use PressWOW\MultiLanguage\Content\Reference\Reference_Outcome;
 use PressWOW\MultiLanguage\Content\Reference\Reference_Resolution_Policy;
 use PressWOW\MultiLanguage\Context\Scoped_Context;
 use PressWOW\MultiLanguage\Contracts\Hookable;
@@ -27,61 +22,21 @@ use RuntimeException;
 use WP_Post;
 use wpdb;
 
-/**
- * Writes core post language columns after insertion without classic UI.
- */
 final class Post_Language_Lifecycle implements Hookable {
 
-	private Language_Mutation_Barrier $barrier;
-
 	private bool $barrier_active = false;
-
-	/**
-	 * Nested explicit write scopes in call order.
-	 *
-	 * @var array<int, array{id: string, language: string, claimed: bool, post_id: int}>
-	 */
-	private array $write_scopes = array();
-
-	/**
-	 * Re-entrant wp_insert_post_data invocations between the first and last priority.
-	 *
-	 * @var array<int, array{scope_id: string|null}>
-	 */
-	private array $data_frames = array();
-
-	/**
-	 * Completed data invocations awaiting their matching core transition.
-	 *
-	 * @var array<int, array{scope_id: string|null}>
-	 */
-	private array $pending_transitions = array();
-
-	/**
-	 * Completed attachment data invocations awaiting add_attachment.
-	 *
-	 * @var array<int, array{scope_id: string|null}>
-	 */
-	private array $pending_attachments = array();
-
+	/** @var array<string, string> */
+	private array $scope_languages = array();
+	/** @var array<string, bool> */
+	private array $scope_claimed = array();
+	/** @var array<string, int> */
+	private array $scope_posts = array();
+	/** @var array<string, array<int, string|null>> */
+	private array $queues = array();
 	private Reference_Resolution_Policy $references;
 
-	public function __construct(
-		private Content_Mode_Registry $types,
-		private Language_Catalog $languages,
-		private Language_Availability $availability,
-		private wpdb $wpdb,
-		Language_Mutation_Barrier $barrier,
-		private ?Post_Language_Reader $post_languages = null,
-		private ?Scoped_Context $context = null,
-		private ?Post_Translations $translations = null,
-		?Reference_Resolution_Policy $references = null
-	) {
-		$this->barrier    = $barrier;
-		$this->references = $references ?? new Reference_Resolution_Policy(
-			array( $this->availability, 'canonical_code' ),
-			array( $this->availability, 'is_registered_storage_readable' )
-		);
+	public function __construct( private Content_Mode_Registry $types, private Language_Catalog $languages, private Language_Availability $availability, private wpdb $wpdb, private Language_Mutation_Barrier $barrier, private ?Post_Language_Reader $post_languages = null, private ?Scoped_Context $context = null, private ?Post_Translations $translations = null, ?Reference_Resolution_Policy $references = null ) {
+		$this->references = $references ?? new Reference_Resolution_Policy( array( $this->availability, 'canonical_code' ), array( $this->availability, 'is_registered_storage_readable' ) );
 	}
 
 	public function register_hooks(): void {
@@ -95,481 +50,212 @@ final class Post_Language_Lifecycle implements Hookable {
 	}
 
 	/**
-	 * Run one core insert/update with an explicit direct language.
-	 *
 	 * @template T
 	 * @param callable(): T $operation Core post operation.
 	 * @return T
 	 */
 	public function with_language( string $language, callable $operation ): mixed {
-		if ( ! $this->barrier_active ) {
-			return $this->barrier->run(
-				function () use ( $language, $operation ): mixed {
-					$this->barrier_active = true;
-					try {
-						return $this->with_language( $language, $operation );
-					} finally {
-						$this->barrier_active = false;
+		return $this->in_barrier(
+			function () use ( $language, $operation ): mixed {
+				if ( ! $this->is_writable_language( $language ) ) {
+					throw new DomainException( 'The requested post language is unavailable.' );
+				}
+				$scope_id                           = wp_generate_uuid4();
+				$this->scope_languages[ $scope_id ] = $language;
+				$this->scope_claimed[ $scope_id ]   = false;
+				$this->scope_posts[ $scope_id ]     = 0;
+				try {
+					$result = $operation();
+					$post   = is_int( $result ) && 0 < $result && 0 === ( $this->scope_posts[ $scope_id ] ?? -1 ) ? get_post( $result ) : null;
+					if ( $post instanceof WP_Post && $this->is_primary_linked_post( $post ) ) {
+						$this->apply_scope( $scope_id, $post->ID );
+					}
+					return $result;
+				} finally {
+					unset( $this->scope_languages[ $scope_id ], $this->scope_claimed[ $scope_id ], $this->scope_posts[ $scope_id ] );
+					foreach ( $this->queues as $name => $frames ) {
+						$this->queues[ $name ] = array_values( array_filter( $frames, static fn( ?string $id ): bool => $scope_id !== $id ) );
 					}
 				}
-			);
-		}
-		$record = null;
-		if ( 1 === preg_match( '/^[a-z]{2}$/D', $language ) ) {
-			$record = $this->languages->get( $language );
-		}
-		if ( null === $record || ! $this->availability->accepts_content_writes( $language ) ) {
-			throw new DomainException( 'The requested post language is unavailable.' );
-		}
-
-		$scope_id             = wp_generate_uuid4();
-		$this->write_scopes[] = array(
-			'id'       => $scope_id,
-			'language' => $language,
-			'claimed'  => false,
-			'post_id'  => 0,
+			}
 		);
-
-		try {
-			$result = $operation();
-			$scope  = $this->find_scope( $scope_id );
-			if (
-				is_int( $result )
-				&& 0 < $result
-				&& null !== $scope
-				&& 0 === $scope['post_id']
-			) {
-				$post = get_post( $result );
-				if (
-					$post instanceof WP_Post
-					&& false === wp_is_post_revision( $result )
-					&& false === wp_is_post_autosave( $result )
-					&& $this->types->is_linked_post_type( $post->post_type )
-				) {
-					$this->set_scope_post_id( $scope_id, $result );
-					$this->write_language( $result, $language );
-				}
-			}
-		} finally {
-			$this->remove_scope( $scope_id );
-		}
-
-		return $result;
 	}
 
-	/** Claim the earliest data frame for the innermost unclaimed explicit scope. */
-	public function begin_post_data(
-		mixed $data,
-		mixed $_postarr = array(),
-		mixed $_unsanitized_postarr = array(),
-		mixed $_update = false
-	): mixed {
+	public function begin_post_data( mixed $data, mixed $_postarr = array(), mixed $_unsanitized_postarr = array(), mixed $_update = false ): mixed {
 		unset( $_postarr, $_unsanitized_postarr, $_update );
-
-		$scope_id = null;
-		for ( $index = count( $this->write_scopes ) - 1; 0 <= $index; --$index ) {
-			if ( ! $this->write_scopes[ $index ]['claimed'] ) {
-				$this->write_scopes[ $index ]['claimed'] = true;
-				$scope_id                                = $this->write_scopes[ $index ]['id'];
-				break;
-			}
+		$scope_id = array_find_key( array_reverse( $this->scope_claimed, true ), static fn( bool $claimed ): bool => ! $claimed );
+		if ( null !== $scope_id ) {
+			$this->scope_claimed[ $scope_id ] = true;
 		}
-		$this->data_frames[] = array( 'scope_id' => $scope_id );
-
+		$this->queues['data'][] = $scope_id;
 		return $data;
 	}
 
-	/** Close the matching re-entrant data frame without changing public post data. */
-	public function finish_post_data(
-		mixed $data,
-		mixed $postarr = array(),
-		mixed $_unsanitized_postarr = array(),
-		mixed $_update = false
-	): mixed {
+	public function finish_post_data( mixed $data, mixed $postarr = array(), mixed $_unsanitized_postarr = array(), mixed $_update = false ): mixed {
 		unset( $_unsanitized_postarr, $_update );
-
-		$frame = array_pop( $this->data_frames );
-		if ( is_array( $data ) && is_array( $postarr ) ) {
-			$scope    = is_array( $frame ) && is_string( $frame['scope_id'] ) ? $this->find_scope( $frame['scope_id'] ) : null;
-			$language = null === $scope ? null : $scope['language'];
-			$data     = $this->enforce_post_parent( $data, $postarr, $language );
-		}
-		if ( is_array( $frame ) ) {
-			$this->pending_transitions[] = $frame;
-		}
-
-		return $data;
+		return $this->finish_data( $data, $postarr, false, false );
 	}
 
-	/** Close an attachment data frame for the matching add_attachment action. */
-	public function finish_attachment_data(
-		mixed $data,
-		mixed $postarr = array(),
-		mixed $_unsanitized_postarr = array(),
-		mixed $_update = false
-	): mixed {
+	public function finish_attachment_data( mixed $data, mixed $postarr = array(), mixed $_unsanitized_postarr = array(), mixed $_update = false ): mixed {
 		unset( $_unsanitized_postarr );
-
-		$frame = array_pop( $this->data_frames );
-		if ( is_array( $data ) && is_array( $postarr ) ) {
-			$scope    = is_array( $frame ) && is_string( $frame['scope_id'] ) ? $this->find_scope( $frame['scope_id'] ) : null;
-			$language = null === $scope ? null : $scope['language'];
-			$data     = $this->enforce_attachment_parent( $data, $postarr, $language );
-		}
-		if ( ! $_update && is_array( $frame ) ) {
-			$this->pending_attachments[] = $frame;
-		}
-
-		return $data;
+		return $this->finish_data( $data, $postarr, true, (bool) $_update );
 	}
 
-	/**
-	 * Persist the scoped language before save_post and wp_after_insert_post run.
-	 */
 	public function assign_during_transition( mixed $new_status, mixed $old_status = '', mixed $post = null ): void {
 		unset( $new_status, $old_status );
-
-		$frame                     = array_pop( $this->pending_transitions );
-		$scope_id                  = is_array( $frame ) ? $frame['scope_id'] : null;
-		$scope                     = is_string( $scope_id ) ? $this->find_scope( $scope_id ) : null;
-		$this->pending_transitions = array_values(
-			array_filter(
-				$this->pending_transitions,
-				static fn( array $pending ): bool => null !== $pending['scope_id']
-			)
-		);
-		if (
-			null === $scope
-			|| ! $post instanceof WP_Post
-			|| ! $this->types->is_linked_post_type( $post->post_type )
-			|| false !== wp_is_post_revision( $post->ID )
-			|| false !== wp_is_post_autosave( $post->ID )
-		) {
-			return;
+		$scope_id = $this->pop_scope( 'transitions' );
+		if ( null !== $scope_id && $post instanceof WP_Post && $this->is_primary_linked_post( $post ) ) {
+			$this->apply_scope( $scope_id, $post->ID );
 		}
-
-		$this->set_scope_post_id( $scope['id'], $post->ID );
-		$this->write_language( $post->ID, $scope['language'] );
 	}
 
-	/**
-	 * Assign a new attachment before attachment translation fan-out runs.
-	 *
-	 * WordPress returns from the attachment branch of wp_insert_post() after
-	 * add_attachment, before the generic wp_after_insert_post action.
-	 */
 	public function assign_attachment_after_insert( mixed $attachment_id ): void {
-		if ( ! is_numeric( $attachment_id ) ) {
-			return;
-		}
-		$attachment_id = (int) $attachment_id;
-		$post          = get_post( $attachment_id );
+		$post = is_numeric( $attachment_id ) ? get_post( (int) $attachment_id ) : null;
 		if ( ! $post instanceof WP_Post || 'attachment' !== $post->post_type ) {
 			return;
 		}
-
-		$frame                     = array_pop( $this->pending_attachments );
-		$scope_id                  = is_array( $frame ) ? $frame['scope_id'] : null;
-		$scope                     = is_string( $scope_id ) ? $this->find_scope( $scope_id ) : null;
-		$this->pending_attachments = array_values(
-			array_filter(
-				$this->pending_attachments,
-				static fn( array $pending ): bool => null !== $pending['scope_id']
-			)
-		);
-		if ( null !== $scope && $this->types->is_linked_post_type( 'attachment' ) ) {
-			$this->set_scope_post_id( $scope['id'], $attachment_id );
-			$this->write_language( $attachment_id, $scope['language'] );
-			return;
+		$scope_id = $this->pop_scope( 'attachments' );
+		if ( null !== $scope_id && $this->types->is_linked_post_type( 'attachment' ) ) {
+			$this->apply_scope( $scope_id, $post->ID );
+		} else {
+			$this->assign_new_post_language( $post->ID, $post );
 		}
-
-		$this->assign_new_post_language( $attachment_id, $post );
 	}
 
-	/**
-	 * Assign default/context language or inherit revision/autosave parent language.
-	 */
 	public function assign_after_insert( mixed $post_id, mixed $post = null, mixed $update = false, mixed $post_before = null ): void {
 		unset( $post_before );
 		if ( ! is_numeric( $post_id ) || ! $post instanceof WP_Post ) {
 			return;
 		}
-		$post_id = (int) $post_id;
-		$wpdb    = $this->wpdb;
-
-		$parent_id = wp_is_post_revision( $post_id );
-		if ( false === $parent_id ) {
-			$parent_id = wp_is_post_autosave( $post_id );
-		}
-
+		$post_id   = (int) $post_id;
+		$revision  = wp_is_post_revision( $post_id );
+		$parent_id = false !== $revision ? $revision : wp_is_post_autosave( $post_id );
 		if ( false !== $parent_id ) {
-			$language = $wpdb->get_var(
-				$wpdb->prepare( 'SELECT language FROM %i WHERE ID = %d', $wpdb->posts, $parent_id )
-			);
-			if ( is_string( $language ) && 1 === preg_match( '/^[a-z]{2}$/D', $language ) ) {
-				$this->write_if_null( $post_id, $language );
+			$parent_type = get_post_type( $parent_id );
+			$language    = is_string( $parent_type ) && $this->types->is_linked_post_type( $parent_type ) ? ( $this->post_languages ?? new Post_Language_Reader( $this->wpdb ) )->language( $parent_id ) : '';
+			if ( '' !== $language ) {
+				$this->write_language( $post_id, $language, true );
 			}
-			return;
+		} elseif ( ! $update ) {
+			$this->assign_new_post_language( $post_id, $post );
 		}
-
-		if ( $update ) {
-			return;
-		}
-
-		$this->assign_new_post_language( $post_id, $post );
 	}
 
-	/**
-	 * Remove a hierarchical post parent that cannot belong to the post's target-language tree.
-	 *
-	 * @param array<string, mixed> $data              Prepared post data.
-	 * @param array<string, mixed> $postarr           Sanitized post input.
-	 * @param string|null          $explicit_language Explicit lifecycle scope, when present.
-	 * @return array<string, mixed>
-	 */
-	private function enforce_post_parent( array $data, array $postarr, ?string $explicit_language = null ): array {
-		if ( null === $this->post_languages || null === $this->context ) {
-			return $data;
+	private function finish_data( mixed $data, mixed $postarr, bool $attachment, bool $update ): mixed {
+		$has_frame = isset( $this->queues['data'] ) && array() !== $this->queues['data'];
+		$scope_id  = $has_frame ? array_pop( $this->queues['data'] ) : null;
+		if ( is_array( $data ) && is_array( $postarr ) ) {
+			$data = $this->enforce_parent( $data, $postarr, null !== $scope_id ? ( $this->scope_languages[ $scope_id ] ?? null ) : null, $attachment );
 		}
-		$post_type = (string) ( $data['post_type'] ?? '' );
-		$parent_id = absint( $data['post_parent'] ?? 0 );
-		if (
-			0 === $parent_id
-			|| ! $this->types->is_linked_post_type( $post_type )
-			|| ! is_post_type_hierarchical( $post_type )
-		) {
-			return $data;
+		if ( $has_frame && ( ! $attachment || ! $update ) ) {
+			$this->queues[ $attachment ? 'attachments' : 'transitions' ][] = $scope_id;
 		}
-
-		$parent = get_post( $parent_id );
-		if ( ! $parent instanceof WP_Post || $post_type !== $parent->post_type ) {
-			$data['post_parent'] = 0;
-
-			return $data;
-		}
-
-		$resolution = $this->references->resolve(
-			Reference_Kind::POST_PARENT,
-			$this->target_parent_language( $postarr, $explicit_language ),
-			new Reference_Candidate(
-				$parent_id,
-				$this->post_languages->language( $parent_id ),
-				'trash' !== $parent->post_status
-			),
-			null,
-			Reference_Failure_Mode::CLEAR
-		);
-		if ( Reference_Outcome::CLEARED === $resolution->outcome() ) {
-			$data['post_parent'] = 0;
-		}
-
 		return $data;
 	}
 
 	/**
-	 * Map a requested attachment parent to the attachment language or clear it.
-	 *
-	 * @param array<string, mixed> $data              Prepared attachment data.
-	 * @param array<string, mixed> $postarr           Sanitized attachment input.
-	 * @param string|null          $explicit_language Explicit lifecycle scope, when present.
+	 * @param array<string, mixed> $data    Prepared post data.
+	 * @param array<string, mixed> $postarr Sanitized post input.
 	 * @return array<string, mixed>
 	 */
-	private function enforce_attachment_parent( array $data, array $postarr, ?string $explicit_language = null ): array {
-		if ( null === $this->post_languages || null === $this->context || null === $this->translations ) {
-			return $data;
-		}
+	private function enforce_parent( array $data, array $postarr, ?string $explicit_language, bool $attachment ): array {
 		$parent_id = absint( $data['post_parent'] ?? 0 );
-		if ( 0 === $parent_id || ! $this->types->is_linked_post_type( 'attachment' ) ) {
+		$post_type = $attachment ? 'attachment' : (string) ( $data['post_type'] ?? '' );
+		if ( 0 === $parent_id || null === $this->post_languages || null === $this->context || ( $attachment && null === $this->translations ) || ! $this->types->is_linked_post_type( $post_type ) || ( ! $attachment && ! is_post_type_hierarchical( $post_type ) ) ) {
 			return $data;
 		}
-
 		$parent = get_post( $parent_id );
-		if ( ! $parent instanceof WP_Post ) {
+		if ( ! $parent instanceof WP_Post || ( ! $attachment && $post_type !== $parent->post_type ) ) {
 			$data['post_parent'] = 0;
-
 			return $data;
 		}
 
-		$language = $this->target_parent_language( $postarr, $explicit_language );
-		$mapped   = null;
-		if ( $this->types->is_linked_post_type( $parent->post_type ) ) {
-			$mapped = $this->translations->get_translation( $parent_id, $language );
-		}
-		$mapped_post         = null === $mapped ? null : get_post( $mapped );
-		$resolution          = $this->references->resolve(
-			Reference_Kind::ATTACHMENT_PARENT,
-			$language,
-			new Reference_Candidate( $parent_id, $this->post_languages->language( $parent_id ), 'trash' !== $parent->post_status ),
-			$mapped_post instanceof WP_Post && $parent->post_type === $mapped_post->post_type
-			? new Reference_Candidate( $mapped, $this->post_languages->language( $mapped ), 'trash' !== $mapped_post->post_status )
-			: null,
-			Reference_Failure_Mode::CLEAR
-		);
-		$data['post_parent'] = in_array( $resolution->outcome(), array( Reference_Outcome::ACCEPTED, Reference_Outcome::MAPPED ), true )
-		? $resolution->object_id()
-		: 0;
+		$post_id  = absint( $postarr['ID'] ?? 0 );
+		$current  = $this->context->current();
+		$language = match ( true ) {
+			is_string( $explicit_language ) && '' !== $explicit_language => $explicit_language,
+			0 < $post_id                                                 => $this->post_languages->language( $post_id ),
+			! $current->all_languages && is_string( $current->code )     => $current->code,
+			default                                                      => $this->languages->default()->code ?? '',
+		};
+		$mapped_id   = $attachment && '' !== $language && null !== $this->translations && $this->types->is_linked_post_type( $parent->post_type ) ? $this->translations->get_translation( $parent_id, $language ) : null;
+		$mapped_post = null !== $mapped_id ? get_post( $mapped_id ) : null;
+		$mapped      = $mapped_post instanceof WP_Post && $parent->post_type === $mapped_post->post_type
+		? new Reference_Candidate( $mapped_post->ID, $this->post_languages->language( $mapped_post->ID ), 'trash' !== $mapped_post->post_status )
+		: null;
 
+		$data['post_parent'] = $this->references->resolve( $attachment ? Reference_Kind::ATTACHMENT_PARENT : Reference_Kind::POST_PARENT, $language, new Reference_Candidate( $parent_id, $this->post_languages->language( $parent_id ), 'trash' !== $parent->post_status ), $mapped, Reference_Failure_Mode::CLEAR )->object_id;
 		return $data;
 	}
 
-	/** @param array<string, mixed> $postarr Sanitized post input. */
-	private function target_parent_language( array $postarr, ?string $explicit_language ): string {
-		if ( is_string( $explicit_language ) && '' !== $explicit_language ) {
-			return $explicit_language;
-		}
-		$post_id = absint( $postarr['ID'] ?? 0 );
-		if ( 0 < $post_id && null !== $this->post_languages ) {
-			return $this->post_languages->language( $post_id );
-		}
-		if ( null !== $this->context ) {
-			$current = $this->context->current();
-			if ( ! $current->all_languages && is_string( $current->code ) ) {
-				return $current->code;
-			}
-		}
-		$default = $this->languages->default();
-
-		return null === $default ? '' : $default->code;
-	}
-
-	/** Assign the filtered default language to one new linked object. */
 	private function assign_new_post_language( int $post_id, WP_Post $post ): void {
-		if ( ! $this->types->is_linked_post_type( $post->post_type ) ) {
-			return;
-		}
-
 		$default = $this->languages->default();
-		if ( null === $default ) {
+		if ( null === $default || ! $this->types->is_linked_post_type( $post->post_type ) ) {
 			return;
 		}
-
-		/**
-		 * Filters the language assigned to a newly inserted post.
-		 *
-		 * @param string  $language Default candidate language.
-		 * @param int     $post_id  New post ID.
-		 * @param WP_Post $post     New post object.
-		 */
 		$language = (string) apply_filters( 'pwmlang_new_post_language', $default->code, $post_id, $post );
-		$record   = 1 === preg_match( '/^[a-z]{2}$/D', $language ) ? $this->languages->get( $language ) : null;
-		if ( null === $record || ! $this->availability->accepts_content_writes( $language ) ) {
-			$language = $default->code;
-		}
-
-		$this->write_if_null( $post_id, $language );
+		$this->write_language( $post_id, $this->is_writable_language( $language ) ? $language : $default->code, true );
 	}
 
-	private function write_if_null( int $post_id, string $language ): void {
-		if ( ! $this->barrier_active ) {
-			$this->barrier->run(
-				function () use ( $post_id, $language ): void {
-					if ( $this->availability->accepts_content_writes( $language ) ) {
-						$this->barrier_active = true;
-						try {
-							$this->write_if_null( $post_id, $language );
-						} finally {
-							$this->barrier_active = false;
-						}
-					}
-				}
-			);
-			return;
-		}
-
-		$wpdb  = $this->wpdb;
-		$query = $wpdb->prepare(
-			'UPDATE %i SET language = %s WHERE ID = %d AND language IS NULL',
-			$wpdb->posts,
-			$language,
-			$post_id
-		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		$wpdb->query( $query );
-		clean_post_cache( $post_id );
-	}
-
-	/**
-	 * Write an explicit language and fail the scoped operation if persistence fails.
-	 */
-	private function write_language( int $post_id, string $language ): void {
-		if ( ! $this->barrier_active ) {
-			$this->barrier->run(
-				function () use ( $post_id, $language ): void {
-					if ( ! $this->availability->accepts_content_writes( $language ) ) {
+	private function write_language( int $post_id, string $language, bool $only_if_null = false ): void {
+		$this->in_barrier(
+			function () use ( $post_id, $language, $only_if_null ): void {
+				if ( ! $this->availability->accepts_content_writes( $language ) ) {
+					if ( ! $only_if_null ) {
 						throw new RuntimeException( 'The post language became unavailable.' );
 					}
-					$this->barrier_active = true;
-					try {
-						$this->write_language( $post_id, $language );
-					} finally {
-						$this->barrier_active = false;
-					}
+					return;
 				}
-			);
-			return;
-		}
-
-		$wpdb  = $this->wpdb;
-		$query = $wpdb->prepare(
-			'UPDATE %i SET language = %s WHERE ID = %d',
-			$wpdb->posts,
-			$language,
-			$post_id
+				$wpdb   = $this->wpdb;
+				$result = $only_if_null
+					? $wpdb->query( $wpdb->prepare( 'UPDATE %i SET language = %s WHERE ID = %d AND language IS NULL', $wpdb->posts, $language, $post_id ) )
+					: $wpdb->query( $wpdb->prepare( 'UPDATE %i SET language = %s WHERE ID = %d', $wpdb->posts, $language, $post_id ) );
+				if ( false === $result && ! $only_if_null ) {
+					throw new RuntimeException( 'The post language could not be persisted.' );
+				}
+				clean_post_cache( $post_id );
+			}
 		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		$result = $wpdb->query( $query );
-		if ( false === $result ) {
-			throw new RuntimeException( 'The post language could not be persisted.' );
-		}
-		clean_post_cache( $post_id );
 	}
 
 	/**
-	 * @return array{id: string, language: string, claimed: bool, post_id: int}|null
+	 * @template T
+	 * @param callable(): T $operation Barrier-guarded operation.
+	 * @return T
 	 */
-	private function find_scope( string $scope_id ): ?array {
-		foreach ( $this->write_scopes as $scope ) {
-			if ( $scope_id === $scope['id'] ) {
-				return $scope;
-			}
+	private function in_barrier( callable $operation ): mixed {
+		if ( $this->barrier_active ) {
+			return $operation();
 		}
-
-		return null;
+		return $this->barrier->run(
+			function () use ( $operation ): mixed {
+				$this->barrier_active = true;
+				try {
+					return $operation();
+				} finally {
+					$this->barrier_active = false;
+				}
+			}
+		);
 	}
 
-	private function set_scope_post_id( string $scope_id, int $post_id ): void {
-		foreach ( $this->write_scopes as $index => $scope ) {
-			if ( $scope_id === $scope['id'] ) {
-				$this->write_scopes[ $index ]['post_id'] = $post_id;
-				return;
-			}
-		}
+	private function apply_scope( string $scope_id, int $post_id ): void {
+		$this->scope_posts[ $scope_id ] = $post_id;
+		$this->write_language( $post_id, $this->scope_languages[ $scope_id ] );
 	}
 
-	private function remove_scope( string $scope_id ): void {
-		$this->write_scopes        = array_values(
-			array_filter(
-				$this->write_scopes,
-				static fn( array $scope ): bool => $scope_id !== $scope['id']
-			)
-		);
-		$this->data_frames         = array_values(
-			array_filter(
-				$this->data_frames,
-				static fn( array $frame ): bool => $scope_id !== $frame['scope_id']
-			)
-		);
-		$this->pending_transitions = array_values(
-			array_filter(
-				$this->pending_transitions,
-				static fn( array $frame ): bool => $scope_id !== $frame['scope_id']
-			)
-		);
-		$this->pending_attachments = array_values(
-			array_filter(
-				$this->pending_attachments,
-				static fn( array $frame ): bool => $scope_id !== $frame['scope_id']
-			)
-		);
+	private function pop_scope( string $queue ): ?string {
+		$frames                 = $this->queues[ $queue ] ?? array();
+		$scope_id               = array_pop( $frames );
+		$this->queues[ $queue ] = array_values( array_filter( $frames, static fn( ?string $id ): bool => null !== $id ) );
+		return null !== $scope_id && isset( $this->scope_languages[ $scope_id ] ) ? $scope_id : null;
+	}
+
+	private function is_writable_language( string $language ): bool {
+		return 1 === preg_match( '/^[a-z]{2}$/D', $language ) && null !== $this->languages->get( $language ) && $this->availability->accepts_content_writes( $language );
+	}
+
+	private function is_primary_linked_post( WP_Post $post ): bool {
+		return false === wp_is_post_revision( $post->ID ) && false === wp_is_post_autosave( $post->ID ) && $this->types->is_linked_post_type( $post->post_type );
 	}
 }

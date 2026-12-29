@@ -1,20 +1,15 @@
-/**
- * Persist Gutenberg edits before server-side copy/group mutations.
- */
-
 import apiFetch from '@wordpress/api-fetch';
 import { dispatch, select, subscribe } from '@wordpress/data';
 import { __ } from '@wordpress/i18n';
 
-const failure = () => ( {
+const saveErr = () => ( {
 	code: 'pwmlang_editor_save_failed',
 	message: __(
 		'Save the current post before changing its translations.',
 		'presswow-multilanguage'
 	),
 } );
-
-const unavailable = () => ( {
+const unavailErr = () => ( {
 	code: 'pwmlang_editor_unavailable',
 	message: __(
 		'The editor could not save this post. Reload and try again.',
@@ -22,117 +17,77 @@ const unavailable = () => ( {
 	),
 } );
 
-function saveFailed( editor ) {
-	return (
-		'function' === typeof editor.didPostSaveRequestFail &&
-		editor.didPostSaveRequestFail()
-	);
-}
+const waitForSave = ( editor ) =>
+	editor.isSavingPost?.()
+		? new Promise( ( resolve ) => {
+				let off = () => {};
+				const check = () => {
+					if ( ! editor.isSavingPost() ) {
+						off();
+						resolve();
+					}
+				};
+				off = subscribe( check );
+				check();
+			} )
+		: Promise.resolve();
 
-function waitForCurrentSave( editor ) {
-	if (
-		'function' !== typeof editor.isSavingPost ||
-		! editor.isSavingPost()
-	) {
-		return Promise.resolve();
-	}
-
-	return new Promise( ( resolve ) => {
-		let unsubscribe = () => {};
-		const check = () => {
-			if ( ! editor.isSavingPost() ) {
-				unsubscribe();
-				resolve();
-			}
-		};
-		unsubscribe = subscribe( check );
-		check();
-	} );
-}
-
-async function saveCleanAutoDraft( editor ) {
-	const post =
-		'function' === typeof editor.getCurrentPost
-			? editor.getCurrentPost()
-			: null;
-	if ( 'auto-draft' !== post?.status ) {
+async function promoteAutoDraft( editor ) {
+	const post = editor.getCurrentPost?.();
+	if ( post?.status !== 'auto-draft' ) {
 		return undefined;
 	}
-
-	const core = select( 'core' );
-	const entity = core?.getEntityConfig?.( 'postType', post.type );
-	if (
-		! post.id ||
-		'string' !== typeof post.type ||
-		'string' !== typeof entity?.baseURL
-	) {
-		throw unavailable();
+	const baseURL = select( 'core' )?.getEntityConfig?.(
+		'postType',
+		post.type
+	)?.baseURL;
+	if ( ! post.id || typeof baseURL !== 'string' ) {
+		throw unavailErr();
 	}
-
 	try {
 		const saved = await apiFetch( {
-			path: `${ entity.baseURL }/${ post.id }`,
+			path: `${ baseURL }/${ post.id }`,
 			method: 'POST',
 			data: { status: 'draft', title: '' },
 		} );
-		const savedTitle =
-			'string' === typeof saved?.title ? saved.title : saved?.title?.raw;
-		if ( 'draft' !== saved?.status || '' !== savedTitle ) {
-			throw failure();
+		const title =
+			typeof saved?.title === 'string' ? saved.title : saved?.title?.raw;
+		if ( saved?.status !== 'draft' || title !== '' ) {
+			throw saveErr();
 		}
-	} catch ( error ) {
-		if ( 'pwmlang_editor_save_failed' === error?.code ) {
-			throw error;
-		}
-		throw failure();
+	} catch ( err ) {
+		throw err?.code === 'pwmlang_editor_save_failed' ? err : saveErr();
 	}
-
 	return { promoted: true };
 }
 
 export async function saveCurrentPost() {
 	const editor = select( 'core/editor' );
 	const actions = dispatch( 'core/editor' );
-	if ( ! editor || ! actions || 'function' !== typeof actions.savePost ) {
-		throw unavailable();
+	if ( ! editor || typeof actions?.savePost !== 'function' ) {
+		throw unavailErr();
 	}
-
-	const alreadySaving =
-		'function' === typeof editor.isSavingPost && editor.isSavingPost();
-	if ( alreadySaving ) {
-		await waitForCurrentSave( editor );
-		if ( saveFailed( editor ) ) {
-			throw failure();
+	if ( editor.isSavingPost?.() ) {
+		await waitForSave( editor );
+		if ( editor.didPostSaveRequestFail?.() ) {
+			throw saveErr();
 		}
 	}
-
-	for ( let attempt = 0; attempt < 3; attempt++ ) {
-		if (
-			'function' !== typeof editor.isEditedPostDirty ||
-			! editor.isEditedPostDirty()
-		) {
-			return saveCleanAutoDraft( editor );
-		}
-		if (
-			'function' === typeof editor.isSavingPost &&
-			editor.isSavingPost()
-		) {
-			await waitForCurrentSave( editor );
-			if ( saveFailed( editor ) ) {
-				throw failure();
-			}
-			continue;
+	for ( let i = 0; i < 3; i++ ) {
+		if ( ! editor.isEditedPostDirty?.() ) {
+			return promoteAutoDraft( editor );
 		}
 		try {
-			await actions.savePost();
-			await waitForCurrentSave( editor );
+			if ( ! editor.isSavingPost?.() ) {
+				await actions.savePost();
+			}
+			await waitForSave( editor );
 		} catch {
-			throw failure();
+			throw saveErr();
 		}
-		if ( saveFailed( editor ) ) {
-			throw failure();
+		if ( editor.didPostSaveRequestFail?.() ) {
+			throw saveErr();
 		}
 	}
-
-	throw failure();
+	throw saveErr();
 }

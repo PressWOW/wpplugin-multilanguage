@@ -1,600 +1,251 @@
 <?php
 /**
- * Database schema integration tests.
+ * Database schema and repository integration tests.
  *
  * @package PressWOW\MultiLanguage\Tests
  */
 
 declare( strict_types=1 );
 
-use PressWOW\MultiLanguage\Database\Schema;
-use PressWOW\MultiLanguage\Database\Group_Membership_Store;
+use PressWOW\MultiLanguage\Database\After_Commit_Publications;
+use PressWOW\MultiLanguage\Database\Cache_Versions;
+use PressWOW\MultiLanguage\Database\Comment_Language_Reader;
+use PressWOW\MultiLanguage\Database\Group_Lock;
+use PressWOW\MultiLanguage\Database\Post_Language_Reader;
 use PressWOW\MultiLanguage\Database\Post_Translation_Repository;
 use PressWOW\MultiLanguage\Database\Repository_Conflict;
 use PressWOW\MultiLanguage\Database\Repository_Mutation;
-use PressWOW\MultiLanguage\Database\Term_Translation_Repository;
-use PressWOW\MultiLanguage\Database\Cache_Versions;
-use PressWOW\MultiLanguage\Database\Comment_Language_Reader;
-use PressWOW\MultiLanguage\Database\Post_Language_Reader;
+use PressWOW\MultiLanguage\Database\Schema;
 use PressWOW\MultiLanguage\Database\Term_Identity_Reader;
 use PressWOW\MultiLanguage\Database\Term_Language_Reader;
+use PressWOW\MultiLanguage\Database\Term_Translation_Repository;
 use PressWOW\MultiLanguage\Database\Transaction;
 use PressWOW\MultiLanguage\Database\Translation_Group_Read_Model;
 use PressWOW\MultiLanguage\Languages\Language_Availability;
-use PressWOW\MultiLanguage\Languages\Language_Mutation;
-use PressWOW\MultiLanguage\Options\Settings_Repository;
 
-/**
- * Verifies schema installation against WordPress's real test database.
- */
-final class Schema_Integration_Test extends WP_UnitTestCase {
+final class Schema_Integration_Test extends Integration_Test_Case {
 
-	/**
-	 * Install a clean schema for every test.
-	 */
+	use After_Commit_Assertion_Trait;
+	use Process_Race_Test_Trait;
+
 	public function set_up(): void {
 		global $wpdb;
-
 		parent::set_up();
-		delete_option( 'pwmlang_settings' );
-		delete_option( Schema::VERSION_OPTION );
-		pwmlang_activate();
 		$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_post_translations" );
 		$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_term_translations" );
 	}
 
-	/**
-	 * Discard callbacks belonging to the rolled-back PHPUnit transaction.
-	 */
-	public function tear_down(): void {
-		global $wpdb;
-
-		try {
-			parent::tear_down();
-		} finally {
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-		}
-	}
-
-	/**
-	 * Core columns and query indexes match the reviewed schema.
-	 */
 	public function test_activation_installs_exact_core_extensions(): void {
 		global $wpdb;
-
 		$expected = array(
-			$wpdb->posts    => array(
-				'index'   => 'pwmlang_type_language_status_date',
-				'columns' => array( 'post_type', 'language', 'post_status', 'post_date', 'ID' ),
-			),
-			$wpdb->terms    => array(
-				'index'   => 'pwmlang_language_slug',
-				'columns' => array( 'language', 'slug' ),
-			),
-			$wpdb->comments => array(
-				'index'   => 'pwmlang_language_approved_date',
-				'columns' => array( 'language', 'comment_approved', 'comment_date_gmt', 'comment_ID' ),
-			),
+			$wpdb->posts    => array( 'pwmlang_type_language_status_date', array( 'post_type', 'language', 'post_status', 'post_date', 'ID' ) ),
+			$wpdb->terms    => array( 'pwmlang_language_slug', array( 'language', 'slug' ) ),
+			$wpdb->comments => array( 'pwmlang_language_approved_date', array( 'language', 'comment_approved', 'comment_date_gmt', 'comment_ID' ) ),
 		);
-
-		foreach ( $expected as $table => $contract ) {
+		foreach ( $expected as $table => list( $index, $cols ) ) {
 			$columns = $this->columns( $table );
-			$indexes = $this->indexes( $table );
-
 			self::assertArrayHasKey( 'language', $columns );
-			self::assertSame( 'char(2)', strtolower( $columns['language']->Type ) );
-			self::assertSame( 'YES', $columns['language']->Null );
-			self::assertSame( 'ascii_bin', strtolower( $columns['language']->Collation ) );
-			self::assertArrayHasKey( $contract['index'], $indexes );
-			self::assertSame( $contract['columns'], $indexes[ $contract['index'] ] );
+			self::assertSame( array( 'char(2)', 'YES', 'ascii_bin' ), array( strtolower( $columns['language']->Type ), $columns['language']->Null, strtolower( $columns['language']->Collation ) ) );
+			self::assertSame( $cols, $this->index_metadata( $table )[ $index ]['columns'] ?? null );
 		}
-
-		self::assertArrayHasKey( 'pwmlang_language', $this->indexes( $wpdb->posts ) );
+		self::assertArrayHasKey( 'pwmlang_language', $this->index_metadata( $wpdb->posts ) );
 	}
 
-	/**
-	 * Both normalized membership schemas contain their final constraints.
-	 */
 	public function test_activation_installs_exact_membership_tables(): void {
 		global $wpdb;
-
 		$tables = array(
-			$wpdb->prefix . 'pwmlang_post_translations' => array(
-				'object'  => 'post_id',
-				'indexes' => array( 'PRIMARY', 'post_id', 'group_language', 'group_id', 'language_post' ),
-			),
-			$wpdb->prefix . 'pwmlang_term_translations' => array(
-				'object'  => 'term_taxonomy_id',
-				'indexes' => array( 'PRIMARY', 'term_taxonomy_id', 'group_language', 'group_id', 'taxonomy_language', 'term_id' ),
-			),
+			$wpdb->prefix . 'pwmlang_post_translations' => array( 'post_id', array( 'PRIMARY', 'post_id', 'group_language', 'group_id', 'language_post' ) ),
+			$wpdb->prefix . 'pwmlang_term_translations' => array( 'term_taxonomy_id', array( 'PRIMARY', 'term_taxonomy_id', 'group_language', 'group_id', 'taxonomy_language', 'term_id' ) ),
 		);
-
-		foreach ( $tables as $table => $contract ) {
-			$columns = $this->columns( $table );
-			$indexes = $this->indexes( $table );
-
-			self::assertSame( 'char(36)', strtolower( $columns['group_id']->Type ) );
-			self::assertSame( 'NO', $columns['group_id']->Null );
-			self::assertSame( 'ascii_bin', strtolower( $columns['group_id']->Collation ) );
-			self::assertSame( 'char(2)', strtolower( $columns['language']->Type ) );
-			self::assertSame( 'NO', $columns['language']->Null );
-			self::assertSame( 'ascii_bin', strtolower( $columns['language']->Collation ) );
-			self::assertSame( $contract['indexes'], array_keys( $indexes ) );
-			self::assertSame( array( 'group_id', 'language' ), $indexes['group_language'] );
-			self::assertSame( array( $contract['object'] ), $indexes[ $contract['object'] ] );
-
+		foreach ( $tables as $table => list( $object_col, $expected_indexes ) ) {
+			$columns  = $this->columns( $table );
 			$metadata = $this->index_metadata( $table );
-			self::assertTrue( $metadata['PRIMARY']['unique'] );
-			self::assertTrue( $metadata[ $contract['object'] ]['unique'] );
-			self::assertTrue( $metadata['group_language']['unique'] );
-			foreach ( array_diff( $contract['indexes'], array( 'PRIMARY', $contract['object'], 'group_language' ) ) as $index ) {
-				self::assertFalse( $metadata[ $index ]['unique'] );
+			self::assertSame( array( 'char(36)', 'NO', 'ascii_bin' ), array( strtolower( $columns['group_id']->Type ), $columns['group_id']->Null, strtolower( $columns['group_id']->Collation ) ) );
+			self::assertSame( array( 'char(2)', 'NO', 'ascii_bin' ), array( strtolower( $columns['language']->Type ), $columns['language']->Null, strtolower( $columns['language']->Collation ) ) );
+			self::assertSame( $expected_indexes, array_keys( $metadata ) );
+			self::assertSame( array( array( 'group_id', 'language' ), array( $object_col ) ), array( $metadata['group_language']['columns'], $metadata[ $object_col ]['columns'] ) );
+			foreach ( $expected_indexes as $index ) {
+				self::assertSame( in_array( $index, array( 'PRIMARY', $object_col, 'group_language' ), true ), $metadata[ $index ]['unique'] );
 			}
 		}
 
-		$reference_table   = $wpdb->prefix . 'pwmlang_attachment_file_references';
-		$reference_columns = $this->columns( $reference_table );
-		$reference_indexes = $this->indexes( $reference_table );
-		self::assertSame( array( 'attachment_id', 'path_hash', 'path' ), array_keys( $reference_columns ) );
-		self::assertSame( 'char(64)', strtolower( $reference_columns['path_hash']->Type ) );
-		self::assertSame( 'ascii_bin', strtolower( $reference_columns['path_hash']->Collation ) );
-		self::assertSame( array( 'attachment_id', 'path_hash' ), $reference_indexes['PRIMARY'] );
-		self::assertSame( array( 'path_hash' ), $reference_indexes['path_hash'] );
+		$ref_table   = $wpdb->prefix . 'pwmlang_attachment_file_references';
+		$ref_columns = $this->columns( $ref_table );
+		$ref_meta    = $this->index_metadata( $ref_table );
+		self::assertSame( array( 'attachment_id', 'path_hash', 'path' ), array_keys( $ref_columns ) );
+		self::assertSame( array( 'char(64)', 'ascii_bin' ), array( strtolower( $ref_columns['path_hash']->Type ), strtolower( $ref_columns['path_hash']->Collation ) ) );
+		self::assertSame( array( array( 'attachment_id', 'path_hash' ), array( 'path_hash' ) ), array( $ref_meta['PRIMARY']['columns'], $ref_meta['path_hash']['columns'] ) );
 	}
 
 	public function test_foundation_readers_preserve_sentinels_batches_and_taxonomy_boundaries(): void {
 		global $wpdb;
-
 		$post_id = self::factory()->post->create();
 		$term    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
 		$comment = self::factory()->comment->create_and_get( array( 'comment_post_ID' => $post_id ) );
 		self::assertInstanceOf( WP_Term::class, $term );
 		self::assertInstanceOf( WP_Comment::class, $comment );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $post_id ) );
-		$wpdb->update( $wpdb->terms, array( 'language' => 'fr' ), array( 'term_id' => $term->term_id ) );
+		$this->set_post_language( $post_id, 'de' );
+		$this->set_term_language( $term->term_id, 'category', 'fr' );
 		$wpdb->update( $wpdb->comments, array( 'language' => 'it' ), array( 'comment_ID' => $comment->comment_ID ) );
 
-		$posts    = new Post_Language_Reader( $wpdb );
-		$terms    = new Term_Language_Reader( $wpdb );
-		$comments = new Comment_Language_Reader( $wpdb );
-		self::assertSame( 'de', $posts->language( $post_id ) );
-		self::assertSame(
-			array(
-				$post_id   => 'de',
-				987654321 => '',
-			),
-			$posts->languages( array( 0, $post_id, $post_id, 987654321 ) )
+		$readers = array(
+			array( new Post_Language_Reader( $wpdb ), $post_id, 'de', array( 0, $post_id, $post_id, 987654321 ) ),
+			array( new Term_Language_Reader( $wpdb ), (int) $term->term_id, 'fr', array( $term->term_id, 987654321 ) ),
+			array( new Comment_Language_Reader( $wpdb ), (int) $comment->comment_ID, 'it', array( $comment->comment_ID, 987654321 ) ),
 		);
-		self::assertSame( '', $posts->language( 0 ) );
-		self::assertSame( 'fr', $terms->language( (int) $term->term_id ) );
-		self::assertSame(
-			array(
-				(int) $term->term_id => 'fr',
-				987654321           => '',
-			),
-			$terms->languages( array( $term->term_id, 987654321 ) )
-		);
-		self::assertSame( 'it', $comments->language( (int) $comment->comment_ID ) );
-		self::assertSame(
-			array(
-				(int) $comment->comment_ID => 'it',
-				987654321                 => '',
-			),
-			$comments->languages( array( $comment->comment_ID, 987654321 ) )
-		);
+		self::assertSame( '', $readers[0][0]->language( 0 ) );
+		foreach ( $readers as list( $reader, $id, $expected, $batch ) ) {
+			self::assertSame( $expected, $reader->language( $id ) );
+			self::assertSame( array_combine( array( $id, 987654321 ), array( $expected, '' ) ), $reader->languages( $batch ) );
+		}
 
 		$identities = new Term_Identity_Reader( $wpdb );
-		self::assertSame( (int) $term->term_taxonomy_id, $identities->taxonomy_id( (int) $term->term_id, 'category' ) );
-		self::assertSame( 0, $identities->taxonomy_id( (int) $term->term_id, 'post_tag' ) );
-		self::assertSame( (int) $term->term_id, $identities->term_id( (int) $term->term_taxonomy_id, 'category' ) );
-		self::assertSame( 0, $identities->term_id( (int) $term->term_taxonomy_id, 'post_tag' ) );
+		self::assertSame( array( (int) $term->term_taxonomy_id, 0, (int) $term->term_id, 0 ), array( $identities->taxonomy_id( (int) $term->term_id, 'category' ), $identities->taxonomy_id( (int) $term->term_id, 'post_tag' ), $identities->term_id( (int) $term->term_taxonomy_id, 'category' ), $identities->term_id( (int) $term->term_taxonomy_id, 'post_tag' ) ) );
 	}
 
 	public function test_translation_group_read_model_separates_post_and_public_term_maps(): void {
 		global $wpdb;
-
 		$post_source = self::factory()->post->create();
 		$post_target = self::factory()->post->create();
-		$post_group  = wp_generate_uuid4();
-		$post_table  = $wpdb->prefix . 'pwmlang_post_translations';
-		foreach (
-			array(
-				'de' => $post_source,
-				'fr' => $post_target,
-			) as $language => $post_id
-		) {
-			$wpdb->insert(
-				$post_table,
-				array(
-					'group_id'   => $post_group,
-					'post_id'    => $post_id,
-					'language'   => $language,
-					'created_at' => gmdate( 'Y-m-d H:i:s' ),
-				)
-			);
-		}
+		$post_map    = array_combine( array( 'de', 'fr' ), array( $post_source, $post_target ) );
+		$this->seed_post_group( $post_map );
 
 		$term_source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
 		$term_target = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
 		self::assertInstanceOf( WP_Term::class, $term_source );
 		self::assertInstanceOf( WP_Term::class, $term_target );
-		$term_group = wp_generate_uuid4();
-		$term_table = $wpdb->prefix . 'pwmlang_term_translations';
-		foreach (
-			array(
-				'de' => $term_source,
-				'fr' => $term_target,
-			) as $language => $term
-		) {
-			$wpdb->insert(
-				$term_table,
-				array(
-					'group_id'         => $term_group,
-					'term_taxonomy_id' => $term->term_taxonomy_id,
-					'term_id'          => $term->term_id,
-					'taxonomy'         => 'category',
-					'language'         => $language,
-					'created_at'       => gmdate( 'Y-m-d H:i:s' ),
-				)
-			);
-		}
+		$term_map = array_combine( array( 'de', 'fr' ), array( (int) $term_source->term_id, (int) $term_target->term_id ) );
+		$this->seed_term_group( 'category', $term_map );
 
-		$identities = new Term_Identity_Reader( $wpdb );
-		$read_model = new Translation_Group_Read_Model(
-			$wpdb,
-			new Language_Availability( Explicit_Dependency_Test_Factory::settings( $wpdb ) ),
-			$identities
-		);
-		self::assertSame(
-			array(
-				'de' => $post_source,
-				'fr' => $post_target,
-			),
-			$read_model->post_translations( $post_source )
-		);
-		$post_map = array(
-			'de' => $post_source,
-			'fr' => $post_target,
-		);
-		self::assertSame(
-			array(
-				$post_source => $post_map,
-				$post_target => $post_map,
-				987654321    => array(),
-			),
-			$read_model->post_translation_maps( array( $post_source, $post_target, 987654321 ) )
-		);
-		self::assertSame(
-			array(
-				'de' => (int) $term_source->term_id,
-				'fr' => (int) $term_target->term_id,
-			),
-			$read_model->term_translations( (int) $term_source->term_taxonomy_id )
-		);
-		$term_map = array(
-			'de' => (int) $term_source->term_id,
-			'fr' => (int) $term_target->term_id,
-		);
-		self::assertSame(
-			array(
-				(int) $term_source->term_taxonomy_id => $term_map,
-				(int) $term_target->term_taxonomy_id => $term_map,
-				987654321                           => array(),
-			),
-			$read_model->term_translation_maps(
-				array( $term_source->term_taxonomy_id, $term_target->term_taxonomy_id, 987654321 )
-			)
-		);
+		$read_model = new Translation_Group_Read_Model( $wpdb, new Language_Availability( Explicit_Dependency_Test_Factory::settings( $wpdb ) ), new Term_Identity_Reader( $wpdb ) );
+		self::assertSame( $post_map, $read_model->post_translations( $post_source ) );
+		self::assertSame( array_combine( array( $post_source, $post_target, 987654321 ), array( $post_map, $post_map, array() ) ), $read_model->post_translation_maps( array( $post_source, $post_target, 987654321 ) ) );
+		self::assertSame( $term_map, $read_model->term_translations( (int) $term_source->term_taxonomy_id ) );
+		self::assertSame( array_combine( array( (int) $term_source->term_taxonomy_id, (int) $term_target->term_taxonomy_id, 987654321 ), array( $term_map, $term_map, array() ) ), $read_model->term_translation_maps( array( $term_source->term_taxonomy_id, $term_target->term_taxonomy_id, 987654321 ) ) );
 	}
 
-	public function test_language_availability_distinguishes_public_storage_alias_and_retired_codes(): void {
-		global $wpdb;
-
-		update_option(
-			Settings_Repository::OPTION,
-			array(
-				'languages'              => array(
-					'en' => array( 'active' => true ),
-					'de' => array( 'active' => false ),
-				),
-				'default_language'       => 'en',
-				'language_mutations'     => array(
-					'en' => Language_Mutation::code_change( 'fr' )->to_array(),
-				),
-				'retired_language_codes' => array( 'it' ),
-			),
-			false
-		);
-		$availability = new Language_Availability( Explicit_Dependency_Test_Factory::settings( $wpdb ) );
-
-		self::assertTrue( $availability->is_publicly_readable( 'en' ) );
-		self::assertFalse( $availability->is_publicly_readable( 'de' ) );
-		self::assertFalse( $availability->is_publicly_readable( 'fr' ) );
-		self::assertFalse( $availability->is_publicly_readable( 'it' ) );
-		self::assertTrue( $availability->is_registered_storage_readable( 'en' ) );
-		self::assertTrue( $availability->is_registered_storage_readable( 'de' ) );
-		self::assertTrue( $availability->is_registered_storage_readable( 'fr' ) );
-		self::assertFalse( $availability->is_registered_storage_readable( 'it' ) );
-		self::assertTrue( $availability->is_retired( 'it' ) );
-		self::assertSame( 'en', $availability->canonical_code( 'fr' ) );
-		self::assertSame( array( 'en', 'fr' ), $availability->storage_codes( 'en' ) );
-		self::assertSame(
-			array(
-				'en' => 7,
-				'de' => 8,
-			),
-			$availability->canonicalize_map(
-				array(
-					'fr' => 7,
-					'de' => 8,
-				)
-			)
-		);
-		self::assertTrue( $availability->accepts_content_writes( 'en' ) );
-		self::assertFalse( $availability->accepts_content_writes( 'de' ) );
-	}
-
-	/**
-	 * The shared store reads and locks both repository row shapes.
-	 */
 	public function test_shared_membership_store_supports_post_and_term_tables(): void {
 		global $wpdb;
-
 		$post_id    = self::factory()->post->create();
-		$post_group = ( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->insert_member( $post_id, 'de' );
-		$post_store = Explicit_Dependency_Test_Factory::group_store(
-			$wpdb,
-			$wpdb->prefix . 'pwmlang_post_translations',
-			'post_id',
-			'post_id'
-		);
-
+		$post_group = Explicit_Dependency_Test_Factory::posts( $wpdb )->insert_member( $post_id, 'de' );
+		$post_store = Explicit_Dependency_Test_Factory::group_store( $wpdb, $this->translation_table( 'post' ), 'post_id', 'post_id' );
 		self::assertSame( $post_group, $post_store->find_by_object( $post_id )['group_id'] );
-		self::assertSame(
-			$post_id,
-			(int) $post_store->find_by_object_for_update( $post_id, 'post lock failed' )['post_id']
-		);
+		self::assertSame( $post_id, (int) $post_store->find_by_object_for_update( $post_id, 'post lock failed' )['post_id'] );
 		self::assertSame( $post_id, (int) $post_store->find_group_for_update( $post_group, 'group lock failed' )[0]['post_id'] );
 
-		$term_id = self::factory()->term->create( array( 'taxonomy' => 'category' ) );
-		$term    = get_term( $term_id, 'category' );
-		self::assertInstanceOf( WP_Term::class, $term );
-		$term_group = ( Explicit_Dependency_Test_Factory::terms( $wpdb ) )->insert_member(
-			(int) $term->term_taxonomy_id,
-			$term_id,
-			'category',
-			'en'
-		);
-		$term_store = Explicit_Dependency_Test_Factory::group_store(
-			$wpdb,
-			$wpdb->prefix . 'pwmlang_term_translations',
-			'term_taxonomy_id',
-			'term_taxonomy_id'
-		);
-		$term_row   = $term_store->find_by_object_for_update(
-			(int) $term->term_taxonomy_id,
-			'term lock failed'
-		);
-
-		self::assertSame( $term_group, $term_row['group_id'] );
-		self::assertSame( 'category', $term_row['taxonomy'] );
-		self::assertSame( $term_id, (int) $term_store->lock_destination( $term_group, 'en', 0 )['term_id'] );
+		$term       = $this->create_object( 'term' );
+		$term_group = Explicit_Dependency_Test_Factory::terms( $wpdb )->insert_member( $term['object_id'], $term['resource_id'], 'category', 'en' );
+		$term_store = Explicit_Dependency_Test_Factory::group_store( $wpdb, $this->translation_table( 'term' ), 'term_taxonomy_id', 'term_taxonomy_id' );
+		$term_row   = $term_store->find_by_object_for_update( $term['object_id'], 'term lock failed' );
+		self::assertSame( array( $term_group, 'category' ), array( $term_row['group_id'], $term_row['taxonomy'] ) );
+		self::assertSame( $term['resource_id'], (int) $term_store->lock_destination( $term_group, 'en', 0 )['term_id'] );
 	}
 
-	/**
-	 * The shared store owns bounded allocation, checkpoints, conflicts, locks, and invalidation.
-	 */
 	public function test_shared_membership_store_coordinates_low_level_machinery(): void {
 		global $wpdb;
-
 		$uuid        = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 		$checkpoints = array();
-		$store       = Explicit_Dependency_Test_Factory::group_store(
-			$wpdb,
-			$wpdb->prefix . 'pwmlang_post_translations',
-			'post_id',
-			'post_id',
-			static fn(): string => $uuid,
-			static function ( string $name ) use ( &$checkpoints ): void {
-				$checkpoints[] = $name;
-			}
-		);
+		$store       = Explicit_Dependency_Test_Factory::group_store( $wpdb, $this->translation_table( 'post' ), 'post_id', 'post_id', static fn(): string => $uuid, $this->record_arg( $checkpoints ) );
 		$attempts    = 0;
 		$outcome     = $store->allocate_group(
 			null,
-			static function (
-				string $candidate,
-				bool $must_be_new_group,
-				bool $require_exact_group
-			) use (
-				&$attempts,
-				$uuid
-			): ?Repository_Mutation {
-				self::assertSame( $uuid, $candidate );
-				self::assertTrue( $must_be_new_group );
-				self::assertFalse( $require_exact_group );
-				++$attempts;
+			static function ( string $candidate, bool $must_be_new, bool $require_exact ) use ( &$attempts, $uuid ): ?Repository_Mutation {
+				self::assertSame( array( $uuid, true, false ), array( $candidate, $must_be_new, $require_exact ) );
 
-				return 5 === $attempts ? Repository_Mutation::none() : null;
+				return 5 === ++$attempts ? Repository_Mutation::none() : null;
 			},
 			'explicit failed',
 			'exhausted'
 		);
-
 		self::assertInstanceOf( Repository_Mutation::class, $outcome );
-		self::assertSame( 5, $attempts );
-		self::assertSame( 'locked', $store->with_group_lock( $uuid, static fn(): string => 'locked' ) );
-
+		self::assertSame( array( 5, 'locked' ), array( $attempts, $store->with_group_lock( $uuid, static fn(): string => 'locked' ) ) );
 		$store->checkpoint( 'membership_inserted' );
 		self::assertSame( array( 'membership_inserted' ), $checkpoints );
 
 		$cleaned = array();
-		$before  = ( new Cache_Versions() )->get( 'posts' );
-		$store->invalidate(
-			array( 7, 7, 8 ),
-			'posts',
-			static function ( int $post_id ) use ( &$cleaned ): void {
-				$cleaned[] = $post_id;
-			}
-		);
+		$record  = $this->record_arg( $cleaned );
+		$this->assert_bumps_domain( 'posts', 1, static fn() => $store->invalidate( array( 7, 7, 8 ), 'posts', $record ) );
 		self::assertSame( array( 7, 8 ), $cleaned );
-		self::assertSame( $before + 1, ( new Cache_Versions() )->get( 'posts' ) );
-
-		try {
-			$store->query_or_conflict( 'INSERT INTO missing_pwmlang_table VALUES (1)', 'shared write failed' );
-			self::fail( 'An invalid prepared write must raise a repository conflict.' );
-		} catch ( Repository_Conflict $error ) {
-			self::assertSame( 'shared write failed', $error->getMessage() );
-		}
+		self::assertSame( 'shared write failed', $this->catch_throwable( Repository_Conflict::class, static fn() => $store->query_or_conflict( 'INSERT INTO missing_pwmlang_table VALUES (1)', 'shared write failed' ) )->getMessage() );
 	}
 
-	/**
-	 * The shared store owns identical membership compare-and-write mechanics.
-	 */
 	public function test_shared_membership_store_coordinates_membership_transitions(): void {
 		global $wpdb;
-
-		$group_id   = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-		$source_id  = self::factory()->post->create();
-		$target_id  = self::factory()->post->create();
-		$repository = Explicit_Dependency_Test_Factory::posts( $wpdb );
+		$group_id    = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+		$source_id   = self::factory()->post->create();
+		$target_id   = self::factory()->post->create();
+		$table       = $this->translation_table( 'post' );
+		$transaction = new Transaction( $wpdb, array( $wpdb->posts, $table ) );
+		$repository  = Explicit_Dependency_Test_Factory::posts( $wpdb );
 		$repository->insert_member( $source_id, 'de', $group_id );
 		$repository->insert_member( $target_id, 'en', $group_id );
 		$checkpoints = array();
-		$store       = Explicit_Dependency_Test_Factory::group_store(
-			$wpdb,
-			$wpdb->prefix . 'pwmlang_post_translations',
-			'post_id',
-			'post_id',
-			null,
-			static function ( string $name ) use ( &$checkpoints ): void {
-				$checkpoints[] = $name;
-			}
-		);
+		$store       = Explicit_Dependency_Test_Factory::group_store( $wpdb, $table, 'post_id', 'post_id', null, $this->record_arg( $checkpoints ) );
+		$noop        = static fn(): Repository_Mutation => Repository_Mutation::none();
 
-		self::assertSame(
-			$group_id,
-			$store->lock_expected_group( $source_id, $group_id, 'lock failed', 'group changed' )['group_id']
-		);
-		try {
-			$store->prepare_replacement(
-				$source_id,
-				$group_id,
-				false,
-				$group_id,
-				'en',
-				false,
-				'source changed',
-				'source missing',
-				'destination changed'
-			);
-			self::fail( 'An occupied destination must still require confirmation.' );
-		} catch ( Repository_Conflict $error ) {
-			self::assertTrue( $error->is_occupied_language() );
-		}
+		self::assertSame( $group_id, $store->lock_expected_group( $source_id, $group_id, 'lock failed', 'group changed' )['group_id'] );
+		self::assertTrue( $this->catch_throwable( Repository_Conflict::class, static fn() => $store->replace( $transaction, $source_id, $source_id, null, $group_id, 'en', false, null, $noop ) )->is_occupied_language() );
 
-		$replacement = $store->prepare_replacement(
-			$source_id,
-			$group_id,
-			false,
-			$group_id,
-			'en',
-			true,
-			'source changed',
-			'source missing',
-			'destination changed'
-		);
-		self::assertTrue( $replacement['moved'] );
-		self::assertSame( $target_id, (int) $replacement['destination']['post_id'] );
-		$store->move_membership( $source_id, $group_id, 'en' );
-		self::assertNotNull( $store->find_final_membership( $source_id, $group_id, 'en' ) );
-		self::assertNull( $store->find_final_membership( $source_id, $group_id, 'fr' ) );
+		$replacement = $store->replace( $transaction, $source_id, $source_id, null, $group_id, 'en', true, null, $noop );
+		self::assertSame( array( $source_id, 'en', null ), array( $replacement->current['object_id'] ?? null, $store->find_by_object( $source_id )['language'] ?? null, $store->find_by_object( $target_id ) ) );
 
-		$store->change_membership_language( $source_id, 'fr' );
-		self::assertSame( 'fr', $store->find_by_object( $source_id )['language'] );
-		self::assertSame(
-			'fr',
-			$store->lock_expected_group( $source_id, $group_id, 'lock failed', 'group changed' )['language']
-		);
-		self::assertSame( 1, $store->delete_membership( $source_id ) );
+		$store->change_language( $transaction, $source_id, $source_id, null, 'fr' );
+		self::assertSame( array( 'fr', 'fr' ), array( $store->find_by_object( $source_id )['language'] ?? null, $store->lock_expected_group( $source_id, $group_id, 'lock failed', 'group changed' )['language'] ) );
+
+		self::assertNotSame( array(), $store->remove( $transaction, $source_id )->unlinked );
 		self::assertNull( $store->find_by_object( $source_id ) );
-		self::assertSame(
-			array(
-				'destination_locked',
-				'destination_locked',
-				'destination_released',
-				'membership_language_updated',
-				'membership_deleted',
-			),
-			$checkpoints
-		);
+		self::assertSame( array( 'source_ready', 'destination_locked', 'destination_released', 'before_replace_verify', 'group_locked', 'membership_language_updated', 'group_locked', 'membership_deleted' ), $checkpoints );
 	}
 
-	/**
-	 * Repeated activation is inert after the version matches.
-	 */
 	public function test_repeated_activation_is_idempotent_and_does_not_create_content_state(): void {
 		global $wpdb;
-
 		$schema_queries = array();
-		$collector      = static function ( string $query ) use ( &$schema_queries ): string {
-			if ( preg_match( '/^(?:ALTER|CREATE|DROP)\s+/i', ltrim( $query ) ) ) {
-				$schema_queries[] = $query;
-			}
+		$this->with_filter(
+			'query',
+			static function ( string $query ) use ( &$schema_queries ): string {
+				if ( preg_match( '/^(?:ALTER|CREATE|DROP)\s+/i', ltrim( $query ) ) ) {
+					$schema_queries[] = $query;
+				}
 
-			return $query;
-		};
-		add_filter( 'query', $collector );
-		pwmlang_activate();
-		remove_filter( 'query', $collector );
-
-		self::assertSame( Schema::VERSION, get_option( Schema::VERSION_OPTION ) );
-		self::assertSame( array(), $schema_queries );
-		self::assertFalse( get_option( 'pwmlang_settings', false ) );
-		self::assertSame( 0, (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->prefix}pwmlang_post_translations" ) );
-		self::assertSame( 0, (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->prefix}pwmlang_term_translations" ) );
+				return $query;
+			},
+			static fn() => pwmlang_activate()
+		);
+		self::assertSame( array( Schema::VERSION, array(), false, 0, 0 ), array( get_option( Schema::VERSION_OPTION ), $schema_queries, get_option( 'pwmlang_settings', false ), (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->prefix}pwmlang_post_translations" ), (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->prefix}pwmlang_term_translations" ) ) );
 	}
 
-	/**
-	 * Lifecycle shutdown and uninstall preserve installed data.
-	 */
 	public function test_deactivation_and_uninstall_preserve_schema_and_data(): void {
 		global $wpdb;
-
-		$post_id    = self::factory()->post->create();
+		$post       = $this->create_object( 'post' );
 		$repository = Explicit_Dependency_Test_Factory::posts( $wpdb );
-		$group_id   = $repository->insert_member( $post_id, 'de' );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'de' ), array( 'ID' => $post_id ) );
+		$group_id   = $repository->insert_member( $post['object_id'], 'de' );
+		$this->set_post_language( $post['object_id'], 'de' );
 		update_option( 'pwmlang_settings', array( 'sentinel' => true ), false );
 
 		pwmlang_deactivate();
-		define( 'WP_UNINSTALL_PLUGIN', true );
+		if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
+			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound -- Core WordPress uninstall sentinel.
+			define( 'WP_UNINSTALL_PLUGIN', true );
+		}
 		require dirname( __DIR__, 4 ) . '/uninstall.php';
 
-		self::assertSame( 'de', $wpdb->get_var( $wpdb->prepare( "SELECT language FROM {$wpdb->posts} WHERE ID = %d", $post_id ) ) );
 		self::assertArrayHasKey( 'language', $this->columns( $wpdb->posts ) );
-		self::assertSame( Schema::VERSION, get_option( Schema::VERSION_OPTION ) );
-		self::assertSame( $group_id, $repository->find_by_object( $post_id )['group_id'] );
-		self::assertSame( array( 'sentinel' => true ), get_option( 'pwmlang_settings' ) );
+		self::assertSame( array( 'de', Schema::VERSION, $group_id, array( 'sentinel' => true ) ), array( $this->direct_object_language( 'post', $post ), get_option( Schema::VERSION_OPTION ), $repository->find_by_object( $post['object_id'] )['group_id'], get_option( 'pwmlang_settings' ) ) );
 	}
 
-	/**
-	 * Post memberships use independent collision-checked UUIDs and remain repairable.
-	 */
 	public function test_post_repository_enforces_normalized_group_invariants(): void {
 		global $wpdb;
-
 		$first_uuid  = '10000000-0000-4000-8000-000000000001';
 		$second_uuid = '10000000-0000-4000-8000-000000000002';
-		$post_one    = self::factory()->post->create();
-		$post_two    = self::factory()->post->create();
+		$post_one    = $this->create_object( 'post' );
+		$post_two    = $this->create_object( 'post' );
 		$first       = Explicit_Dependency_Test_Factory::posts( $wpdb, static fn(): string => $first_uuid );
 
-		self::assertSame( $first_uuid, $first->insert_member( $post_one, 'de' ) );
-		self::assertSame( $first_uuid, $first->insert_member( $post_one, 'de' ) );
-		$wpdb->update( $wpdb->posts, array( 'language' => 'fr' ), array( 'ID' => $post_one ) );
-		self::assertSame( $first_uuid, $first->insert_member( $post_one, 'de' ) );
-		self::assertSame( 'de', $this->direct_post_language( $post_one ) );
+		self::assertSame( $first_uuid, $first->insert_member( $post_one['object_id'], 'de' ) );
+		self::assertSame( $first_uuid, $first->insert_member( $post_one['object_id'], 'de' ) );
+		$this->update_direct_object_language( 'post', $post_one, 'fr' );
+		self::assertSame( $first_uuid, $first->insert_member( $post_one['object_id'], 'de' ) );
+		self::assertSame( 'de', $this->direct_object_language( 'post', $post_one ) );
 
 		$attempts = array( $first_uuid, $second_uuid );
 		$second   = Explicit_Dependency_Test_Factory::posts(
@@ -603,919 +254,262 @@ final class Schema_Integration_Test extends WP_UnitTestCase {
 				return (string) array_shift( $attempts );
 			}
 		);
-
-		self::assertSame( $second_uuid, $second->insert_member( $post_two, 'en' ) );
-		self::assertSame( 'en', $this->direct_post_language( $post_two ) );
+		self::assertSame( $second_uuid, $second->insert_member( $post_two['object_id'], 'en' ) );
+		self::assertSame( 'en', $this->direct_object_language( 'post', $post_two ) );
 		self::assertCount( 1, $second->find_group( $second_uuid ) );
-		self::assertNotSame( array(), $first->remove_member_with_outcome( $post_one )->unlinked );
-		self::assertSame( array(), $first->find_group( $first_uuid ) );
-		self::assertSame( $second_uuid, $second->find_by_object( $post_two )['group_id'] );
+		self::assertNotSame( array(), $first->remove_member_with_outcome( $post_one['object_id'] )->unlinked );
+		self::assertSame( array( array(), $second_uuid ), array( $first->find_group( $first_uuid ), $second->find_by_object( $post_two['object_id'] )['group_id'] ) );
 
-		$post_three = self::factory()->post->create();
-		$second->insert_member( $post_three, 'de', $second_uuid );
-		$second->replace_member( $second_uuid, $post_three, 'fr' );
-		self::assertSame( 'fr', $this->direct_post_language( $post_three ) );
-		$second->change_language( $post_three, 'it' );
-		self::assertSame( 'it', $this->direct_post_language( $post_three ) );
-		self::assertSame( 'it', $second->find_by_object( $post_three )['language'] );
-		self::assertNotSame( array(), $second->remove_member_with_outcome( $post_three )->unlinked );
+		$post_three = $this->create_object( 'post' );
+		$second->insert_member( $post_three['object_id'], 'de', $second_uuid );
+		$second->replace_member( $second_uuid, $post_three['object_id'], 'fr' );
+		self::assertSame( 'fr', $this->direct_object_language( 'post', $post_three ) );
+		$second->change_language( $post_three['object_id'], 'it' );
+		self::assertSame( array( 'it', 'it' ), array( $this->direct_object_language( 'post', $post_three ), $second->find_by_object( $post_three['object_id'] )['language'] ) );
+		self::assertNotSame( array(), $second->remove_member_with_outcome( $post_three['object_id'] )->unlinked );
 	}
 
-	/**
-	 * Replacement retries converge after each non-transactional partial state.
-	 */
-	public function test_post_replacement_is_retry_convergent_without_destination_first_deletion(): void {
-		global $wpdb;
-
-		$group_id   = '30000000-0000-4000-8000-000000000001';
-		$source_id  = self::factory()->post->create();
-		$target_id  = self::factory()->post->create();
-		$repository = Explicit_Dependency_Test_Factory::posts( $wpdb );
-
-		$repository->insert_member( $target_id, 'en', $group_id );
-		$failed = Explicit_Dependency_Test_Factory::posts(
-			$wpdb,
-			null,
-			static function ( string $checkpoint ): void {
-				if ( 'destination_released' === $checkpoint ) {
-					throw new RuntimeException( 'Injected interruption.' );
-				}
-			}
-		);
-
-		try {
-			$failed->replace_member( $group_id, $source_id, 'en' );
-			self::fail( 'The injected interruption should escape.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Injected interruption.', $error->getMessage() );
-		}
-
-		self::assertNotNull( $repository->find_by_object( $source_id ), 'Source must be durable before destination release.' );
-		self::assertNull( $repository->find_by_object( $target_id ) );
-
-		$repository->replace_member( $group_id, $source_id, 'en' );
-		self::assertSame( $source_id, (int) $repository->find_group( $group_id )[0]['post_id'] );
-		self::assertSame( 'en', $this->direct_post_language( $source_id ) );
-	}
-
-	/**
-	 * Declining an occupied post slot leaves an ungrouped source untouched.
-	 */
-	public function test_unconfirmed_post_replacement_does_not_prepare_ungrouped_source(): void {
-		global $wpdb;
-
-		$group_id   = '30000000-0000-4000-8000-000000000010';
-		$source_id  = self::factory()->post->create();
-		$target_id  = self::factory()->post->create();
-		$repository = Explicit_Dependency_Test_Factory::posts( $wpdb );
-		$repository->insert_member( $target_id, 'en', $group_id );
-
-		try {
-			$repository->replace_member( $group_id, $source_id, 'en', false );
-			self::fail( 'An occupied post language requires explicit replacement confirmation.' );
-		} catch ( Repository_Conflict $error ) {
-			self::assertTrue( $error->is_occupied_language() );
-		}
-
-		self::assertNull( $repository->find_by_object( $source_id ) );
-		self::assertNull( $this->direct_post_language( $source_id ) );
-		self::assertSame( $target_id, (int) $repository->find_group( $group_id )[0]['post_id'] );
-	}
-
-	/**
-	 * A concurrent post move cannot stale the replacement's unlink facts.
-	 */
-	public function test_post_replacement_locks_selected_destination_membership(): void {
-		global $wpdb;
-
-		$group_id  = '30000000-0000-4000-8000-000000000011';
-		$source_id = self::factory()->post->create();
-		$target_id = self::factory()->post->create();
-		( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->insert_member( $target_id, 'en', $group_id );
-
-		$outcome = $this->replace_while_concurrently_moving_destination(
-			'post',
-			$target_id,
-			static function ( Closure $checkpoint ) use ( $wpdb, $group_id, $source_id ) {
-				return ( Explicit_Dependency_Test_Factory::posts( $wpdb, null, $checkpoint ) )
-					->replace_member( $group_id, $source_id, 'en' );
-			}
-		);
-
-		self::assertSame( 0, $outcome['worker']['affected_rows'], wp_json_encode( $outcome ) );
-		self::assertSame( $target_id, $outcome['unlinked_object_id'] );
-	}
-
-	/**
-	 * Post replacement cannot publish an unlink fact when its exact delete loses a race.
-	 */
-	public function test_post_replacement_verifies_selected_destination_delete(): void {
-		global $wpdb;
-
-		$group_id  = '30000000-0000-4000-8000-000000000012';
-		$source_id = self::factory()->post->create();
-		$target_id = self::factory()->post->create();
-		$table     = $wpdb->prefix . 'pwmlang_post_translations';
-		( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->insert_member( $target_id, 'en', $group_id );
-		$repository = Explicit_Dependency_Test_Factory::posts(
-			$wpdb,
-			null,
-			static function ( string $checkpoint ) use ( $wpdb, $table, $target_id ): void {
-				if ( 'destination_locked' === $checkpoint ) {
-					$wpdb->delete( $table, array( 'post_id' => $target_id ) );
-				}
-			}
-		);
-
-		$this->expectException( Repository_Conflict::class );
-		$repository->replace_member( $group_id, $source_id, 'en' );
-	}
-
-	/**
-	 * An unconfirmed post replacement loses cleanly to a serialized language change.
-	 */
-	public function test_unconfirmed_post_replacement_loser_remains_untouched(): void {
-		global $wpdb;
-
-		$group_id   = '30000000-0000-4000-8000-000000000013';
-		$member_id  = self::factory()->post->create();
-		$source_id  = self::factory()->post->create();
-		$repository = Explicit_Dependency_Test_Factory::posts( $wpdb );
-		$repository->insert_member( $member_id, 'de', $group_id );
-
-		$this->race_language_change_against_unconfirmed_replace(
-			'post',
-			$member_id,
-			static fn() => $repository->replace_member( $group_id, $source_id, 'en', false )
-		);
-
-		self::assertNull( $repository->find_by_object( $source_id ) );
-		self::assertNull( $this->direct_post_language( $source_id ) );
-	}
-
-	/**
-	 * A source unlink wins before an anchored post attach without resurrecting its group.
-	 */
-	public function test_post_attach_loses_cleanly_when_selected_source_is_unlinked(): void {
-		global $wpdb;
-
-		$source     = self::factory()->post->create();
-		$target     = self::factory()->post->create();
-		$repository = Explicit_Dependency_Test_Factory::posts( $wpdb );
-		$repository->insert_member( $source, 'de' );
-
-		$this->race_source_removal_against_anchored_write(
-			'post',
-			$source,
-			false,
-			static fn() => $repository->insert_member_from_source_with_outcome( $target, 'en', $source )
-		);
-
-		self::assertNull( $repository->find_by_object( $target ) );
-		self::assertNull( $this->direct_post_language( $target ) );
-	}
-
-	/**
-	 * A source deletion wins before an anchored post replacement without targeting its stale group.
-	 */
-	public function test_post_replace_loses_cleanly_when_selected_source_is_deleted(): void {
-		global $wpdb;
-
-		$source     = self::factory()->post->create();
-		$target     = self::factory()->post->create();
-		$repository = Explicit_Dependency_Test_Factory::posts( $wpdb );
-		$repository->insert_member( $source, 'de' );
-
-		$this->race_source_removal_against_anchored_write(
-			'post',
-			$source,
-			true,
-			static fn() => $repository->replace_member_from_source( $source, $target, 'en', false )
-		);
-
-		self::assertNull( $repository->find_by_object( $target ) );
-		self::assertNull( $this->direct_post_language( $target ) );
-	}
-
-	/**
-	 * Replacement never reports success after its final membership is unlinked.
-	 */
-	public function test_post_replacement_verifies_its_final_membership(): void {
-		global $wpdb;
-
-		$group_id  = '30000000-0000-4000-8000-000000000002';
-		$source_id = self::factory()->post->create();
-		$target_id = self::factory()->post->create();
-		$table     = $wpdb->prefix . 'pwmlang_post_translations';
-		( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->insert_member( $target_id, 'en', $group_id );
-		$repository = Explicit_Dependency_Test_Factory::posts(
-			$wpdb,
-			null,
-			static function ( string $checkpoint ) use ( $wpdb, $table, $source_id ): void {
-				if ( 'before_replace_verify' === $checkpoint ) {
-					$wpdb->delete( $table, array( 'post_id' => $source_id ) );
-				}
-			}
-		);
-
-		$this->expectException( Repository_Conflict::class );
-		$repository->replace_member( $group_id, $source_id, 'en' );
-	}
-
-	/**
-	 * Mutations invalidate translation-map versions and revisions remain ungrouped.
-	 */
 	public function test_post_mutations_bump_cache_versions_and_exclude_revisions(): void {
 		global $wpdb;
-
-		$versions   = new Cache_Versions();
 		$repository = Explicit_Dependency_Test_Factory::posts( $wpdb );
 		$post_id    = self::factory()->post->create();
-		$before     = $versions->get( 'posts' );
-
-		$repository->insert_member( $post_id, 'de' );
-		self::assertSame( $before, $versions->get( 'posts' ) );
-		self::assertGreaterThan( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb ) );
-
-		$revision_id = self::factory()->post->create(
-			array(
-				'post_type'   => 'revision',
-				'post_parent' => $post_id,
-			)
-		);
+		$this->assert_bumps_domain( 'posts', 0, static fn() => $repository->insert_member( $post_id, 'de' ) );
+		self::assertGreaterThan( 0, After_Commit_Publications::pending_publications( $wpdb ) );
 
 		$this->expectException( DomainException::class );
-		$repository->insert_member( $revision_id, 'de' );
+		$repository->insert_member( self::factory()->post->create( array_combine( array( 'post_type', 'post_parent' ), array( 'revision', $post_id ) ) ), 'de' );
 	}
 
-	/**
-	 * Generated collisions and explicit first groups use bounded named locks.
-	 */
-	public function test_group_allocation_is_named_lock_serialized_and_retries_generated_collisions(): void {
+	public function test_term_repository_rejects_cross_taxonomy_groups_and_replaces(): void {
 		global $wpdb;
+		$uuid       = '20000000-0000-4000-8000-000000000001';
+		$category   = $this->create_object( 'term', 'category' );
+		$post_tag   = $this->create_object( 'term', 'post_tag' );
+		$repository = Explicit_Dependency_Test_Factory::terms( $wpdb, static fn(): string => $uuid );
 
-		$first_uuid  = '40000000-0000-4000-8000-000000000001';
-		$second_uuid = '40000000-0000-4000-8000-000000000002';
-		$first_post  = self::factory()->post->create();
-		$second_post = self::factory()->post->create();
-		( Explicit_Dependency_Test_Factory::posts( $wpdb, static fn(): string => $first_uuid ) )
-			->insert_member( $first_post, 'de' );
-		$attempts  = array( $first_uuid, $second_uuid );
-		$allocated = ( Explicit_Dependency_Test_Factory::posts(
-			$wpdb,
-			static function () use ( &$attempts ): string {
-				return (string) array_shift( $attempts );
-			}
-		) )->insert_member( $second_post, 'en' );
+		self::assertSame( $uuid, $this->insert_member( 'term', $repository, $category, 'de' ) );
+		$this->update_direct_object_language( 'term', $category, 'fr' );
+		self::assertSame( $uuid, $this->insert_member( 'term', $repository, $category, 'de', $uuid ) );
+		self::assertSame( 'de', $this->direct_object_language( 'term', $category ) );
+		$repository->change_language( $category['object_id'], 'fr' );
+		self::assertSame( 'fr', $repository->find_by_object( $category['object_id'] )['language'] );
 
-		self::assertSame( $second_uuid, $allocated );
-		self::assertSame(
-			$second_uuid,
-			( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->find_by_object( $second_post )['group_id']
-		);
+		$this->catch_throwable( Repository_Conflict::class, fn() => $this->insert_member( 'term', $repository, $post_tag, 'en', $uuid ) );
+		$this->update_direct_object_language( 'term', $post_tag, 'fr' );
+		self::assertStringContainsString( 'taxonomies', $this->catch_throwable( Repository_Conflict::class, fn() => $this->replace_member( 'term', $repository, $uuid, $post_tag, 'en' ) )->getMessage() );
+		self::assertSame( array( null, 'fr' ), array( $repository->find_by_object( $post_tag['object_id'] ), $this->direct_object_language( 'term', $post_tag ) ) );
 	}
 
-	/**
-	 * Term groups preserve the term-taxonomy boundary.
-	 */
-	public function test_term_repository_rejects_cross_taxonomy_groups(): void {
-		global $wpdb;
-
-		$uuid          = '20000000-0000-4000-8000-000000000001';
-		$category      = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$post_tag      = self::factory()->term->create_and_get( array( 'taxonomy' => 'post_tag' ) );
-		$category_ttid = (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT term_taxonomy_id FROM {$wpdb->term_taxonomy} WHERE term_id = %d AND taxonomy = %s",
-				$category->term_id,
-				'category'
-			)
-		);
-		$post_tag_ttid = (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT term_taxonomy_id FROM {$wpdb->term_taxonomy} WHERE term_id = %d AND taxonomy = %s",
-				$post_tag->term_id,
-				'post_tag'
-			)
-		);
-		$repository    = Explicit_Dependency_Test_Factory::terms( $wpdb, static fn(): string => $uuid );
-
-		self::assertSame(
-			$uuid,
-			$repository->insert_member( $category_ttid, $category->term_id, 'category', 'de' )
-		);
-		$wpdb->update( $wpdb->terms, array( 'language' => 'fr' ), array( 'term_id' => $category->term_id ) );
-		self::assertSame(
-			$uuid,
-			$repository->insert_member( $category_ttid, $category->term_id, 'category', 'de', $uuid )
-		);
-		self::assertSame(
-			'de',
-			$wpdb->get_var(
-				$wpdb->prepare( "SELECT language FROM {$wpdb->terms} WHERE term_id = %d", $category->term_id )
-			)
-		);
-		$repository->change_language( $category_ttid, 'fr' );
-		self::assertSame( 'fr', $repository->find_by_object( $category_ttid )['language'] );
-
-		$this->expectException( Repository_Conflict::class );
-		$repository->insert_member( $post_tag_ttid, $post_tag->term_id, 'post_tag', 'en', $uuid );
-	}
-
-	/**
-	 * Term replacement also keeps a durable source before releasing its destination.
-	 */
-	public function test_term_replacement_is_retry_convergent(): void {
-		global $wpdb;
-
-		$group_id   = '50000000-0000-4000-8000-000000000001';
-		$source     = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$target     = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$source_tt  = (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT term_taxonomy_id FROM {$wpdb->term_taxonomy} WHERE term_id = %d AND taxonomy = %s",
-				$source->term_id,
-				'category'
-			)
-		);
-		$target_tt  = (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT term_taxonomy_id FROM {$wpdb->term_taxonomy} WHERE term_id = %d AND taxonomy = %s",
-				$target->term_id,
-				'category'
-			)
-		);
-		$repository = Explicit_Dependency_Test_Factory::terms( $wpdb );
-		$repository->insert_member( $target_tt, $target->term_id, 'category', 'en', $group_id );
-		$failed = Explicit_Dependency_Test_Factory::terms(
-			$wpdb,
-			null,
-			static function ( string $checkpoint ): void {
-				if ( 'destination_released' === $checkpoint ) {
-					throw new RuntimeException( 'Injected term interruption.' );
-				}
-			}
-		);
-
-		try {
-			$failed->replace_member( $group_id, $source_tt, $source->term_id, 'category', 'en' );
-			self::fail( 'The injected term interruption should escape.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Injected term interruption.', $error->getMessage() );
-		}
-
-		self::assertNotNull( $repository->find_by_object( $source_tt ) );
-		self::assertNull( $repository->find_by_object( $target_tt ) );
-		$repository->replace_member( $group_id, $source_tt, $source->term_id, 'category', 'en' );
-		self::assertSame( $source_tt, (int) $repository->find_group( $group_id )[0]['term_taxonomy_id'] );
-	}
-
-	/**
-	 * Declining an occupied term slot leaves an ungrouped source untouched.
-	 */
-	public function test_unconfirmed_term_replacement_does_not_prepare_ungrouped_source(): void {
-		global $wpdb;
-
-		$group_id  = '50000000-0000-4000-8000-000000000010';
-		$source    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$target    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$source_tt = $this->term_taxonomy_id( $source->term_id, 'category' );
-		$target_tt = $this->term_taxonomy_id( $target->term_id, 'category' );
-		$repository = Explicit_Dependency_Test_Factory::terms( $wpdb );
-		$repository->insert_member( $target_tt, $target->term_id, 'category', 'en', $group_id );
-
-		try {
-			$repository->replace_member(
-				$group_id,
-				$source_tt,
-				$source->term_id,
-				'category',
-				'en',
-				false
-			);
-			self::fail( 'An occupied term language requires explicit replacement confirmation.' );
-		} catch ( Repository_Conflict $error ) {
-			self::assertTrue( $error->is_occupied_language() );
-		}
-
-		self::assertNull( $repository->find_by_object( $source_tt ) );
-		self::assertNull(
-			$wpdb->get_var(
-				$wpdb->prepare( "SELECT language FROM {$wpdb->terms} WHERE term_id = %d", $source->term_id )
-			)
-		);
-		self::assertSame( $target_tt, (int) $repository->find_group( $group_id )[0]['term_taxonomy_id'] );
-	}
-
-	/**
-	 * A concurrent term move cannot stale the replacement's unlink facts.
-	 */
-	public function test_term_replacement_locks_selected_destination_membership(): void {
-		global $wpdb;
-
-		$group_id  = '50000000-0000-4000-8000-000000000011';
-		$source    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$target    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$companion = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$source_tt = $this->term_taxonomy_id( $source->term_id, 'category' );
-		$target_tt = $this->term_taxonomy_id( $target->term_id, 'category' );
-		$companion_tt = $this->term_taxonomy_id( $companion->term_id, 'category' );
-		$repository   = Explicit_Dependency_Test_Factory::terms( $wpdb );
-		$repository->insert_member( $companion_tt, $companion->term_id, 'category', 'de', $group_id );
-		$repository->insert_member( $target_tt, $target->term_id, 'category', 'en', $group_id );
-
-		$outcome = $this->replace_while_concurrently_moving_destination(
-			'term',
-			$target_tt,
-			static function ( Closure $checkpoint ) use (
-				$wpdb,
-				$group_id,
-				$source_tt,
-				$source
-			) {
-				return ( Explicit_Dependency_Test_Factory::terms( $wpdb, null, $checkpoint ) )
-					->replace_member(
-						$group_id,
-						$source_tt,
-						$source->term_id,
-						'category',
-						'en'
-					);
-			}
-		);
-
-		self::assertSame( 0, $outcome['worker']['affected_rows'], wp_json_encode( $outcome ) );
-		self::assertSame( $target_tt, $outcome['unlinked_object_id'] );
-	}
-
-	/**
-	 * Term replacement cannot publish an unlink fact when its exact delete loses a race.
-	 */
-	public function test_term_replacement_verifies_selected_destination_delete(): void {
-		global $wpdb;
-
-		$group_id  = '50000000-0000-4000-8000-000000000012';
-		$source    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$target    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$source_tt = $this->term_taxonomy_id( $source->term_id, 'category' );
-		$target_tt = $this->term_taxonomy_id( $target->term_id, 'category' );
-		$table     = $wpdb->prefix . 'pwmlang_term_translations';
-		( Explicit_Dependency_Test_Factory::terms( $wpdb ) )
-			->insert_member( $target_tt, $target->term_id, 'category', 'en', $group_id );
-		$repository = Explicit_Dependency_Test_Factory::terms(
-			$wpdb,
-			null,
-			static function ( string $checkpoint ) use ( $wpdb, $table, $target_tt ): void {
-				if ( 'destination_locked' === $checkpoint ) {
-					$wpdb->delete( $table, array( 'term_taxonomy_id' => $target_tt ) );
-				}
-			}
-		);
-
-		$this->expectException( Repository_Conflict::class );
-		$repository->replace_member(
-			$group_id,
-			$source_tt,
-			$source->term_id,
-			'category',
-			'en'
-		);
-	}
-
-	/**
-	 * An unconfirmed term replacement loses cleanly to a serialized language change.
-	 */
-	public function test_unconfirmed_term_replacement_loser_remains_untouched(): void {
-		global $wpdb;
-
-		$group_id   = '50000000-0000-4000-8000-000000000013';
-		$member     = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$source     = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$member_tt  = $this->term_taxonomy_id( $member->term_id, 'category' );
-		$source_tt  = $this->term_taxonomy_id( $source->term_id, 'category' );
-		$repository = Explicit_Dependency_Test_Factory::terms( $wpdb );
-		$repository->insert_member( $member_tt, $member->term_id, 'category', 'de', $group_id );
-
-		$this->race_language_change_against_unconfirmed_replace(
-			'term',
-			$member_tt,
-			static fn() => $repository->replace_member(
-				$group_id,
-				$source_tt,
-				$source->term_id,
-				'category',
-				'en',
-				false
-			)
-		);
-
-		self::assertNull( $repository->find_by_object( $source_tt ) );
-		self::assertNull(
-			$wpdb->get_var(
-				$wpdb->prepare( "SELECT language FROM {$wpdb->terms} WHERE term_id = %d", $source->term_id )
-			)
-		);
-	}
-
-	/**
-	 * A source unlink wins before an anchored term attach without resurrecting its group.
-	 */
-	public function test_term_attach_loses_cleanly_when_selected_source_is_unlinked(): void {
-		global $wpdb;
-
-		$source     = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$target     = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$source_tt  = $this->term_taxonomy_id( $source->term_id, 'category' );
-		$target_tt  = $this->term_taxonomy_id( $target->term_id, 'category' );
-		$repository = Explicit_Dependency_Test_Factory::terms( $wpdb );
-		$repository->insert_member( $source_tt, $source->term_id, 'category', 'de' );
-
-		$this->race_source_removal_against_anchored_write(
-			'term',
-			$source_tt,
-			false,
-			static fn() => $repository->insert_member_from_source_with_outcome(
-				$target_tt,
-				$target->term_id,
-				'category',
-				'en',
-				$source_tt
-			)
-		);
-
-		self::assertNull( $repository->find_by_object( $target_tt ) );
-		self::assertNull(
-			$wpdb->get_var(
-				$wpdb->prepare( "SELECT language FROM {$wpdb->terms} WHERE term_id = %d", $target->term_id )
-			)
-		);
-	}
-
-	/**
-	 * A source deletion wins before an anchored term replacement without targeting its stale group.
-	 */
-	public function test_term_replace_loses_cleanly_when_selected_source_is_deleted(): void {
-		global $wpdb;
-
-		$source     = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$target     = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$source_tt  = $this->term_taxonomy_id( $source->term_id, 'category' );
-		$target_tt  = $this->term_taxonomy_id( $target->term_id, 'category' );
-		$repository = Explicit_Dependency_Test_Factory::terms( $wpdb );
-		$repository->insert_member( $source_tt, $source->term_id, 'category', 'de' );
-
-		$this->race_source_removal_against_anchored_write(
-			'term',
-			$source_tt,
-			true,
-			static fn() => $repository->replace_member_from_source(
-				$source_tt,
-				$target_tt,
-				$target->term_id,
-				'category',
-				'en',
-				false
-			)
-		);
-
-		self::assertNull( $repository->find_by_object( $target_tt ) );
-		self::assertNull(
-			$wpdb->get_var(
-				$wpdb->prepare( "SELECT language FROM {$wpdb->terms} WHERE term_id = %d", $target->term_id )
-			)
-		);
-	}
-
-	/**
-	 * Term replacement verifies normalized and authoritative final state.
-	 */
-	public function test_term_replacement_verifies_its_final_membership(): void {
-		global $wpdb;
-
-		$group_id  = '50000000-0000-4000-8000-000000000002';
-		$source    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$target    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$source_tt = $this->term_taxonomy_id( $source->term_id, 'category' );
-		$target_tt = $this->term_taxonomy_id( $target->term_id, 'category' );
-		$table     = $wpdb->prefix . 'pwmlang_term_translations';
-		( Explicit_Dependency_Test_Factory::terms( $wpdb ) )
-			->insert_member( $target_tt, $target->term_id, 'category', 'en', $group_id );
-		$repository = Explicit_Dependency_Test_Factory::terms(
-			$wpdb,
-			null,
-			static function ( string $checkpoint ) use ( $wpdb, $table, $source_tt ): void {
-				if ( 'before_replace_verify' === $checkpoint ) {
-					$wpdb->delete( $table, array( 'term_taxonomy_id' => $source_tt ) );
-				}
-			}
-		);
-
-		$this->expectException( Repository_Conflict::class );
-		$repository->replace_member( $group_id, $source_tt, $source->term_id, 'category', 'en' );
-	}
-
-	/**
-	 * Replacement verifies each direct core language after normalized writes.
-	 */
-	public function test_replacement_verifies_authoritative_core_languages(): void {
-		global $wpdb;
-
-		$post_group  = '50000000-0000-4000-8000-000000000003';
-		$post_source = self::factory()->post->create();
-		$post_target = self::factory()->post->create();
-		( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->insert_member( $post_target, 'en', $post_group );
-		$post_repository = Explicit_Dependency_Test_Factory::posts(
-			$wpdb,
-			null,
-			static function ( string $checkpoint ) use ( $wpdb, $post_source ): void {
-				if ( 'before_replace_verify' === $checkpoint ) {
-					$wpdb->update( $wpdb->posts, array( 'language' => 'fr' ), array( 'ID' => $post_source ) );
-				}
-			}
-		);
-
-		try {
-			$post_repository->replace_member( $post_group, $post_source, 'en' );
-			self::fail( 'Post replacement must reject a divergent direct language.' );
-		} catch ( Repository_Conflict $error ) {
-			self::assertStringContainsString( 'retry', strtolower( $error->getMessage() ) );
-		}
-
-		$term_group  = '50000000-0000-4000-8000-000000000004';
-		$term_source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$term_target = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$source_tt   = $this->term_taxonomy_id( $term_source->term_id, 'category' );
-		$target_tt   = $this->term_taxonomy_id( $term_target->term_id, 'category' );
-		( Explicit_Dependency_Test_Factory::terms( $wpdb ) )
-			->insert_member( $target_tt, $term_target->term_id, 'category', 'en', $term_group );
-		$term_repository = Explicit_Dependency_Test_Factory::terms(
-			$wpdb,
-			null,
-			static function ( string $checkpoint ) use ( $wpdb, $term_source ): void {
-				if ( 'before_replace_verify' === $checkpoint ) {
-					$wpdb->update( $wpdb->terms, array( 'language' => 'fr' ), array( 'term_id' => $term_source->term_id ) );
-				}
-			}
-		);
-
-		try {
-			$term_repository->replace_member(
-				$term_group,
-				$source_tt,
-				$term_source->term_id,
-				'category',
-				'en'
-			);
-			self::fail( 'Term replacement must reject a divergent direct language.' );
-		} catch ( Repository_Conflict $error ) {
-			self::assertStringContainsString( 'retry', strtolower( $error->getMessage() ) );
-		}
-	}
-
-	/**
-	 * A cross-taxonomy replacement fails before mutating its source.
-	 */
-	public function test_cross_taxonomy_replace_leaves_source_unchanged(): void {
-		global $wpdb;
-
-		$group_id    = '60000000-0000-4000-8000-000000000001';
-		$category    = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$post_tag    = self::factory()->term->create_and_get( array( 'taxonomy' => 'post_tag' ) );
-		$category_tt = (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT term_taxonomy_id FROM {$wpdb->term_taxonomy} WHERE term_id = %d AND taxonomy = %s",
-				$category->term_id,
-				'category'
-			)
-		);
-		$post_tag_tt = (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT term_taxonomy_id FROM {$wpdb->term_taxonomy} WHERE term_id = %d AND taxonomy = %s",
-				$post_tag->term_id,
-				'post_tag'
-			)
-		);
-		$repository  = Explicit_Dependency_Test_Factory::terms( $wpdb );
-		$repository->insert_member( $category_tt, $category->term_id, 'category', 'de', $group_id );
-		$wpdb->update( $wpdb->terms, array( 'language' => 'fr' ), array( 'term_id' => $post_tag->term_id ) );
-
-		try {
-			$repository->replace_member( $group_id, $post_tag_tt, $post_tag->term_id, 'post_tag', 'en' );
-			self::fail( 'Cross-taxonomy replacement must fail.' );
-		} catch ( Repository_Conflict $error ) {
-			self::assertStringContainsString( 'taxonomies', $error->getMessage() );
-		}
-
-		self::assertNull( $repository->find_by_object( $post_tag_tt ) );
-		self::assertSame(
-			'fr',
-			$wpdb->get_var(
-				$wpdb->prepare( "SELECT language FROM {$wpdb->terms} WHERE term_id = %d", $post_tag->term_id )
-			)
-		);
-	}
-
-	/**
-	 * Removal re-reads a locked membership and survives an already-deleted core row.
-	 */
 	public function test_term_remove_handles_race_and_missing_core_row(): void {
 		global $wpdb;
-
-		$term       = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$ttid       = (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT term_taxonomy_id FROM {$wpdb->term_taxonomy} WHERE term_id = %d AND taxonomy = %s",
-				$term->term_id,
-				'category'
-			)
-		);
-		$table      = $wpdb->prefix . 'pwmlang_term_translations';
+		$term       = $this->create_object( 'term', 'category' );
+		$table      = $this->translation_table( 'term' );
 		$injected   = false;
 		$repository = Explicit_Dependency_Test_Factory::terms(
 			$wpdb,
 			null,
-			static function ( string $checkpoint ) use ( $wpdb, $table, $ttid, $term, &$injected ): void {
-				if ( 'before_remove_membership_lock' !== $checkpoint || $injected ) {
-					return;
+			static function ( string $checkpoint ) use ( $wpdb, $table, $term, &$injected ): void {
+				if ( 'before_remove_membership_lock' === $checkpoint && ! $injected ) {
+					$injected = true;
+					$wpdb->insert( $table, array_combine( array( 'group_id', 'term_taxonomy_id', 'term_id', 'taxonomy', 'language', 'created_at' ), array( '70000000-0000-4000-8000-000000000001', $term['object_id'], $term['resource_id'], 'category', 'de', current_time( 'mysql', true ) ) ) );
 				}
-				$injected = true;
-
-				$wpdb->insert(
-					$table,
-					array(
-						'group_id'         => '70000000-0000-4000-8000-000000000001',
-						'term_taxonomy_id' => $ttid,
-						'term_id'          => $term->term_id,
-						'taxonomy'         => 'category',
-						'language'         => 'de',
-						'created_at'       => current_time( 'mysql', true ),
-					)
-				);
 			}
 		);
-		$versions   = new Cache_Versions();
-		$before     = $versions->get( 'terms' );
 
-		self::assertNotSame( array(), $repository->remove_member_with_outcome( $ttid )->unlinked );
-		self::assertSame( $before, $versions->get( 'terms' ) );
-		self::assertGreaterThan( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb ) );
-		self::assertSame( array(), $repository->remove_member_with_outcome( $ttid )->unlinked );
+		$this->assert_bumps_domain( 'terms', 0, static fn() => self::assertNotSame( array(), $repository->remove_member_with_outcome( $term['object_id'] )->unlinked ) );
+		self::assertGreaterThan( 0, After_Commit_Publications::pending_publications( $wpdb ) );
+		self::assertSame( array(), $repository->remove_member_with_outcome( $term['object_id'] )->unlinked );
 
-		$repository->insert_member( $ttid, $term->term_id, 'category', 'de' );
-		$wpdb->delete( $wpdb->term_taxonomy, array( 'term_taxonomy_id' => $ttid ) );
-		$before_delete = $versions->get( 'terms' );
-		self::assertNotSame( array(), $repository->remove_member_with_outcome( $ttid )->unlinked );
-		self::assertSame( $before_delete, $versions->get( 'terms' ) );
+		$this->insert_member( 'term', $repository, $term, 'de' );
+		$wpdb->delete( $wpdb->term_taxonomy, array( 'term_taxonomy_id' => $term['object_id'] ) );
+		$this->assert_bumps_domain( 'terms', 0, static fn() => self::assertNotSame( array(), $repository->remove_member_with_outcome( $term['object_id'] )->unlinked ) );
 	}
 
-	/**
-	 * Every durable mutation phase publishes one domain bump.
-	 */
-	public function test_each_repository_mutation_bumps_its_cache_domain_once(): void {
+	/** @dataProvider object_kinds */
+	public function test_replacement_is_retry_convergent_without_destination_first_deletion( string $kind ): void {
+		$pair       = $this->create_grouped_pair( $kind, $this->kind_uuid( $kind, '0001' ) );
+		$repository = $this->repository( $kind );
+		self::assertSame( 'Injected interruption.', $this->catch_throwable( RuntimeException::class, fn() => $this->replace_member( $kind, $this->repository( $kind, checkpoint: $this->fail_at( 'destination_released', 'Injected interruption.' ) ), $pair['group_id'], $pair['source'], 'en' ) )->getMessage() );
+		self::assertNotNull( $repository->find_by_object( $pair['source']['object_id'] ), 'Source must be durable before destination release.' );
+		self::assertNull( $repository->find_by_object( $pair['target']['object_id'] ) );
+
+		$this->replace_member( $kind, $repository, $pair['group_id'], $pair['source'], 'en' );
+		self::assertSame( array( $pair['source']['object_id'], 'en' ), array( (int) $repository->find_group( $pair['group_id'] )[0][ $this->object_column( $kind ) ], $this->direct_object_language( $kind, $pair['source'] ) ) );
+	}
+
+	/** @dataProvider object_kinds */
+	public function test_unconfirmed_replacement_does_not_prepare_ungrouped_source( string $kind ): void {
+		$pair       = $this->create_grouped_pair( $kind, $this->kind_uuid( $kind, '0010' ) );
+		$repository = $this->repository( $kind );
+		self::assertTrue( $this->catch_throwable( Repository_Conflict::class, fn() => $this->replace_member( $kind, $repository, $pair['group_id'], $pair['source'], 'en', false ) )->is_occupied_language() );
+		self::assertSame( array( null, null, $pair['target']['object_id'] ), array( $repository->find_by_object( $pair['source']['object_id'] ), $this->direct_object_language( $kind, $pair['source'] ), (int) $repository->find_group( $pair['group_id'] )[0][ $this->object_column( $kind ) ] ) );
+	}
+
+	/** @dataProvider object_kinds */
+	public function test_replacement_locks_selected_destination_membership( string $kind ): void {
+		$pair    = $this->create_grouped_pair( $kind, $this->kind_uuid( $kind, '0011' ) );
+		$created = array( $pair['source'], $pair['target'] );
+		if ( 'term' === $kind ) {
+			$companion = $this->create_object( $kind );
+			$created[] = $companion;
+			$this->insert_member( $kind, $this->repository( $kind ), $companion, 'de', $pair['group_id'] );
+		}
+
+		$outcome = $this->replace_while_concurrently_moving_destination( $kind, $pair['target']['object_id'], $created, fn( Closure $checkpoint ): Repository_Mutation => $this->replace_member( $kind, $this->repository( $kind, checkpoint: $checkpoint ), $pair['group_id'], $pair['source'], 'en' ) );
+		self::assertSame( 0, $outcome['worker']['affected_rows'], wp_json_encode( $outcome ) );
+		self::assertSame( $pair['target']['object_id'], $outcome['unlinked_object_id'] );
+	}
+
+	/** @dataProvider replacement_verification_fault_cases */
+	public function test_replacement_verifies_destination_final_membership_and_direct_language( string $kind, string $fault ): void {
 		global $wpdb;
-
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-
-		try {
-			$post_versions = new Cache_Versions();
-			$post_repo     = Explicit_Dependency_Test_Factory::posts( $wpdb );
-			$post_target   = self::factory()->post->create();
-			$post_source   = self::factory()->post->create();
-			$post_delete   = self::factory()->post->create();
-
-			$before     = $post_versions->get( 'posts' );
-			$post_group = $post_repo->insert_member( $post_target, 'de' );
-			self::assertSame( $before + 1, $post_versions->get( 'posts' ) );
-			$before = $post_versions->get( 'posts' );
-			$cleaned_posts = array();
-			$post_cleaner  = static function ( int $post_id ) use ( &$cleaned_posts ): void {
-				$cleaned_posts[] = $post_id;
-			};
-			add_action( 'clean_post_cache', $post_cleaner, 10, 1 );
-			try {
-				$post_repo->replace_member( $post_group, $post_source, 'de' );
-			} finally {
-				remove_action( 'clean_post_cache', $post_cleaner, 10 );
+		$pair       = $this->create_grouped_pair( $kind, $this->kind_uuid( $kind, '0012' ) );
+		$table      = $this->translation_table( $kind );
+		$column     = $this->object_column( $kind );
+		$checkpoint = function ( string $name ) use ( $wpdb, $table, $column, $kind, $pair, $fault ): void {
+			if ( 'destination_delete' === $fault && 'destination_locked' === $name ) {
+				$wpdb->delete( $table, array( $column => $pair['target']['object_id'] ) );
+			} elseif ( 'final_membership' === $fault && 'before_replace_verify' === $name ) {
+				$wpdb->delete( $table, array( $column => $pair['source']['object_id'] ) );
+			} elseif ( 'direct_language' === $fault && 'before_replace_verify' === $name ) {
+				$this->update_direct_object_language( $kind, $pair['source'], 'fr' );
 			}
-			self::assertSame( $before + 2, $post_versions->get( 'posts' ) );
-			sort( $cleaned_posts );
-			$expected_posts = array( $post_target, $post_source, $post_source );
-			sort( $expected_posts );
-			self::assertSame( $expected_posts, $cleaned_posts );
-			$before = $post_versions->get( 'posts' );
-			$post_repo->change_language( $post_source, 'fr' );
-			self::assertSame( $before + 1, $post_versions->get( 'posts' ) );
-			$before = $post_versions->get( 'posts' );
-			self::assertNotSame( array(), $post_repo->remove_member_with_outcome( $post_source )->unlinked );
-			self::assertSame( $before + 1, $post_versions->get( 'posts' ) );
-			$post_repo->insert_member( $post_delete, 'de' );
-			$before = $post_versions->get( 'posts' );
-			self::assertNotSame( array(), $post_repo->remove_member_with_outcome( $post_delete )->unlinked );
-			self::assertSame( $before + 1, $post_versions->get( 'posts' ) );
-
-			$term_versions = new Cache_Versions();
-			$term_repo     = Explicit_Dependency_Test_Factory::terms( $wpdb );
-			$term_target   = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-			$term_source   = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-			$term_delete   = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-			$target_tt     = $this->term_taxonomy_id( $term_target->term_id, 'category' );
-			$source_tt     = $this->term_taxonomy_id( $term_source->term_id, 'category' );
-			$delete_tt     = $this->term_taxonomy_id( $term_delete->term_id, 'category' );
-
-			$before     = $term_versions->get( 'terms' );
-			$term_group = $term_repo->insert_member( $target_tt, $term_target->term_id, 'category', 'de' );
-			self::assertSame( $before + 1, $term_versions->get( 'terms' ) );
-			$before = $term_versions->get( 'terms' );
-			$cleaned_terms = array();
-			$term_cleaner  = static function ( array $term_ids ) use ( &$cleaned_terms ): void {
-				array_push( $cleaned_terms, ...$term_ids );
-			};
-			add_action( 'clean_term_cache', $term_cleaner, 10, 1 );
-			try {
-				$term_repo->replace_member( $term_group, $source_tt, $term_source->term_id, 'category', 'de' );
-			} finally {
-				remove_action( 'clean_term_cache', $term_cleaner, 10 );
-			}
-			self::assertSame( $before + 2, $term_versions->get( 'terms' ) );
-			sort( $cleaned_terms );
-			$expected_terms = array( $term_target->term_id, $term_source->term_id, $term_source->term_id );
-			sort( $expected_terms );
-			self::assertSame( $expected_terms, $cleaned_terms );
-			$before = $term_versions->get( 'terms' );
-			$term_repo->change_language( $source_tt, 'fr' );
-			self::assertSame( $before + 1, $term_versions->get( 'terms' ) );
-			$before = $term_versions->get( 'terms' );
-			self::assertNotSame( array(), $term_repo->remove_member_with_outcome( $source_tt )->unlinked );
-			self::assertSame( $before + 1, $term_versions->get( 'terms' ) );
-			$term_repo->insert_member( $delete_tt, $term_delete->term_id, 'category', 'de' );
-			$before = $term_versions->get( 'terms' );
-			self::assertNotSame( array(), $term_repo->remove_member_with_outcome( $delete_tt )->unlinked );
-			self::assertSame( $before + 1, $term_versions->get( 'terms' ) );
-		} finally {
-			$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_post_translations" );
-			$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_term_translations" );
-			foreach ( array( $post_target ?? 0, $post_source ?? 0, $post_delete ?? 0 ) as $post_id ) {
-				if ( 0 < $post_id ) {
-					wp_delete_post( $post_id, true );
-				}
-			}
-			foreach ( array( $term_target ?? null, $term_source ?? null, $term_delete ?? null ) as $term ) {
-				if ( $term instanceof WP_Term ) {
-					wp_delete_term( $term->term_id, 'category' );
-				}
-			}
-			$wpdb->query( 'SET autocommit = 0' );
-			$wpdb->query( 'START TRANSACTION' );
+		};
+		$error      = $this->catch_throwable( Repository_Conflict::class, fn() => $this->replace_member( $kind, $this->repository( $kind, checkpoint: $checkpoint ), $pair['group_id'], $pair['source'], 'en' ) );
+		if ( 'direct_language' === $fault ) {
+			self::assertStringContainsString( 'retry', strtolower( $error->getMessage() ) );
 		}
 	}
 
-	/**
-	 * Invalidation is deferred until caller-owned work commits and is deduplicated.
-	 */
-	public function test_cache_invalidation_waits_for_durable_commit_and_bumps_once(): void {
-		global $wpdb;
+	/** @return array<string, array{string, string}> */
+	public function replacement_verification_fault_cases(): array {
+		$cases = array();
+		foreach ( array( 'post', 'term' ) as $kind ) {
+			foreach ( array( 'destination_delete', 'final_membership', 'direct_language' ) as $fault ) {
+				$cases[ $kind . ' / ' . $fault ] = array( $kind, $fault );
+			}
+		}
 
-		$post_versions = new Cache_Versions();
-		$post_repo     = Explicit_Dependency_Test_Factory::posts( $wpdb );
-		$post_target   = self::factory()->post->create();
-		$post_source   = self::factory()->post->create();
-		$post_group    = $post_repo->insert_member( $post_target, 'de' );
-		$wpdb->query( 'COMMIT' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-		$wpdb->query( 'START TRANSACTION' );
-		$before        = $post_versions->get( 'posts' );
-		$post_repo->replace_member( $post_group, $post_source, 'de' );
-		self::assertSame( $before, $post_versions->get( 'posts' ) );
-		self::assertGreaterThan( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
-
-		$wpdb->query( 'COMMIT' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-
-		self::assertSame( $before + 2, $post_versions->get( 'posts' ) );
-		self::assertSame( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
-		$wpdb->delete( $wpdb->prefix . 'pwmlang_post_translations', array( 'post_id' => $post_target ) );
-		$wpdb->delete( $wpdb->posts, array( 'ID' => $post_target ) );
-		$wpdb->delete( $wpdb->posts, array( 'ID' => $post_source ) );
-		$wpdb->query( 'START TRANSACTION' );
+		return $cases;
 	}
 
-	/**
-	 * A failed repository operation publishes no cache invalidation.
-	 */
+	/** @dataProvider locked_group_race_cases */
+	public function test_locked_group_race_loser_fails_cleanly_without_mutating_caller_object( string $kind, string $scenario, string $worker_script, string $worker_arg, string $outcome_flag, bool $expect_occupied ): void {
+		$group_id   = $this->kind_uuid( $kind, '0013' );
+		$seeded     = $this->create_object( $kind );
+		$caller     = $this->create_object( $kind );
+		$repository = $this->repository( $kind );
+		$this->insert_member( $kind, $repository, $seeded, 'de', 'unconfirmed_replace' === $scenario ? $group_id : null );
+		$loser = match ( $scenario ) {
+			'unconfirmed_replace' => fn(): Repository_Mutation => $this->replace_member( $kind, $repository, $group_id, $caller, 'en', false ),
+			'attach_unlinked'     => fn(): Repository_Mutation => $this->insert_member_from_source( $kind, $repository, $caller, 'en', $seeded ),
+			'replace_deleted'     => fn(): Repository_Mutation => $this->replace_member_from_source( $kind, $repository, $seeded, $caller, 'en', false ),
+		};
+
+		$this->run_worker_race(
+			$worker_script,
+			$kind,
+			array( $seeded, $caller ),
+			2,
+			fn( array $files ): array => array_merge( $this->worker_wp_args(), array( $kind, $seeded['object_id'], $worker_arg, $files[0], $files[1] ) ),
+			function ( array $worker, array $files ) use ( $loser, $expect_occupied, $outcome_flag, $kind, $repository, $caller ): void {
+				$this->wait_for_file( $files[0], 5.0 );
+				$error = $this->catch_throwable( Repository_Conflict::class, $loser );
+				self::assertTrue( $expect_occupied ? $error->is_occupied_language() : '' !== $error->getMessage() );
+				$outcome = $this->finish_worker_json( $worker, $files[1] );
+				self::assertTrue( $outcome[ $outcome_flag ] ?? false, wp_json_encode( $outcome ) );
+				self::assertArrayNotHasKey( 'error', $outcome, wp_json_encode( $outcome ) );
+				self::assertSame( array( null, null ), array( $repository->find_by_object( $caller['object_id'] ), $this->direct_object_language( $kind, $caller ) ) );
+			}
+		);
+	}
+
+	/** @return array<string, array{string, string, string, string, string, bool}> */
+	public function locked_group_race_cases(): array {
+		$scenarios = array(
+			'unconfirmed_replace' => array( 'concurrent-language-change-worker.php', 'en', 'changed', true ),
+			'attach_unlinked'     => array( 'concurrent-source-removal-worker.php', '0', 'removed', false ),
+			'replace_deleted'     => array( 'concurrent-source-removal-worker.php', '1', 'removed', false ),
+		);
+		$cases     = array();
+		foreach ( array( 'post', 'term' ) as $kind ) {
+			foreach ( $scenarios as $name => $spec ) {
+				$cases[ $kind . ' / ' . $name ] = array_merge( array( $kind, $name ), $spec );
+			}
+		}
+
+		return $cases;
+	}
+
+	/** @dataProvider object_kinds */
+	public function test_each_repository_mutation_bumps_its_cache_domain_once( string $kind ): void {
+		$created = array();
+		$this->without_test_transaction(
+			function () use ( $kind, &$created ): void {
+				$domain  = $this->cache_domain( $kind );
+				$repo    = $this->repository( $kind );
+				$target  = $this->create_object( $kind );
+				$source  = $this->create_object( $kind );
+				$delete  = $this->create_object( $kind );
+				$created = array( $target, $source, $delete );
+
+				$group   = $this->assert_bumps_domain( $domain, 1, fn(): string => $this->insert_member( $kind, $repo, $target, 'de' ) );
+				$events  = $this->assert_bumps_domain( $domain, 2, fn(): array => $this->record_actions( array( 'post' === $kind ? 'clean_post_cache' : 'clean_term_cache' ), fn(): Repository_Mutation => $this->replace_member( $kind, $repo, $group, $source, 'de' ) ) );
+				$cleaned = array();
+				foreach ( $events as $event ) {
+					if ( 'post' === $kind ) {
+						$cleaned[] = (int) $event['args'][0];
+					} elseif ( is_array( $event['args'][0] ?? null ) ) {
+						array_push( $cleaned, ...$event['args'][0] );
+					}
+				}
+				sort( $cleaned );
+				$expected = array( $target['resource_id'], $source['resource_id'], $source['resource_id'] );
+				sort( $expected );
+				self::assertSame( $expected, $cleaned );
+
+				$this->assert_bumps_domain( $domain, 1, static fn() => $repo->change_language( $source['object_id'], 'fr' ) );
+				$this->assert_bumps_domain( $domain, 1, static fn() => self::assertNotSame( array(), $repo->remove_member_with_outcome( $source['object_id'] )->unlinked ) );
+				$this->insert_member( $kind, $repo, $delete, 'de' );
+				$this->assert_bumps_domain( $domain, 1, static fn() => self::assertNotSame( array(), $repo->remove_member_with_outcome( $delete['object_id'] )->unlinked ) );
+			},
+			function () use ( $kind, &$created ): void {
+				$this->delete_objects( $kind, $created );
+			}
+		);
+	}
+
+	public function test_cache_invalidation_waits_for_durable_commit_and_bumps_once(): void {
+		global $wpdb;
+		$target = $this->create_object( 'post' );
+		$source = $this->create_object( 'post' );
+		$repo   = Explicit_Dependency_Test_Factory::posts( $wpdb );
+		$group  = $repo->insert_member( $target['object_id'], 'de' );
+
+		$this->without_test_transaction(
+			function () use ( $wpdb, $repo, $group, $source ): void {
+				$versions = new Cache_Versions();
+				$wpdb->query( 'START TRANSACTION' );
+				$before = $versions->get( 'posts' );
+				$repo->replace_member( $group, $source['object_id'], 'de' );
+				self::assertSame( $before, $versions->get( 'posts' ) );
+				self::assertGreaterThan( 0, After_Commit_Publications::pending_deferred( $wpdb ) );
+				$wpdb->query( 'COMMIT' );
+				After_Commit_Publications::flush_deferred( $wpdb );
+				self::assertSame( array( $before + 2, 0 ), array( $versions->get( 'posts' ), After_Commit_Publications::pending_deferred( $wpdb ) ) );
+			},
+			fn() => $this->delete_objects( 'post', array( $target, $source ) )
+		);
+	}
+
 	public function test_failed_repository_operation_does_not_invalidate_cache(): void {
 		global $wpdb;
-
 		$group_id  = '90000000-0000-4000-8000-000000000001';
 		$source_id = self::factory()->post->create();
-		$target_id = self::factory()->post->create();
-		$table     = $wpdb->prefix . 'pwmlang_post_translations';
-		( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->insert_member( $target_id, 'en', $group_id );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-		$versions = new Cache_Versions();
-		$before   = $versions->get( 'posts' );
-		$failed   = Explicit_Dependency_Test_Factory::posts(
+		$table     = $this->translation_table( 'post' );
+		Explicit_Dependency_Test_Factory::posts( $wpdb )->insert_member( self::factory()->post->create(), 'en', $group_id );
+		After_Commit_Publications::discard_deferred( $wpdb );
+		$failed = Explicit_Dependency_Test_Factory::posts(
 			$wpdb,
 			null,
 			static function ( string $checkpoint ) use ( $wpdb, $table, $source_id ): void {
@@ -1524,562 +518,156 @@ final class Schema_Integration_Test extends WP_UnitTestCase {
 				}
 			}
 		);
-
-		try {
-			$failed->replace_member( $group_id, $source_id, 'en' );
-			self::fail( 'The final verification must reject the injected unlink.' );
-		} catch ( Repository_Conflict $error ) {
-			self::assertStringContainsString( 'retry', strtolower( $error->getMessage() ) );
-		}
-
-		self::assertSame( $before, $versions->get( 'posts' ) );
-		self::assertGreaterThan( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb ) );
+		$error  = $this->assert_bumps_domain( 'posts', 0, fn() => $this->catch_throwable( Repository_Conflict::class, static fn() => $failed->replace_member( $group_id, $source_id, 'en' ) ) );
+		self::assertStringContainsString( 'retry', strtolower( $error->getMessage() ) );
+		self::assertGreaterThan( 0, After_Commit_Publications::pending_publications( $wpdb ) );
 	}
 
-	/**
-	 * Caller rollback discards publications and releases every deferred lock.
-	 */
 	public function test_caller_rollback_discards_cache_publication_and_deferred_locks(): void {
 		global $wpdb;
-
-		$versions   = new Cache_Versions();
-		$repository = Explicit_Dependency_Test_Factory::posts( $wpdb );
-		$post_id    = self::factory()->post->create();
-		$group_id   = '90000000-0000-4000-8000-000000000002';
-		$lock_name  = PressWOW\MultiLanguage\Database\Group_Lock::name( $group_id );
-		$before     = $versions->get( 'posts' );
-
-		$repository->insert_member( $post_id, 'de', $group_id );
-		self::assertGreaterThan( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb ) );
-		self::assertGreaterThan( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
-
+		$group_id = '90000000-0000-4000-8000-000000000002';
+		$before   = ( new Cache_Versions() )->get( 'posts' );
+		Explicit_Dependency_Test_Factory::posts( $wpdb )->insert_member( self::factory()->post->create(), 'de', $group_id );
+		self::assertGreaterThan( 0, After_Commit_Publications::pending_publications( $wpdb ) );
+		self::assertGreaterThan( 0, After_Commit_Publications::pending_deferred( $wpdb ) );
 		$wpdb->query( 'ROLLBACK' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-
-		self::assertSame( $before, $versions->get( 'posts' ) );
-		self::assertSame( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
-		self::assertSame(
-			1,
-			(int) $wpdb->get_var( $wpdb->prepare( 'SELECT IS_FREE_LOCK(%s)', $lock_name ) )
-		);
+		After_Commit_Publications::discard_deferred( $wpdb );
+		self::assertSame( array( $before, 0, 1 ), array( ( new Cache_Versions() )->get( 'posts' ), After_Commit_Publications::pending_deferred( $wpdb ), (int) $wpdb->get_var( $wpdb->prepare( 'SELECT IS_FREE_LOCK(%s)', Group_Lock::name( $group_id ) ) ) ) );
 		$wpdb->query( 'START TRANSACTION' );
 	}
 
 	public function test_owned_transaction_flushes_commit_callbacks_and_discards_rollback_callbacks(): void {
 		global $wpdb;
-
-		$wpdb->query( 'COMMIT' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-		$transaction = new Transaction( $wpdb, array( $wpdb->posts ) );
-		$events      = array();
-		$transaction->run(
-			static function () use ( $wpdb, &$events ): void {
-				\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_semantic_after_commit(
-					$wpdb,
-					'owned-success',
-					static function () use ( &$events ): void {
-						$events[] = 'committed';
+		$this->without_test_transaction(
+			function () use ( $wpdb ): void {
+				$transaction = new Transaction( $wpdb, array( $wpdb->posts ) );
+				$events      = array();
+				$transaction->run(
+					function () use ( $wpdb, &$events ): void {
+						After_Commit_Publications::defer_semantic_after_commit( $wpdb, 'owned-success', $this->append_label( $events, 'committed' ) );
 					}
 				);
+				self::assertSame( array( array( 'committed' ), 0 ), array( $events, After_Commit_Publications::pending_deferred( $wpdb ) ) );
+
+				$failing = function () use ( $wpdb, &$events ): void {
+					After_Commit_Publications::defer_semantic_after_commit( $wpdb, 'owned-rollback', $this->append_label( $events, 'rolled-back' ) );
+					throw new RuntimeException( 'synthetic rollback' );
+				};
+				self::assertSame( 'synthetic rollback', $this->catch_throwable( RuntimeException::class, static fn() => $transaction->run( $failing ) )->getMessage() );
+				self::assertSame( array( array( 'committed' ), 0 ), array( $events, After_Commit_Publications::pending_deferred( $wpdb ) ) );
 			}
 		);
-		self::assertSame( array( 'committed' ), $events );
-		self::assertSame( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
-
-		try {
-			$transaction->run(
-				static function () use ( $wpdb, &$events ): void {
-					\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_semantic_after_commit(
-						$wpdb,
-						'owned-rollback',
-						static function () use ( &$events ): void {
-							$events[] = 'rolled-back';
-						}
-					);
-					throw new RuntimeException( 'synthetic rollback' );
-				}
-			);
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'synthetic rollback', $error->getMessage() );
-		}
-		self::assertSame( array( 'committed' ), $events );
-		self::assertSame( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
-		$wpdb->query( 'START TRANSACTION' );
 	}
 
-	/**
-	 * Caller-owned source preparation remains invalidatable after later failure.
-	 */
-	public function test_caller_owned_partial_source_preparation_is_flushed_for_posts_and_terms(): void {
+	/** @dataProvider object_kinds */
+	public function test_caller_owned_partial_source_preparation_is_flushed( string $kind ): void {
 		global $wpdb;
-
-		$post_group  = '91000000-0000-4000-8000-000000000001';
-		$post_target = self::factory()->post->create();
-		$post_source = self::factory()->post->create();
-		$post_repo   = Explicit_Dependency_Test_Factory::posts( $wpdb );
-		$post_repo->insert_member( $post_target, 'en', $post_group );
-
-		$term_group  = '91000000-0000-4000-8000-000000000002';
-		$term_target = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$term_source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$target_tt   = $this->term_taxonomy_id( $term_target->term_id, 'category' );
-		$source_tt   = $this->term_taxonomy_id( $term_source->term_id, 'category' );
-		$term_repo   = Explicit_Dependency_Test_Factory::terms( $wpdb );
-		$term_repo->insert_member( $target_tt, $term_target->term_id, 'category', 'en', $term_group );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-
-		$post_versions = new Cache_Versions();
-		$term_versions = new Cache_Versions();
-		$posts_before  = $post_versions->get( 'posts' );
-		$terms_before  = $term_versions->get( 'terms' );
-		$checkpoint    = static function ( string $name ): void {
-			if ( 'destination_released' === $name ) {
-				throw new RuntimeException( 'Stop after durable destination release.' );
-			}
-		};
-
+		$pair = $this->create_grouped_pair( $kind, $this->kind_uuid( $kind, '9101' ) );
+		After_Commit_Publications::discard_deferred( $wpdb );
+		$domain = $this->cache_domain( $kind );
+		$before = ( new Cache_Versions() )->get( $domain );
+		self::assertSame( 'Stop after durable destination release.', $this->assert_bumps_domain( $domain, 0, fn() => $this->catch_throwable( RuntimeException::class, fn() => $this->replace_member( $kind, $this->repository( $kind, checkpoint: $this->fail_at( 'destination_released', 'Stop after durable destination release.' ) ), $pair['group_id'], $pair['source'], 'en' ) ) )->getMessage() );
+		self::assertGreaterThanOrEqual( 1, After_Commit_Publications::pending_publications( $wpdb ) );
 		try {
-			( Explicit_Dependency_Test_Factory::posts( $wpdb, null, $checkpoint ) )
-				->replace_member( $post_group, $post_source, 'en' );
-			self::fail( 'Post replacement must stop at the injected checkpoint.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Stop after durable destination release.', $error->getMessage() );
-		}
-		try {
-			( Explicit_Dependency_Test_Factory::terms( $wpdb, null, $checkpoint ) )
-				->replace_member( $term_group, $source_tt, $term_source->term_id, 'category', 'en' );
-			self::fail( 'Term replacement must stop at the injected checkpoint.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Stop after durable destination release.', $error->getMessage() );
-		}
-
-		self::assertSame( $posts_before, $post_versions->get( 'posts' ) );
-		self::assertSame( $terms_before, $term_versions->get( 'terms' ) );
-		self::assertGreaterThanOrEqual( 2, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_publications( $wpdb ) );
-
-		$wpdb->query( 'COMMIT' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-		self::assertSame( $posts_before + 2, $post_versions->get( 'posts' ) );
-		self::assertSame( $terms_before + 2, $term_versions->get( 'terms' ) );
-
-		$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_post_translations" );
-		$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_term_translations" );
-		foreach ( array( $post_target, $post_source ) as $post_id ) {
-			$wpdb->delete( $wpdb->posts, array( 'ID' => $post_id ) );
-		}
-		foreach ( array( $term_target->term_id, $term_source->term_id ) as $term_id ) {
-			$wpdb->delete( $wpdb->term_taxonomy, array( 'term_id' => $term_id ) );
-			$wpdb->delete( $wpdb->terms, array( 'term_id' => $term_id ) );
-		}
-		$wpdb->query( 'START TRANSACTION' );
-	}
-
-	/**
-	 * Nontransactional partial source preparation invalidates immediately.
-	 */
-	public function test_nontransactional_partial_source_preparation_invalidates_posts_and_terms(): void {
-		global $wpdb;
-
-		$post_group  = '92000000-0000-4000-8000-000000000001';
-		$post_target = self::factory()->post->create();
-		$post_source = self::factory()->post->create();
-		( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->insert_member( $post_target, 'en', $post_group );
-
-		$term_group  = '92000000-0000-4000-8000-000000000002';
-		$term_target = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$term_source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$target_tt   = $this->term_taxonomy_id( $term_target->term_id, 'category' );
-		$source_tt   = $this->term_taxonomy_id( $term_source->term_id, 'category' );
-		( Explicit_Dependency_Test_Factory::terms( $wpdb ) )
-			->insert_member( $target_tt, $term_target->term_id, 'category', 'en', $term_group );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-
-		$post_versions = new Cache_Versions();
-		$term_versions = new Cache_Versions();
-		$posts_before  = $post_versions->get( 'posts' );
-		$terms_before  = $term_versions->get( 'terms' );
-		$checkpoint    = static function ( string $name ): void {
-			if ( 'destination_released' === $name ) {
-				throw new RuntimeException( 'Nontransactional destination released.' );
-			}
-		};
-		$unsupported   = static fn(): bool => false;
-
-		try {
-			( Explicit_Dependency_Test_Factory::posts( $wpdb, null, $checkpoint, $unsupported ) )
-				->replace_member( $post_group, $post_source, 'en' );
-			self::fail( 'Post replacement must stop at the injected checkpoint.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Nontransactional destination released.', $error->getMessage() );
-		}
-		try {
-			( Explicit_Dependency_Test_Factory::terms( $wpdb, null, $checkpoint, $unsupported ) )
-				->replace_member( $term_group, $source_tt, $term_source->term_id, 'category', 'en' );
-			self::fail( 'Term replacement must stop at the injected checkpoint.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Nontransactional destination released.', $error->getMessage() );
-		}
-
-		self::assertSame( $posts_before + 2, $post_versions->get( 'posts' ) );
-		self::assertSame( $terms_before + 2, $term_versions->get( 'terms' ) );
-	}
-
-	/**
-	 * Exact-member fast paths invalidate when final verification is interrupted.
-	 */
-	public function test_nontransactional_fast_path_verification_failure_invalidates_posts_and_terms(): void {
-		global $wpdb;
-
-		$post_group = '92500000-0000-4000-8000-000000000001';
-		$post_id    = self::factory()->post->create();
-		( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->insert_member( $post_id, 'en', $post_group );
-
-		$term_group = '92500000-0000-4000-8000-000000000002';
-		$term       = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$term_tt    = $this->term_taxonomy_id( $term->term_id, 'category' );
-		( Explicit_Dependency_Test_Factory::terms( $wpdb ) )
-			->insert_member( $term_tt, $term->term_id, 'category', 'en', $term_group );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-
-		$post_versions = new Cache_Versions();
-		$term_versions = new Cache_Versions();
-		$posts_before  = $post_versions->get( 'posts' );
-		$terms_before  = $term_versions->get( 'terms' );
-		$unsupported   = static fn(): bool => false;
-		$post_failure  = static function ( string $name ) use ( $wpdb, $post_id ): void {
-			if ( 'before_replace_verify' === $name ) {
-				$wpdb->update( $wpdb->posts, array( 'language' => 'fr' ), array( 'ID' => $post_id ) );
-			}
-		};
-		$term_failure  = static function ( string $name ) use ( $wpdb, $term ): void {
-			if ( 'before_replace_verify' === $name ) {
-				$wpdb->update( $wpdb->terms, array( 'language' => 'fr' ), array( 'term_id' => $term->term_id ) );
-			}
-		};
-
-		try {
-			( Explicit_Dependency_Test_Factory::posts( $wpdb, null, $post_failure, $unsupported ) )
-				->replace_member( $post_group, $post_id, 'en' );
-			self::fail( 'Post fast-path verification must reject the injected divergence.' );
-		} catch ( Repository_Conflict $error ) {
-			self::assertStringContainsString( 'retry', strtolower( $error->getMessage() ) );
-		}
-		try {
-			( Explicit_Dependency_Test_Factory::terms( $wpdb, null, $term_failure, $unsupported ) )
-				->replace_member( $term_group, $term_tt, $term->term_id, 'category', 'en' );
-			self::fail( 'Term fast-path verification must reject the injected divergence.' );
-		} catch ( Repository_Conflict $error ) {
-			self::assertStringContainsString( 'retry', strtolower( $error->getMessage() ) );
-		}
-
-		self::assertSame( $posts_before + 1, $post_versions->get( 'posts' ) );
-		self::assertSame( $terms_before + 1, $term_versions->get( 'terms' ) );
-	}
-
-	/**
-	 * Insert, remove, and change interruptions retain conservative invalidation.
-	 */
-	public function test_nontransactional_partial_mutation_paths_invalidate_posts_and_terms(): void {
-		global $wpdb;
-
-		$unsupported   = static fn(): bool => false;
-		$post_versions = new Cache_Versions();
-		$term_versions = new Cache_Versions();
-		$post_insert   = self::factory()->post->create();
-		$before        = $post_versions->get( 'posts' );
-
-		try {
-			( Explicit_Dependency_Test_Factory::posts(
-				$wpdb,
-				null,
-				static function ( string $name ): void {
-					if ( 'membership_inserted' === $name ) {
-						throw new RuntimeException( 'Post membership inserted.' );
-					}
-				},
-				$unsupported
-			) )->insert_member( $post_insert, 'de' );
-			self::fail( 'Post insertion must stop after membership persistence.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Post membership inserted.', $error->getMessage() );
-		}
-		self::assertSame( $before + 1, $post_versions->get( 'posts' ) );
-
-		$before = $post_versions->get( 'posts' );
-		try {
-			( Explicit_Dependency_Test_Factory::posts(
-				$wpdb,
-				null,
-				static function ( string $name ): void {
-					if ( 'membership_deleted' === $name ) {
-						throw new RuntimeException( 'Post membership deleted.' );
-					}
-				},
-				$unsupported
-			) )->remove_member_with_outcome( $post_insert );
-			self::fail( 'Post removal must stop after membership deletion.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Post membership deleted.', $error->getMessage() );
-		}
-		self::assertSame( $before + 1, $post_versions->get( 'posts' ) );
-
-		$post_change = self::factory()->post->create();
-		( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->insert_member( $post_change, 'de' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-		$before = $post_versions->get( 'posts' );
-		try {
-			( Explicit_Dependency_Test_Factory::posts(
-				$wpdb,
-				null,
-				static function ( string $name ): void {
-					if ( 'membership_language_updated' === $name ) {
-						throw new RuntimeException( 'Post membership language updated.' );
-					}
-				},
-				$unsupported
-			) )->change_language( $post_change, 'fr' );
-			self::fail( 'Post language change must stop after membership update.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Post membership language updated.', $error->getMessage() );
-		}
-		self::assertSame( $before + 1, $post_versions->get( 'posts' ) );
-
-		$term_insert = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$insert_tt   = $this->term_taxonomy_id( $term_insert->term_id, 'category' );
-		$before      = $term_versions->get( 'terms' );
-		try {
-			( Explicit_Dependency_Test_Factory::terms(
-				$wpdb,
-				null,
-				static function ( string $name ): void {
-					if ( 'membership_inserted' === $name ) {
-						throw new RuntimeException( 'Term membership inserted.' );
-					}
-				},
-				$unsupported
-			) )->insert_member( $insert_tt, $term_insert->term_id, 'category', 'de' );
-			self::fail( 'Term insertion must stop after membership persistence.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Term membership inserted.', $error->getMessage() );
-		}
-		self::assertSame( $before + 1, $term_versions->get( 'terms' ) );
-
-		$before = $term_versions->get( 'terms' );
-		try {
-			( Explicit_Dependency_Test_Factory::terms(
-				$wpdb,
-				null,
-				static function ( string $name ): void {
-					if ( 'membership_deleted' === $name ) {
-						throw new RuntimeException( 'Term membership deleted.' );
-					}
-				},
-				$unsupported
-			) )->remove_member_with_outcome( $insert_tt );
-			self::fail( 'Term removal must stop after membership deletion.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Term membership deleted.', $error->getMessage() );
-		}
-		self::assertSame( $before + 1, $term_versions->get( 'terms' ) );
-
-		$term_change = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-		$change_tt   = $this->term_taxonomy_id( $term_change->term_id, 'category' );
-		( Explicit_Dependency_Test_Factory::terms( $wpdb ) )
-			->insert_member( $change_tt, $term_change->term_id, 'category', 'de' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-		$before = $term_versions->get( 'terms' );
-		try {
-			( Explicit_Dependency_Test_Factory::terms(
-				$wpdb,
-				null,
-				static function ( string $name ): void {
-					if ( 'membership_language_updated' === $name ) {
-						throw new RuntimeException( 'Term membership language updated.' );
-					}
-				},
-				$unsupported
-			) )->change_language( $change_tt, 'fr' );
-			self::fail( 'Term language change must stop after membership update.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'Term membership language updated.', $error->getMessage() );
-		}
-		self::assertSame( $before + 1, $term_versions->get( 'terms' ) );
-	}
-
-	/**
-	 * Repository-owned source transactions publish only their committed phase.
-	 */
-	public function test_repository_owned_partial_source_preparation_invalidates_posts_and_terms(): void {
-		global $wpdb;
-
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-
-		try {
-			$post_group  = '93000000-0000-4000-8000-000000000001';
-			$post_target = self::factory()->post->create();
-			$post_source = self::factory()->post->create();
-			( Explicit_Dependency_Test_Factory::posts( $wpdb ) )->insert_member( $post_target, 'en', $post_group );
-
-			$term_group  = '93000000-0000-4000-8000-000000000002';
-			$term_target = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-			$term_source = self::factory()->term->create_and_get( array( 'taxonomy' => 'category' ) );
-			$target_tt   = $this->term_taxonomy_id( $term_target->term_id, 'category' );
-			$source_tt   = $this->term_taxonomy_id( $term_source->term_id, 'category' );
-			( Explicit_Dependency_Test_Factory::terms( $wpdb ) )
-				->insert_member( $target_tt, $term_target->term_id, 'category', 'en', $term_group );
-
-			$post_versions = new Cache_Versions();
-			$term_versions = new Cache_Versions();
-			$posts_before  = $post_versions->get( 'posts' );
-			$terms_before  = $term_versions->get( 'terms' );
-			$checkpoint    = static function ( string $name ): void {
-				if ( 'destination_released' === $name ) {
-					throw new RuntimeException( 'Owned destination rolled back.' );
-				}
-			};
-
-			try {
-				( Explicit_Dependency_Test_Factory::posts( $wpdb, null, $checkpoint ) )
-					->replace_member( $post_group, $post_source, 'en' );
-				self::fail( 'Post replacement must stop at the injected checkpoint.' );
-			} catch ( RuntimeException $error ) {
-				self::assertSame( 'Owned destination rolled back.', $error->getMessage() );
-			}
-			try {
-				( Explicit_Dependency_Test_Factory::terms( $wpdb, null, $checkpoint ) )
-					->replace_member( $term_group, $source_tt, $term_source->term_id, 'category', 'en' );
-				self::fail( 'Term replacement must stop at the injected checkpoint.' );
-			} catch ( RuntimeException $error ) {
-				self::assertSame( 'Owned destination rolled back.', $error->getMessage() );
-			}
-
-			self::assertSame( $posts_before + 1, $post_versions->get( 'posts' ) );
-			self::assertSame( $terms_before + 1, $term_versions->get( 'terms' ) );
+			$wpdb->query( 'COMMIT' );
+			After_Commit_Publications::flush_deferred( $wpdb );
+			self::assertSame( $before + 2, ( new Cache_Versions() )->get( $domain ) );
 		} finally {
-			$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_post_translations" );
-			$wpdb->query( "DELETE FROM {$wpdb->prefix}pwmlang_term_translations" );
-			foreach ( array( $post_target ?? 0, $post_source ?? 0 ) as $post_id ) {
-				if ( 0 < $post_id ) {
-					wp_delete_post( $post_id, true );
-				}
-			}
-			foreach ( array( $term_target ?? null, $term_source ?? null ) as $term ) {
-				if ( $term instanceof WP_Term ) {
-					wp_delete_term( $term->term_id, 'category' );
-				}
-			}
-			$wpdb->query( 'SET autocommit = 0' );
+			$this->delete_objects( $kind, array( $pair['target'], $pair['source'] ) );
+			$wpdb->query( 'COMMIT' );
 			$wpdb->query( 'START TRANSACTION' );
 		}
 	}
 
-	/**
-	 * Deferred epochs are isolated by wpdb connection and explicit completion.
-	 */
+	/** @dataProvider object_kinds */
+	public function test_nontransactional_partial_failures_invalidate_cache( string $kind ): void {
+		global $wpdb;
+		$unsupported = static fn(): bool => false;
+		$domain      = $this->cache_domain( $kind );
+		$pair        = $this->create_grouped_pair( $kind, $this->kind_uuid( $kind, '9201' ) );
+		After_Commit_Publications::discard_deferred( $wpdb );
+		self::assertSame( 'Nontransactional destination released.', $this->assert_bumps_domain( $domain, 2, fn() => $this->catch_throwable( RuntimeException::class, fn() => $this->replace_member( $kind, $this->repository( $kind, checkpoint: $this->fail_at( 'destination_released', 'Nontransactional destination released.' ), transaction_support: $unsupported ), $pair['group_id'], $pair['source'], 'en' ) ) )->getMessage() );
+
+		$fast_group = $this->kind_uuid( $kind, '9251' );
+		$fixture    = $this->create_object( $kind );
+		$this->insert_member( $kind, $this->repository( $kind ), $fixture, 'en', $fast_group );
+		After_Commit_Publications::discard_deferred( $wpdb );
+		$diverge = function ( string $name ) use ( $kind, $fixture ): void {
+			if ( 'before_replace_verify' === $name ) {
+				$this->update_direct_object_language( $kind, $fixture, 'fr' );
+			}
+		};
+		self::assertStringContainsString( 'retry', strtolower( $this->assert_bumps_domain( $domain, 1, fn() => $this->catch_throwable( Repository_Conflict::class, fn() => $this->replace_member( $kind, $this->repository( $kind, checkpoint: $diverge, transaction_support: $unsupported ), $fast_group, $fixture, 'en' ) ) )->getMessage() ) );
+
+		$inserted = $this->create_object( $kind );
+		$changed  = $this->create_object( $kind );
+		$this->insert_member( $kind, $this->repository( $kind ), $changed, 'de' );
+		After_Commit_Publications::discard_deferred( $wpdb );
+		$paths = array(
+			array( 'membership_inserted', 'Membership inserted.', fn( Post_Translation_Repository|Term_Translation_Repository $repo ) => $this->insert_member( $kind, $repo, $inserted, 'de' ) ),
+			array( 'membership_deleted', 'Membership deleted.', static fn( Post_Translation_Repository|Term_Translation_Repository $repo ) => $repo->remove_member_with_outcome( $inserted['object_id'] ) ),
+			array( 'membership_language_updated', 'Membership language updated.', static fn( Post_Translation_Repository|Term_Translation_Repository $repo ) => $repo->change_language( $changed['object_id'], 'fr' ) ),
+		);
+		foreach ( $paths as list( $checkpoint, $message, $op ) ) {
+			$repo = $this->repository( $kind, checkpoint: $this->fail_at( $checkpoint, $message ), transaction_support: $unsupported );
+			self::assertSame( $message, $this->assert_bumps_domain( $domain, 1, fn() => $this->catch_throwable( RuntimeException::class, static fn() => $op( $repo ) ) )->getMessage() );
+		}
+	}
+
+	/** @dataProvider object_kinds */
+	public function test_repository_owned_partial_source_preparation_invalidates( string $kind ): void {
+		$created = array();
+		$this->without_test_transaction(
+			function () use ( $kind, &$created ): void {
+				$pair    = $this->create_grouped_pair( $kind, $this->kind_uuid( $kind, '9301' ) );
+				$created = array( $pair['target'], $pair['source'] );
+				self::assertSame( 'Owned destination rolled back.', $this->assert_bumps_domain( $this->cache_domain( $kind ), 1, fn() => $this->catch_throwable( RuntimeException::class, fn() => $this->replace_member( $kind, $this->repository( $kind, checkpoint: $this->fail_at( 'destination_released', 'Owned destination rolled back.' ) ), $pair['group_id'], $pair['source'], 'en' ) ) )->getMessage() );
+			},
+			function () use ( $kind, &$created ): void {
+				$this->delete_objects( $kind, $created );
+			}
+		);
+	}
+
 	public function test_deferred_completion_is_connection_and_epoch_scoped(): void {
 		global $wpdb;
-
-		$second = $this->new_wpdb_connection();
+		$second   = $this->new_wpdb_connection();
+		$counters = array( 0, 0, 0, 0 );
+		$inc      = static function ( int $slot, int $step = 1 ) use ( &$counters ): Closure {
+			return static function () use ( &$counters, $slot, $step ): void {
+				$counters[ $slot ] += $step;
+			};
+		};
 		$wpdb->query( 'COMMIT' );
-		$first_commits  = 0;
-		$first_cleanups = 0;
-		$second_commits = 0;
-		$second_cleanups = 0;
-
 		try {
 			$wpdb->query( 'START TRANSACTION' );
 			$second->query( 'START TRANSACTION' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_after_transaction(
-				$wpdb,
-				'cache:posts',
-				static function () use ( &$first_commits ): void {
-					++$first_commits;
-				},
-				static function () use ( &$first_cleanups ): void {
-					++$first_cleanups;
-				}
-			);
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_after_transaction(
-				$second,
-				'cache:posts',
-				static function () use ( &$second_commits ): void {
-					++$second_commits;
-				},
-				static function () use ( &$second_cleanups ): void {
-					++$second_cleanups;
-				}
-			);
-
+			After_Commit_Publications::defer_after_transaction( $wpdb, 'cache:posts', $inc( 0 ), $inc( 1 ) );
+			After_Commit_Publications::defer_after_transaction( $second, 'cache:posts', $inc( 2 ), $inc( 3 ) );
 			$wpdb->query( 'COMMIT' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			self::assertSame( 1, $first_commits );
-			self::assertSame( 1, $first_cleanups );
-			self::assertSame( 0, $second_commits );
-			self::assertSame( 0, $second_cleanups );
-			self::assertSame( 1, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $second ) );
+			After_Commit_Publications::flush_deferred( $wpdb );
+			self::assertSame( array( array( 1, 1, 0, 0 ), 1 ), array( $counters, After_Commit_Publications::pending_deferred( $second ) ) );
 
 			$second->query( 'ROLLBACK' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $second );
-			self::assertSame( 0, $second_commits );
-			self::assertSame( 1, $second_cleanups );
+			After_Commit_Publications::discard_deferred( $second );
+			self::assertSame( array( 0, 1 ), array( $counters[2], $counters[3] ) );
 
 			$wpdb->query( 'START TRANSACTION' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_after_transaction(
-				$wpdb,
-				'cache:posts',
-				static function () use ( &$first_commits ): void {
-					++$first_commits;
-				},
-				static function () use ( &$first_cleanups ): void {
-					++$first_cleanups;
-				}
-			);
+			After_Commit_Publications::defer_after_transaction( $wpdb, 'cache:posts', $inc( 0 ), $inc( 1 ) );
 			$wpdb->query( 'ROLLBACK' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-			self::assertSame( 1, $first_commits );
-			self::assertSame( 2, $first_cleanups );
+			After_Commit_Publications::discard_deferred( $wpdb );
+			self::assertSame( array( 1, 2 ), array( $counters[0], $counters[1] ) );
 
 			$wpdb->query( 'START TRANSACTION' );
 			$second->query( 'START TRANSACTION' );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_after_transaction(
-				$wpdb,
-				'shutdown:posts',
-				static function () use ( &$first_commits ): void {
-					++$first_commits;
-				},
-				static function () use ( &$first_cleanups ): void {
-					++$first_cleanups;
-				}
-			);
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_after_transaction(
-				$wpdb,
-				'shutdown:posts',
-				static function () use ( &$first_commits ): void {
-					$first_commits += 100;
-				}
-			);
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_after_transaction(
-				$second,
-				'shutdown:terms',
-				static function () use ( &$second_commits ): void {
-					++$second_commits;
-				},
-				static function () use ( &$second_cleanups ): void {
-					++$second_cleanups;
-				}
-			);
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::finish_request();
-			self::assertSame( 2, $first_commits );
-			self::assertSame( 3, $first_cleanups );
-			self::assertSame( 1, $second_commits );
-			self::assertSame( 2, $second_cleanups );
-			self::assertSame( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
-			self::assertSame( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $second ) );
+			After_Commit_Publications::defer_after_transaction( $wpdb, 'shutdown:posts', $inc( 0 ), $inc( 1 ) );
+			After_Commit_Publications::defer_after_transaction( $wpdb, 'shutdown:posts', $inc( 0, 100 ) );
+			After_Commit_Publications::defer_after_transaction( $second, 'shutdown:terms', $inc( 2 ), $inc( 3 ) );
+			After_Commit_Publications::finish_request();
+			self::assertSame( array( array( 2, 3, 1, 2 ), 0, 0 ), array( $counters, After_Commit_Publications::pending_deferred( $wpdb ), After_Commit_Publications::pending_deferred( $second ) ) );
 		} finally {
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $wpdb );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::discard_deferred( $second );
+			After_Commit_Publications::discard_deferred( $wpdb );
+			After_Commit_Publications::discard_deferred( $second );
 			$wpdb->query( 'ROLLBACK' );
 			$wpdb->query( 'START TRANSACTION' );
 			$second->query( 'ROLLBACK' );
@@ -2087,579 +675,428 @@ final class Schema_Integration_Test extends WP_UnitTestCase {
 		}
 	}
 
-	public function test_deferred_commit_failure_blocks_later_publications_but_runs_every_cleanup(): void {
+	/**
+	 * @dataProvider deferred_commit_failure_cases
+	 * @param array<int, string> $expected_published Expected published labels.
+	 * @param array<int, string> $expected_cleaned   Expected cleaned labels.
+	 */
+	public function test_deferred_commit_failure_preserves_ordering_and_runs_every_cleanup( string $scenario, string $expected_error, array $expected_published, array $expected_cleaned, ?string $expected_option ): void {
 		global $wpdb;
-
 		$published = array();
 		$cleaned   = array();
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'START TRANSACTION' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_semantic_after_commit(
-			$wpdb,
-			'state',
-			static function () use ( &$published ): void {
-				$published[] = 'state';
-				throw new RuntimeException( 'state persistence failed' );
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'state';
-			}
-		);
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_semantic_after_commit(
-			$wpdb,
-			'event',
-			static function () use ( &$published ): void {
-				$published[] = 'event';
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'event';
-			}
-		);
+		$opt_key   = 'pwmlang_deferred_' . $scenario . '_' . wp_generate_uuid4();
+		delete_option( $opt_key );
 
-		$wpdb->query( 'COMMIT' );
-		try {
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			self::fail( 'The first failed commit callback must be reported.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'state persistence failed', $error->getMessage() );
-		}
+		$this->with_fresh_transaction(
+			function () use ( $wpdb, $scenario, $opt_key, $expected_error, $expected_published, $expected_cleaned, $expected_option, &$published, &$cleaned ): void {
+				if ( 'semantic_blocks_later' === $scenario ) {
+					After_Commit_Publications::defer_semantic_after_commit( $wpdb, 'state', $this->fail_and_append( $published, 'state', 'state persistence failed' ), $this->append_label( $cleaned, 'state' ) );
+					After_Commit_Publications::defer_semantic_after_commit( $wpdb, 'event', $this->append_label( $published, 'event' ), $this->append_label( $cleaned, 'event' ) );
+				} elseif ( 'semantic_runs_mandatory' === $scenario ) {
+					After_Commit_Publications::defer_after_transaction( $wpdb, 'cache-a', $this->append_label( $published, 'cache-a' ), $this->append_label( $cleaned, 'cache-a' ) );
+					After_Commit_Publications::defer_semantic_after_commit( $wpdb, 'semantic-a', $this->fail_and_append( $published, 'semantic-a', 'listener failed' ), $this->append_label( $cleaned, 'semantic-a' ) );
+					After_Commit_Publications::defer_after_transaction(
+						$wpdb,
+						'cache-b',
+						static function () use ( &$published, $opt_key ): void {
+							$published[] = 'cache-b';
+							update_option( $opt_key, 'visible', false );
+						},
+						$this->append_label( $cleaned, 'cache-b' )
+					);
+					After_Commit_Publications::defer_semantic_after_commit( $wpdb, 'semantic-b', $this->append_label( $published, 'semantic-b' ), $this->append_label( $cleaned, 'semantic-b' ) );
+				} else {
+					After_Commit_Publications::defer_semantic_after_commit( $wpdb, 'semantic-listener', $this->fail_and_append( $published, 'listener', 'listener failed' ), $this->append_label( $cleaned, 'listener' ) );
+					After_Commit_Publications::defer_durability_after_commit( $wpdb, 'durable-state', static fn() => update_option( $opt_key, 'persisted', false ), $this->append_label( $cleaned, 'durability' ) );
+					After_Commit_Publications::defer_semantic_after_commit( $wpdb, 'later-event', $this->append_label( $published, 'later' ), $this->append_label( $cleaned, 'later' ) );
+				}
 
-		self::assertSame( array( 'state' ), $published );
-		self::assertSame( array( 'state', 'event' ), $cleaned );
-		self::assertSame( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
-		$wpdb->query( 'START TRANSACTION' );
+				$wpdb->query( 'COMMIT' );
+				self::assertSame( $expected_error, $this->catch_throwable( RuntimeException::class, static fn() => After_Commit_Publications::flush_deferred( $wpdb ) )->getMessage() );
+				self::assertSame( array( $expected_published, $expected_cleaned, 0 ), array( $published, $cleaned, After_Commit_Publications::pending_deferred( $wpdb ) ) );
+				if ( null !== $expected_option ) {
+					self::assertSame( $expected_option, get_option( $opt_key ) );
+				}
+			},
+			array( $opt_key )
+		);
 	}
 
-	public function test_semantic_commit_failure_still_runs_later_mandatory_callbacks_and_every_cleanup(): void {
-		global $wpdb;
-
-		$published = array();
-		$cleaned   = array();
-		$cache_key = 'pwmlang_deferred_cache_' . wp_generate_uuid4();
-		delete_option( $cache_key );
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'START TRANSACTION' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_after_transaction(
-			$wpdb,
-			'cache-a',
-			static function () use ( &$published ): void {
-				$published[] = 'cache-a';
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'cache-a';
-			}
+	/** @return array<string, array{string, string, array<int, string>, array<int, string>, ?string}> */
+	public function deferred_commit_failure_cases(): array {
+		return array(
+			'semantic blocks later'     => array( 'semantic_blocks_later', 'state persistence failed', array( 'state' ), array( 'state', 'event' ), null ),
+			'semantic runs mandatory'   => array( 'semantic_runs_mandatory', 'listener failed', array( 'cache-a', 'semantic-a', 'cache-b' ), array( 'cache-a', 'semantic-a', 'cache-b', 'semantic-b' ), 'visible' ),
+			'durability after semantic' => array( 'durability_after_semantic', 'listener failed', array( 'listener' ), array( 'listener', 'durability', 'later' ), 'persisted' ),
 		);
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_semantic_after_commit(
-			$wpdb,
-			'semantic-a',
-			static function () use ( &$published ): void {
-				$published[] = 'semantic-a';
-				throw new RuntimeException( 'listener failed' );
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'semantic-a';
-			}
-		);
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_after_transaction(
-			$wpdb,
-			'cache-b',
-			static function () use ( &$published, $cache_key ): void {
-				$published[] = 'cache-b';
-				update_option( $cache_key, 'visible', false );
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'cache-b';
-			}
-		);
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_semantic_after_commit(
-			$wpdb,
-			'semantic-b',
-			static function () use ( &$published ): void {
-				$published[] = 'semantic-b';
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'semantic-b';
-			}
-		);
-
-		$wpdb->query( 'COMMIT' );
-		try {
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			self::fail( 'The failed semantic callback must be reported.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'listener failed', $error->getMessage() );
-		}
-
-		self::assertSame( array( 'cache-a', 'semantic-a', 'cache-b' ), $published );
-		self::assertSame( 'visible', get_option( $cache_key ) );
-		self::assertSame( array( 'cache-a', 'semantic-a', 'cache-b', 'semantic-b' ), $cleaned );
-		self::assertSame( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
-		delete_option( $cache_key );
-		$wpdb->query( 'START TRANSACTION' );
-	}
-
-	public function test_confirmed_durability_runs_after_semantic_failure_and_suppresses_later_event(): void {
-		global $wpdb;
-
-		$durability_key = 'pwmlang_durability_' . wp_generate_uuid4();
-		$events         = array();
-		$cleaned        = array();
-		delete_option( $durability_key );
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'START TRANSACTION' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_semantic_after_commit(
-			$wpdb,
-			'semantic-listener',
-			static function () use ( &$events ): void {
-				$events[] = 'listener';
-				throw new RuntimeException( 'listener failed' );
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'listener';
-			}
-		);
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_durability_after_commit(
-			$wpdb,
-			'durable-state',
-			static function () use ( $durability_key ): void {
-				update_option( $durability_key, 'persisted', false );
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'durability';
-			}
-		);
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_semantic_after_commit(
-			$wpdb,
-			'later-event',
-			static function () use ( &$events ): void {
-				$events[] = 'later';
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'later';
-			}
-		);
-
-		$wpdb->query( 'COMMIT' );
-		try {
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-			self::fail( 'The failed semantic callback must be reported.' );
-		} catch ( RuntimeException $error ) {
-			self::assertSame( 'listener failed', $error->getMessage() );
-		}
-
-		self::assertSame( 'persisted', get_option( $durability_key ) );
-		self::assertSame( array( 'listener' ), $events );
-		self::assertSame( array( 'listener', 'durability', 'later' ), $cleaned );
-		delete_option( $durability_key );
-		$wpdb->query( 'START TRANSACTION' );
 	}
 
 	public function test_unknown_outcome_discards_durability_and_semantics_but_runs_unknown_safe_cache(): void {
 		global $wpdb;
-
 		$durability_key = 'pwmlang_unknown_durability_' . wp_generate_uuid4();
 		$cache_key      = 'pwmlang_unknown_cache_' . wp_generate_uuid4();
 		$events         = array();
 		$cleaned        = array();
 		delete_option( $durability_key );
 		delete_option( $cache_key );
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'START TRANSACTION' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_durability_after_commit(
-			$wpdb,
-			'durable-state',
-			static function () use ( $durability_key ): void {
-				update_option( $durability_key, 'wrong', false );
+		$this->with_fresh_transaction(
+			function () use ( $wpdb, $durability_key, $cache_key, &$events, &$cleaned ): void {
+				After_Commit_Publications::defer_durability_after_commit( $wpdb, 'durable-state', static fn() => update_option( $durability_key, 'wrong', false ), $this->append_label( $cleaned, 'durability' ) );
+				After_Commit_Publications::defer_after_transaction( $wpdb, 'cache', static fn() => update_option( $cache_key, 'visible', false ), $this->append_label( $cleaned, 'cache' ) );
+				After_Commit_Publications::defer_semantic_after_commit( $wpdb, 'event', $this->append_label( $events, 'wrong' ), $this->append_label( $cleaned, 'event' ) );
+				After_Commit_Publications::finish_request();
+				$wpdb->query( 'ROLLBACK' );
+				self::assertSame( array( false, 'visible', array(), array( 'durability', 'cache', 'event' ) ), array( get_option( $durability_key, false ), get_option( $cache_key ), $events, $cleaned ) );
 			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'durability';
-			}
+			array( $durability_key, $cache_key )
 		);
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_after_transaction(
-			$wpdb,
-			'cache',
-			static function () use ( $cache_key ): void {
-				update_option( $cache_key, 'visible', false );
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'cache';
-			}
-		);
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_semantic_after_commit(
-			$wpdb,
-			'event',
-			static function () use ( &$events ): void {
-				$events[] = 'wrong';
-			},
-			static function () use ( &$cleaned ): void {
-				$cleaned[] = 'event';
-			}
-		);
-
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::finish_request();
-		$wpdb->query( 'ROLLBACK' );
-
-		self::assertFalse( get_option( $durability_key, false ) );
-		self::assertSame( 'visible', get_option( $cache_key ) );
-		self::assertSame( array(), $events );
-		self::assertSame( array( 'durability', 'cache', 'event' ), $cleaned );
-		delete_option( $durability_key );
-		delete_option( $cache_key );
-		$wpdb->query( 'START TRANSACTION' );
 	}
 
-	/**
-	 * A second connection waits for an uncommitted group and sees its taxonomy.
-	 */
 	public function test_uncommitted_group_is_visible_to_serialized_second_connection(): void {
 		global $wpdb;
+		// phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli -- Verifies mysqli extension availability for raw lock test.
+		self::assertTrue( class_exists( mysqli::class ) && function_exists( 'proc_open' ), 'The integration image must provide mysqli and proc_open.' );
 
-		self::assertTrue( class_exists( mysqli::class ), 'The integration image must provide mysqli.' );
-		self::assertTrue( function_exists( 'proc_open' ), 'The integration image must allow bounded worker processes.' );
-
-		$group_id    = '80000000-0000-4000-8000-000000000001';
-		$table       = $wpdb->prefix . 'pwmlang_term_translations';
-		$term_id     = 900000001;
-		$ttid        = 900000001;
-		$ready_file  = tempnam( sys_get_temp_dir(), 'pwmlang-ready-' );
-		$result_file = tempnam( sys_get_temp_dir(), 'pwmlang-concurrency-' );
-		self::assertIsString( $ready_file );
-		self::assertIsString( $result_file );
-		unlink( $ready_file );
-		unlink( $result_file );
+		$group_id   = '80000000-0000-4000-8000-000000000001';
+		$table      = $this->translation_table( 'term' );
+		$ttid       = 900000001;
+		$lock_name  = Group_Lock::name( $group_id );
 		$connection = $this->new_mysqli_connection();
-		$lock_name  = PressWOW\MultiLanguage\Database\Group_Lock::name( $group_id );
-		$process    = null;
+		$reset_sql  = static function () use ( $wpdb, $connection, $group_id, $table, $ttid ): void {
+			$connection->query( "DELETE FROM {$table} WHERE group_id = '{$group_id}'" );
+			$connection->query( "DELETE FROM {$wpdb->term_taxonomy} WHERE term_taxonomy_id = {$ttid}" );
+			$connection->query( "DELETE FROM {$wpdb->terms} WHERE term_id = {$ttid}" );
+		};
 
 		try {
-			// This test owns and cleans its independent rows; release WP_UnitTestCase's
-			// gap locks before establishing the two explicit transactions.
-			$wpdb->query( 'COMMIT' );
-			$connection->query( "DELETE FROM {$table} WHERE group_id = '{$group_id}'" );
-			$connection->query( "DELETE FROM {$wpdb->term_taxonomy} WHERE term_taxonomy_id = {$ttid}" );
-			$connection->query( "DELETE FROM {$wpdb->terms} WHERE term_id = {$term_id}" );
-			$connection->query(
-				"INSERT INTO {$wpdb->terms} (term_id, name, slug, term_group, language)
-				VALUES ({$term_id}, 'Concurrency source', 'pwmlang-concurrency-source', 0, NULL)"
-			);
-			$connection->query(
-				"INSERT INTO {$wpdb->term_taxonomy}
-				(term_taxonomy_id, term_id, taxonomy, description, parent, count)
-				VALUES ({$ttid}, {$term_id}, 'post_tag', '', 0, 0)"
-			);
-			$connection->query( 'START TRANSACTION' );
-			$statement = $connection->prepare( 'SELECT GET_LOCK(?, 2)' );
-			$statement->bind_param( 's', $lock_name );
-			$statement->execute();
-			$statement->close();
-			$connection->query(
-				"INSERT INTO {$table}
-				(group_id, term_taxonomy_id, term_id, taxonomy, language, created_at)
-				VALUES ('{$group_id}', 900000002, 900000002, 'category', 'de', UTC_TIMESTAMP())"
-			);
-			$command = array(
-				...pwmlang_php_worker_prefix(),
-				dirname( __DIR__, 3 ) . '/helpers/concurrent-term-group-worker.php',
-				ABSPATH,
-				dirname( __DIR__, 4 ),
-				DB_HOST,
-				DB_USER,
-				DB_PASSWORD,
-				DB_NAME,
-				$wpdb->prefix,
-				$group_id,
-				(string) $ttid,
-				$ready_file,
-				$result_file,
-			);
-			$pipes   = array();
-			$process = proc_open(
-				$command,
-				array(
-					0 => array( 'pipe', 'r' ),
-					1 => array( 'pipe', 'w' ),
-					2 => array( 'pipe', 'w' ),
-				),
-				$pipes
-			);
-			self::assertIsResource( $process );
-			fclose( $pipes[0] );
+			$this->without_test_transaction(
+				function () use ( $wpdb, $connection, $group_id, $table, $ttid, $lock_name, $reset_sql ): void {
+					$reset_sql();
+					$connection->query( "INSERT INTO {$wpdb->terms} (term_id, name, slug, term_group, language) VALUES ({$ttid}, 'Concurrency source', 'pwmlang-concurrency-source', 0, NULL)" );
+					$connection->query( "INSERT INTO {$wpdb->term_taxonomy} (term_taxonomy_id, term_id, taxonomy, description, parent, count) VALUES ({$ttid}, {$ttid}, 'post_tag', '', 0, 0)" );
+					$connection->query( 'START TRANSACTION' );
+					$this->mysqli_exec( $connection, 'SELECT GET_LOCK(?, 2)', $lock_name );
+					$connection->query( "INSERT INTO {$table} (group_id, term_taxonomy_id, term_id, taxonomy, language, created_at) VALUES ('{$group_id}', 900000002, 900000002, 'category', 'de', UTC_TIMESTAMP())" );
 
-			$this->wait_for_file( $ready_file, $process, $pipes );
-			$ready = json_decode( (string) file_get_contents( $ready_file ), true, 512, JSON_THROW_ON_ERROR );
-			$this->wait_for_process_state( $connection, (int) $ready['connection_id'], 'User lock' );
-			self::assertFileDoesNotExist( $result_file, 'A worker waiting on the named lock cannot have a result yet.' );
-			$connection->query( 'COMMIT' );
-			$statement = $connection->prepare( 'SELECT RELEASE_LOCK(?)' );
-			$statement->bind_param( 's', $lock_name );
-			$statement->execute();
-			$statement->close();
-			$this->wait_for_process( $process, $pipes );
-			$process = null;
-
-			$outcome = json_decode( (string) file_get_contents( $result_file ), true, 512, JSON_THROW_ON_ERROR );
-			self::assertTrue( $outcome['conflict'], wp_json_encode( $outcome ) );
-			self::assertSame( 'category', $outcome['rows'][0]['taxonomy'] );
-			self::assertSame(
-				1,
-				(int) $connection->query( "SELECT COUNT(*) AS total FROM {$table} WHERE group_id = '{$group_id}'" )
-					->fetch_assoc()['total']
+					$this->with_temp_files(
+						2,
+						function ( string $ready, string $result ) use ( $connection, $group_id, $table, $ttid, $lock_name ): void {
+							$worker = $this->start_worker( dirname( __DIR__, 3 ) . '/helpers/concurrent-term-group-worker.php', array_merge( $this->worker_wp_args(), array( $group_id, $ttid, $ready, $result ) ) );
+							try {
+								$this->wait_for_file( $ready, 5.0 );
+								$this->wait_for_mysql_lock_waiter( $lock_name, 5.0 );
+								self::assertFileDoesNotExist( $result, 'A worker waiting on the named lock cannot have a result yet.' );
+								$connection->query( 'COMMIT' );
+								$this->mysqli_exec( $connection, 'SELECT RELEASE_LOCK(?)', $lock_name );
+								$outcome = $this->finish_worker_json( $worker, $result );
+								$worker  = null;
+								self::assertTrue( $outcome['conflict'], wp_json_encode( $outcome ) );
+								self::assertSame( array( 'category', 1 ), array( $outcome['rows'][0]['taxonomy'], (int) $connection->query( "SELECT COUNT(*) AS total FROM {$table} WHERE group_id = '{$group_id}'" )->fetch_assoc()['total'] ) );
+							} finally {
+								if ( null !== $worker ) {
+									$this->terminate_worker( $worker );
+								}
+							}
+						}
+					);
+				},
+				static function () use ( $connection, $reset_sql ): void {
+					$connection->query( 'ROLLBACK' );
+					$reset_sql();
+				}
 			);
 		} finally {
-			if ( is_resource( $process ) ) {
-				proc_terminate( $process, 9 );
-				proc_close( $process );
-			}
-			$connection->query( 'ROLLBACK' );
-			$connection->query( "DELETE FROM {$table} WHERE group_id = '{$group_id}'" );
-			$connection->query( "DELETE FROM {$wpdb->term_taxonomy} WHERE term_taxonomy_id = {$ttid}" );
-			$connection->query( "DELETE FROM {$wpdb->terms} WHERE term_id = {$term_id}" );
 			$connection->close();
-			if ( file_exists( $ready_file ) ) {
-				unlink( $ready_file );
-			}
-			if ( file_exists( $result_file ) ) {
-				unlink( $result_file );
-			}
 		}
 	}
 
-	/**
-	 * Incompatible generic core columns fail without claiming the schema version.
-	 */
-	public function test_incompatible_preexisting_core_language_column_fails_safely(): void {
+	/** @dataProvider incompatible_core_column_definitions */
+	public function test_incompatible_preexisting_core_language_column_fails_safely( string $column_definition ): void {
 		global $wpdb;
-
 		delete_option( Schema::VERSION_OPTION );
-		$wpdb->query( "ALTER TABLE {$wpdb->comments} MODIFY language VARCHAR(8) NULL" );
-		$caught = false;
-
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Explicit schema compatibility contract test.
+		$wpdb->query( "ALTER TABLE {$wpdb->comments} MODIFY language {$column_definition}" );
 		try {
-			( Explicit_Dependency_Test_Factory::schema( $wpdb ) )->install();
-		} catch ( RuntimeException $error ) {
-			$caught = true;
+			$error = $this->catch_throwable( RuntimeException::class, static fn() => Explicit_Dependency_Test_Factory::schema( $wpdb )->install() );
 			self::assertFalse( get_option( Schema::VERSION_OPTION, false ) );
 			self::assertStringContainsString( 'incompatible', $error->getMessage() );
 		} finally {
-			$wpdb->query(
-				"ALTER TABLE {$wpdb->comments}
-				MODIFY language CHAR(2) CHARACTER SET ascii COLLATE ascii_bin NULL DEFAULT NULL"
-			);
+			$wpdb->query( "ALTER TABLE {$wpdb->comments} MODIFY language CHAR(2) CHARACTER SET ascii COLLATE ascii_bin NULL DEFAULT NULL" );
 			delete_option( Schema::VERSION_OPTION );
-			( Explicit_Dependency_Test_Factory::schema( $wpdb ) )->install();
+			Explicit_Dependency_Test_Factory::schema( $wpdb )->install();
 		}
-
-		self::assertTrue( $caught );
 	}
 
-	/**
-	 * A non-null direct language default is incompatible and is never versioned.
-	 */
-	public function test_preexisting_core_language_default_must_be_null(): void {
-		global $wpdb;
-
-		delete_option( Schema::VERSION_OPTION );
-		$wpdb->query(
-			"ALTER TABLE {$wpdb->comments}
-			MODIFY language CHAR(2) CHARACTER SET ascii COLLATE ascii_bin NULL DEFAULT 'en'"
+	/** @return array<string, array{string}> */
+	public function incompatible_core_column_definitions(): array {
+		return array(
+			'wrong varchar type' => array( 'VARCHAR(8) NULL' ),
+			'non-null default'   => array( "CHAR(2) CHARACTER SET ascii COLLATE ascii_bin NULL DEFAULT 'en'" ),
 		);
-		$caught = false;
-
-		try {
-			( Explicit_Dependency_Test_Factory::schema( $wpdb ) )->install();
-		} catch ( RuntimeException $error ) {
-			$caught = true;
-			self::assertFalse( get_option( Schema::VERSION_OPTION, false ) );
-			self::assertStringContainsString( 'incompatible', $error->getMessage() );
-		} finally {
-			$wpdb->query(
-				"ALTER TABLE {$wpdb->comments}
-				MODIFY language CHAR(2) CHARACTER SET ascii COLLATE ascii_bin NULL DEFAULT NULL"
-			);
-			delete_option( Schema::VERSION_OPTION );
-			( Explicit_Dependency_Test_Factory::schema( $wpdb ) )->install();
-		}
-
-		self::assertTrue( $caught );
 	}
 
-	/**
-	 * Wrong plugin-prefixed index definitions are repaired before versioning.
-	 */
 	public function test_wrong_plugin_index_is_rebuilt_exactly(): void {
 		global $wpdb;
-
 		delete_option( Schema::VERSION_OPTION );
 		$wpdb->query( "ALTER TABLE {$wpdb->posts} DROP INDEX pwmlang_language" );
 		$wpdb->query( "ALTER TABLE {$wpdb->posts} ADD UNIQUE INDEX pwmlang_language (language, ID)" );
-
-		( Explicit_Dependency_Test_Factory::schema( $wpdb ) )->install();
+		Explicit_Dependency_Test_Factory::schema( $wpdb )->install();
 
 		$metadata = $this->index_metadata( $wpdb->posts );
-		self::assertSame( array( 'language' ), $metadata['pwmlang_language']['columns'] );
-		self::assertFalse( $metadata['pwmlang_language']['unique'] );
-		self::assertSame( Schema::VERSION, get_option( Schema::VERSION_OPTION ) );
+		self::assertSame( array( array( 'language' ), false, Schema::VERSION ), array( $metadata['pwmlang_language']['columns'], $metadata['pwmlang_language']['unique'], get_option( Schema::VERSION_OPTION ) ) );
 	}
 
-	/**
-	 * Transaction control failures are surfaced rather than treated as rollback guarantees.
-	 */
-	public function test_transaction_control_query_failures_are_explicit(): void {
+	/** @dataProvider transaction_control_failure_cases */
+	public function test_transaction_control_query_failures_are_explicit( string $sql_statement, string $expected_substring ): void {
 		global $wpdb;
-
-		$transaction = new Transaction(
-			$wpdb,
-			array( $wpdb->posts ),
-			static fn(): bool => false
-		);
-		$filter      = static function ( string $query ): string {
-			return 'START TRANSACTION' === $query ? 'INVALID START TRANSACTION' : $query;
-		};
-		add_filter( 'query', $filter );
-
-		try {
-			$this->expectException( RuntimeException::class );
-			$transaction->run( static fn(): string => 'unreachable' );
-		} finally {
-			remove_filter( 'query', $filter );
-		}
-	}
-
-	/**
-	 * Commit failure is reported and does not silently claim persistence.
-	 */
-	public function test_transaction_commit_failure_is_explicit(): void {
-		global $wpdb;
-
 		$transaction = new Transaction( $wpdb, array( $wpdb->posts ), static fn(): bool => false );
-		$filter      = static function ( string $query ): string {
-			return 'COMMIT' === $query ? 'INVALID COMMIT' : $query;
-		};
-		add_filter( 'query', $filter );
-
 		try {
-			$transaction->run( static fn(): string => 'completed-operation' );
-			self::fail( 'A failed commit must not be reported as success.' );
-		} catch ( RuntimeException $error ) {
-			self::assertStringContainsString( 'commit', $error->getMessage() );
+			$error = $this->catch_throwable( RuntimeException::class, fn() => $this->with_filter( 'query', static fn( string $query ): string => $sql_statement === $query ? 'INVALID ' . $sql_statement : $query, static fn(): string => $transaction->run( static fn(): string => 'completed-operation' ) ) );
+			if ( '' !== $expected_substring ) {
+				self::assertStringContainsString( $expected_substring, $error->getMessage() );
+			}
 		} finally {
-			remove_filter( 'query', $filter );
-			$wpdb->query( 'ROLLBACK' );
+			if ( 'COMMIT' === $sql_statement ) {
+				$wpdb->query( 'ROLLBACK' );
+			}
 		}
 	}
 
-	/**
-	 * Rollback failure preserves the original error as unknown persisted state.
-	 */
+	/** @return array<string, array{string, string}> */
+	public function transaction_control_failure_cases(): array {
+		return array(
+			'start transaction' => array( 'START TRANSACTION', '' ),
+			'commit'            => array( 'COMMIT', 'commit' ),
+		);
+	}
+
 	public function test_transaction_rollback_failure_is_explicit(): void {
 		global $wpdb;
-
 		$transaction = new Transaction( $wpdb, array( $wpdb->posts ), static fn(): bool => false );
 		$events      = array();
-		$filter      = static function ( string $query ): string {
-			return 'ROLLBACK' === $query ? 'INVALID ROLLBACK' : $query;
+		$body        = function () use ( $wpdb, &$events ): void {
+			After_Commit_Publications::defer_after_transaction( $wpdb, 'unknown-cache', $this->append_label( $events, 'cache' ) );
+			After_Commit_Publications::defer_durability_after_commit( $wpdb, 'unknown-durability', $this->append_label( $events, 'durability' ) );
+			After_Commit_Publications::defer_semantic_after_commit( $wpdb, 'unknown-semantic', $this->append_label( $events, 'semantic' ) );
+			throw new DomainException( 'Original operation failure.' );
 		};
-		add_filter( 'query', $filter );
-
 		try {
-			$transaction->run(
-				static function () use ( $wpdb, &$events ): void {
-					\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_after_transaction(
-						$wpdb,
-						'unknown-cache',
-						static function () use ( &$events ): void {
-							$events[] = 'cache';
-						}
-					);
-					\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_durability_after_commit(
-						$wpdb,
-						'unknown-durability',
-						static function () use ( &$events ): void {
-							$events[] = 'durability';
-						}
-					);
-					\PressWOW\MultiLanguage\Database\After_Commit_Publications::defer_semantic_after_commit(
-						$wpdb,
-						'unknown-semantic',
-						static function () use ( &$events ): void {
-							$events[] = 'semantic';
-						}
-					);
-					throw new DomainException( 'Original operation failure.' );
-				}
-			);
-			self::fail( 'A failed rollback must not be reported as success.' );
-		} catch ( RuntimeException $error ) {
+			$error = $this->catch_throwable( RuntimeException::class, fn() => $this->with_filter( 'query', static fn( string $query ): string => 'ROLLBACK' === $query ? 'INVALID ROLLBACK' : $query, static fn() => $transaction->run( $body ) ) );
 			self::assertStringContainsString( 'rollback', $error->getMessage() );
 			self::assertInstanceOf( DomainException::class, $error->getPrevious() );
-			self::assertSame( 3, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
+			self::assertSame( 3, After_Commit_Publications::pending_deferred( $wpdb ) );
 		} finally {
-			remove_filter( 'query', $filter );
-			\PressWOW\MultiLanguage\Database\After_Commit_Publications::finish_request();
-			self::assertSame( array( 'cache' ), $events );
-			self::assertSame( 0, \PressWOW\MultiLanguage\Database\After_Commit_Publications::pending_deferred( $wpdb ) );
+			After_Commit_Publications::finish_request();
+			self::assertSame( array( array( 'cache' ), 0 ), array( $events, After_Commit_Publications::pending_deferred( $wpdb ) ) );
 			$wpdb->query( 'ROLLBACK' );
 		}
 	}
 
+	/** @return array<string, array{string}> */
+	public function object_kinds(): array {
+		return array(
+			'post' => array( 'post' ),
+			'term' => array( 'term' ),
+		);
+	}
+
 	/**
-	 * Return columns keyed by field.
-	 *
-	 * @param string $table Fixed installed table name.
-	 * @return array<string, object>
+	 * @template T of Throwable
+	 * @param class-string<T> $expected Expected exception class.
+	 * @return T
 	 */
+	private function catch_throwable( string $expected, callable $callback ): Throwable {
+		try {
+			$callback();
+		} catch ( Throwable $error ) {
+			self::assertInstanceOf( $expected, $error );
+
+			return $error;
+		}
+		self::fail( 'Expected exception ' . $expected . ' was not thrown.' );
+	}
+
+	/**
+	 * @template T
+	 * @param callable(): T $operation Operation under test.
+	 * @return T
+	 */
+	private function assert_bumps_domain( string $domain, int $delta, callable $operation ): mixed {
+		$versions = new Cache_Versions();
+		$before   = $versions->get( $domain );
+		$result   = $operation();
+		self::assertSame( $before + $delta, $versions->get( $domain ) );
+
+		return $result;
+	}
+
+	/** @param array<int, string> $cleanup_options Options to delete in finally. */
+	private function with_fresh_transaction( callable $callback, array $cleanup_options = array() ): void {
+		global $wpdb;
+		$wpdb->query( 'COMMIT' );
+		$wpdb->query( 'START TRANSACTION' );
+		try {
+			$callback();
+		} finally {
+			array_map( 'delete_option', $cleanup_options );
+			$wpdb->query( 'START TRANSACTION' );
+		}
+	}
+
+	/** @return array{group_id: string, source: array{object_id: int, resource_id: int, taxonomy: string}, target: array{object_id: int, resource_id: int, taxonomy: string}} */
+	private function create_grouped_pair( string $kind, string $group_id, string $target_lang = 'en' ): array {
+		$source = $this->create_object( $kind );
+		$target = $this->create_object( $kind );
+		$this->insert_member( $kind, $this->repository( $kind ), $target, $target_lang, $group_id );
+
+		return compact( 'group_id', 'source', 'target' );
+	}
+
+	private function kind_uuid( string $kind, string $tail ): string {
+		return ( 'post' === $kind ? '30000000' : '50000000' ) . "-0000-4000-8000-00000000{$tail}";
+	}
+
+	private function fail_at( string $target_checkpoint, string $message ): Closure {
+		return static function ( string $checkpoint ) use ( $target_checkpoint, $message ): void {
+			if ( $target_checkpoint === $checkpoint ) {
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal test checkpoint message.
+				throw new RuntimeException( $message );
+			}
+		};
+	}
+
+	/** @param array<int, mixed> $buffer Target buffer. */
+	private function record_arg( array &$buffer ): Closure {
+		return static function ( mixed $value ) use ( &$buffer ): void {
+			$buffer[] = $value;
+		};
+	}
+
+	/** @param array<int, string> $items Recorded label buffer. */
+	private function append_label( array &$items, string $label ): Closure {
+		return static function () use ( &$items, $label ): void {
+			$items[] = $label;
+		};
+	}
+
+	/** @param array<int, string> $items Recorded label buffer. */
+	private function fail_and_append( array &$items, string $label, string $message ): Closure {
+		return static function () use ( &$items, $label, $message ): void {
+			$items[] = $label;
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal test failure message.
+			throw new RuntimeException( $message );
+		};
+	}
+
+	/** @return array{object_id: int, resource_id: int, taxonomy: string} */
+	private function create_object( string $kind, string $taxonomy = 'category' ): array {
+		if ( 'post' === $kind ) {
+			$post_id = self::factory()->post->create();
+
+			return array_combine( array( 'object_id', 'resource_id', 'taxonomy' ), array( $post_id, $post_id, '' ) );
+		}
+		$term = self::factory()->term->create_and_get( array( 'taxonomy' => $taxonomy ) );
+		self::assertInstanceOf( WP_Term::class, $term );
+
+		return array_combine( array( 'object_id', 'resource_id', 'taxonomy' ), array( $this->term_taxonomy_id( $term->term_id, $taxonomy ), (int) $term->term_id, $taxonomy ) );
+	}
+
+	/** @param array<int, array{object_id: int, resource_id: int, taxonomy: string}> $fixtures Fixtures to delete. */
+	private function delete_objects( string $kind, array $fixtures ): void {
+		global $wpdb;
+		$table  = $this->translation_table( $kind );
+		$column = $this->object_column( $kind );
+		foreach ( $fixtures as $fixture ) {
+			$wpdb->delete( $table, array( $column => $fixture['object_id'] ) );
+			if ( 'post' === $kind ) {
+				wp_delete_post( $fixture['resource_id'], true );
+			} else {
+				wp_delete_term( $fixture['resource_id'], $fixture['taxonomy'] );
+				$wpdb->delete( $wpdb->term_taxonomy, array( 'term_id' => $fixture['resource_id'] ) );
+				$wpdb->delete( $wpdb->terms, array( 'term_id' => $fixture['resource_id'] ) );
+			}
+		}
+	}
+
+	private function repository( string $kind, ?Closure $uuid_generator = null, ?Closure $checkpoint = null, ?Closure $transaction_support = null ): Post_Translation_Repository|Term_Translation_Repository {
+		global $wpdb;
+		return 'post' === $kind ? Explicit_Dependency_Test_Factory::posts( $wpdb, $uuid_generator, $checkpoint, $transaction_support ) : Explicit_Dependency_Test_Factory::terms( $wpdb, $uuid_generator, $checkpoint, $transaction_support );
+	}
+
+	/** @param array{object_id: int, resource_id: int, taxonomy: string} $fixture Fixture descriptor. */
+	private function insert_member( string $kind, Post_Translation_Repository|Term_Translation_Repository $repository, array $fixture, string $language, ?string $group_id = null ): string {
+		return 'post' === $kind ? $repository->insert_member( $fixture['object_id'], $language, $group_id ) : $repository->insert_member( $fixture['object_id'], $fixture['resource_id'], $fixture['taxonomy'], $language, $group_id );
+	}
+
+	/**
+	 * @param array{object_id: int, resource_id: int, taxonomy: string} $fixture Target descriptor.
+	 * @param array{object_id: int, resource_id: int, taxonomy: string} $source  Source descriptor.
+	 */
+	private function insert_member_from_source( string $kind, Post_Translation_Repository|Term_Translation_Repository $repository, array $fixture, string $language, array $source ): Repository_Mutation {
+		return 'post' === $kind ? $repository->insert_member_from_source_with_outcome( $fixture['object_id'], $language, $source['object_id'] ) : $repository->insert_member_from_source_with_outcome( $fixture['object_id'], $fixture['resource_id'], $fixture['taxonomy'], $language, $source['object_id'] );
+	}
+
+	/** @param array{object_id: int, resource_id: int, taxonomy: string} $fixture Fixture descriptor. */
+	private function replace_member( string $kind, Post_Translation_Repository|Term_Translation_Repository $repository, string $group_id, array $fixture, string $language, bool $replace_occupied = true ): Repository_Mutation {
+		return 'post' === $kind ? $repository->replace_member( $group_id, $fixture['object_id'], $language, $replace_occupied ) : $repository->replace_member( $group_id, $fixture['object_id'], $fixture['resource_id'], $fixture['taxonomy'], $language, $replace_occupied );
+	}
+
+	/**
+	 * @param array{object_id: int, resource_id: int, taxonomy: string} $source Source descriptor.
+	 * @param array{object_id: int, resource_id: int, taxonomy: string} $target Target descriptor.
+	 */
+	private function replace_member_from_source( string $kind, Post_Translation_Repository|Term_Translation_Repository $repository, array $source, array $target, string $language, bool $replace_occupied = true ): Repository_Mutation {
+		return 'post' === $kind ? $repository->replace_member_from_source( $source['object_id'], $target['object_id'], $language, $replace_occupied ) : $repository->replace_member_from_source( $source['object_id'], $target['object_id'], $target['resource_id'], $target['taxonomy'], $language, $replace_occupied );
+	}
+
+	/** @param array{object_id: int, resource_id: int, taxonomy: string} $fixture Fixture descriptor. */
+	private function direct_object_language( string $kind, array $fixture ): ?string {
+		global $wpdb;
+		$language = $wpdb->get_var( $wpdb->prepare( 'SELECT language FROM %i WHERE %i = %d', 'post' === $kind ? $wpdb->posts : $wpdb->terms, 'post' === $kind ? 'ID' : 'term_id', $fixture['resource_id'] ) );
+
+		return is_string( $language ) ? $language : null;
+	}
+
+	/** @param array{object_id: int, resource_id: int, taxonomy: string} $fixture Fixture descriptor. */
+	private function update_direct_object_language( string $kind, array $fixture, string $language ): void {
+		global $wpdb;
+		$wpdb->update( 'post' === $kind ? $wpdb->posts : $wpdb->terms, array( 'language' => $language ), array( ( 'post' === $kind ? 'ID' : 'term_id' ) => $fixture['resource_id'] ) );
+	}
+
+	private function translation_table( string $kind ): string {
+		global $wpdb;
+		return $wpdb->prefix . ( 'post' === $kind ? 'pwmlang_post_translations' : 'pwmlang_term_translations' );
+	}
+
+	private function object_column( string $kind ): string {
+		return 'post' === $kind ? 'post_id' : 'term_taxonomy_id';
+	}
+
+	private function cache_domain( string $kind ): string {
+		return 'post' === $kind ? 'posts' : 'terms';
+	}
+
+	/** @return array<string, object> */
 	private function columns( string $table ): array {
 		global $wpdb;
-
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Fixed installed table name.
 		$columns = $wpdb->get_results( "SHOW FULL COLUMNS FROM `{$table}`", OBJECT_K );
 		self::assertIsArray( $columns );
 
 		return $columns;
 	}
 
-	/**
-	 * Return ordered index columns keyed by index name.
-	 *
-	 * @param string $table Fixed installed table name.
-	 * @return array<string, array<int, string>>
-	 */
-	private function indexes( string $table ): array {
-		global $wpdb;
-
-		$rows    = $wpdb->get_results( "SHOW INDEX FROM `{$table}`" );
-		$indexes = array();
-
-		foreach ( $rows as $row ) {
-			$indexes[ $row->Key_name ][ (int) $row->Seq_in_index ] = $row->Column_name;
-		}
-
-		foreach ( $indexes as &$index_columns ) {
-			ksort( $index_columns );
-			$index_columns = array_values( $index_columns );
-		}
-		unset( $index_columns );
-
-		return $indexes;
-	}
-
-	/**
-	 * Return index columns and uniqueness keyed by index name.
-	 *
-	 * @param string $table Fixed installed table.
-	 * @return array<string, array{columns: array<int, string>, unique: bool}>
-	 */
+	/** @return array<string, array{columns: array<int, string>, unique: bool}> */
 	private function index_metadata( string $table ): array {
 		global $wpdb;
-
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Fixed installed table name.
 		$rows     = $wpdb->get_results( "SHOW INDEX FROM `{$table}`", ARRAY_A );
 		$metadata = array();
-
 		foreach ( $rows as $row ) {
 			$name = (string) $row['Key_name'];
 			$metadata[ $name ]['columns'][ (int) $row['Seq_in_index'] ] = (string) $row['Column_name'];
 			$metadata[ $name ]['unique']                                = 0 === (int) $row['Non_unique'];
 		}
-
 		foreach ( $metadata as &$index ) {
 			ksort( $index['columns'] );
 			$index['columns'] = array_values( $index['columns'] );
@@ -2669,376 +1106,129 @@ final class Schema_Integration_Test extends WP_UnitTestCase {
 		return $metadata;
 	}
 
-	/**
-	 * Resolve one term-taxonomy identifier.
-	 */
-	private function term_taxonomy_id( int $term_id, string $taxonomy ): int {
-		global $wpdb;
-
-		return (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT term_taxonomy_id FROM {$wpdb->term_taxonomy} WHERE term_id = %d AND taxonomy = %s",
-				$term_id,
-				$taxonomy
-			)
-		);
-	}
-
-	/**
-	 * Read a post language without consulting a pre-commit object cache.
-	 */
-	private function direct_post_language( int $post_id ): ?string {
-		global $wpdb;
-
-		$language = $wpdb->get_var(
-			$wpdb->prepare( "SELECT language FROM {$wpdb->posts} WHERE ID = %d", $post_id )
-		);
-
-		return is_string( $language ) ? $language : null;
-	}
-
-	/**
-	 * Open a database connection independent from WordPress's test transaction.
-	 */
 	private function new_mysqli_connection(): mysqli {
-		$host = DB_HOST;
-		$port = 3306;
-
-		if ( preg_match( '/^(.+):([0-9]+)$/', DB_HOST, $matches ) ) {
-			$host = $matches[1];
-			$port = (int) $matches[2];
-		}
-
+		$host = preg_match( '/^(.+):([0-9]+)$/', DB_HOST, $matches ) ? $matches[1] : DB_HOST;
+		$port = isset( $matches[2] ) ? (int) $matches[2] : 3306;
+		// phpcs:ignore WordPress.DB.RestrictedClasses.mysql__mysqli -- Dedicated raw connection for lock visibility test.
 		$connection = new mysqli( $host, DB_USER, DB_PASSWORD, DB_NAME, $port );
 		$connection->query( 'SET SESSION innodb_lock_wait_timeout = 3' );
 
 		return $connection;
 	}
 
-	/**
-	 * Open an independent WordPress database connection.
-	 */
+	private function mysqli_exec( mysqli $connection, string $sql, string $param ): void {
+		$stmt = $connection->prepare( $sql );
+		$stmt->bind_param( 's', $param );
+		$stmt->execute();
+		$stmt->close();
+	}
+
 	private function new_wpdb_connection(): wpdb {
 		global $wpdb;
-
 		$connection = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
 		$connection->set_prefix( $wpdb->prefix );
 
 		return $connection;
 	}
 
-	/**
-	 * Let a second connection own the group while changing its language slot.
-	 */
-	private function race_language_change_against_unconfirmed_replace(
-		string $object_type,
-		int $object_id,
-		callable $replace
-	): void {
+	/** @return array<int, string> */
+	private function worker_wp_args(): array {
 		global $wpdb;
-
-		$ready_file  = tempnam( sys_get_temp_dir(), 'pwmlang-language-ready-' );
-		$result_file = tempnam( sys_get_temp_dir(), 'pwmlang-language-result-' );
-		self::assertIsString( $ready_file );
-		self::assertIsString( $result_file );
-		unlink( $ready_file );
-		unlink( $result_file );
-
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-		$command = array(
-			...pwmlang_php_worker_prefix(),
-			dirname( __DIR__, 3 ) . '/helpers/concurrent-language-change-worker.php',
-			ABSPATH,
-			dirname( __DIR__, 4 ),
-			DB_HOST,
-			DB_USER,
-			DB_PASSWORD,
-			DB_NAME,
-			$wpdb->prefix,
-			$object_type,
-			(string) $object_id,
-			'en',
-			$ready_file,
-			$result_file,
-		);
-		$pipes   = array();
-		$process = proc_open(
-			$command,
-			array(
-				0 => array( 'pipe', 'r' ),
-				1 => array( 'pipe', 'w' ),
-				2 => array( 'pipe', 'w' ),
-			),
-			$pipes
-		);
-		self::assertIsResource( $process );
-		fclose( $pipes[0] );
-
-		try {
-			$this->wait_for_file( $ready_file, $process, $pipes );
-			try {
-				$replace();
-				self::fail( 'The serialized language change must occupy the unconfirmed destination slot.' );
-			} catch ( Repository_Conflict $error ) {
-				self::assertTrue( $error->is_occupied_language() );
-			}
-			$this->wait_for_process( $process, $pipes );
-			$process = null;
-			$outcome = json_decode( (string) file_get_contents( $result_file ), true, 512, JSON_THROW_ON_ERROR );
-			self::assertTrue( $outcome['changed'], wp_json_encode( $outcome ) );
-			self::assertArrayNotHasKey( 'error', $outcome, wp_json_encode( $outcome ) );
-		} finally {
-			if ( is_resource( $process ) ) {
-				proc_terminate( $process, 9 );
-				proc_close( $process );
-			}
-			foreach ( array( $ready_file, $result_file ) as $file ) {
-				if ( file_exists( $file ) ) {
-					unlink( $file );
-				}
-			}
-			$wpdb->query( 'SET autocommit = 0' );
-		}
+		return array( ABSPATH, dirname( __DIR__, 4 ), DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, $wpdb->prefix );
 	}
 
 	/**
-	 * Let a second connection remove the selected source before an anchored write.
+	 * @param array{process: resource, pipes: array<int, resource>, stdout: string, stderr: string, script: string} $worker Worker handle.
+	 * @return array<string, mixed>
 	 */
-	private function race_source_removal_against_anchored_write(
-		string $object_type,
-		int $source_object_id,
-		bool $delete_core,
-		callable $write
-	): void {
-		global $wpdb;
-
-		$ready_file  = tempnam( sys_get_temp_dir(), 'pwmlang-source-ready-' );
-		$result_file = tempnam( sys_get_temp_dir(), 'pwmlang-source-result-' );
-		self::assertIsString( $ready_file );
-		self::assertIsString( $result_file );
-		unlink( $ready_file );
-		unlink( $result_file );
-
-		$wpdb->query( 'COMMIT' );
-		$wpdb->query( 'SET autocommit = 1' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-		$command = array(
-			...pwmlang_php_worker_prefix(),
-			dirname( __DIR__, 3 ) . '/helpers/concurrent-source-removal-worker.php',
-			ABSPATH,
-			dirname( __DIR__, 4 ),
-			DB_HOST,
-			DB_USER,
-			DB_PASSWORD,
-			DB_NAME,
-			$wpdb->prefix,
-			$object_type,
-			(string) $source_object_id,
-			$delete_core ? '1' : '0',
-			$ready_file,
-			$result_file,
-		);
-		$pipes   = array();
-		$process = proc_open(
-			$command,
-			array(
-				0 => array( 'pipe', 'r' ),
-				1 => array( 'pipe', 'w' ),
-				2 => array( 'pipe', 'w' ),
-			),
-			$pipes
-		);
-		self::assertIsResource( $process );
-		fclose( $pipes[0] );
-
-		try {
-			$this->wait_for_file( $ready_file, $process, $pipes );
-			try {
-				$write();
-				self::fail( 'An anchored write must reject a source removed by the serialized winner.' );
-			} catch ( Repository_Conflict $error ) {
-				self::assertNotSame( '', $error->getMessage() );
-			}
-			$this->wait_for_process( $process, $pipes );
-			$process = null;
-			$outcome = json_decode( (string) file_get_contents( $result_file ), true, 512, JSON_THROW_ON_ERROR );
-			self::assertTrue( $outcome['removed'], wp_json_encode( $outcome ) );
-			self::assertArrayNotHasKey( 'error', $outcome, wp_json_encode( $outcome ) );
-		} finally {
-			if ( is_resource( $process ) ) {
-				proc_terminate( $process, 9 );
-				proc_close( $process );
-			}
-			foreach ( array( $ready_file, $result_file ) as $file ) {
-				if ( file_exists( $file ) ) {
-					unlink( $file );
-				}
-			}
-			$wpdb->query( 'SET autocommit = 0' );
-		}
+	private function finish_worker_json( array $worker, string $result_file ): array {
+		$finished = $this->finish_worker( $worker, 5.0 );
+		self::assertSame( 0, $finished['exit_code'], $finished['stdout'] . $finished['stderr'] );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reads worker IPC result.
+		return json_decode( (string) file_get_contents( $result_file ), true, 512, JSON_THROW_ON_ERROR );
 	}
 
 	/**
-	 * Race one replacement against a direct move on a second database connection.
-	 *
-	 * @param callable(Closure): \PressWOW\MultiLanguage\Database\Repository_Mutation $replace Replacement callback.
+	 * @template T
+	 * @param array<int, array{object_id: int, resource_id: int, taxonomy: string}> $created    Fixtures to clean after commit.
+	 * @param callable(array<int, string>): array<int, scalar>                      $build_args Builds worker args.
+	 * @param callable(array<string, mixed>, array<int, string>): T                 $body       Race body.
+	 * @return T
+	 */
+	private function run_worker_race( string $worker_script, string $object_type, array $created, int $temp_files, callable $build_args, callable $body ): mixed {
+		return $this->without_test_transaction(
+			fn() => $this->with_temp_files(
+				$temp_files,
+				function ( array $files ) use ( $worker_script, $build_args, $body ): mixed {
+					$worker = $this->start_worker( dirname( __DIR__, 3 ) . '/helpers/' . $worker_script, $build_args( $files ) );
+					try {
+						$result = $body( $worker, $files );
+						$worker = null;
+
+						return $result;
+					} finally {
+						if ( null !== $worker ) {
+							$this->terminate_worker( $worker );
+						}
+					}
+				}
+			),
+			fn() => $this->delete_objects( $object_type, $created )
+		);
+	}
+
+	/**
+	 * @param array<int, array{object_id: int, resource_id: int, taxonomy: string}> $created Fixtures to clean after commit.
+	 * @param callable(Closure): Repository_Mutation                                $replace Replacement callback.
 	 * @return array{worker: array<string, mixed>, unlinked_object_id: int}
 	 */
-	private function replace_while_concurrently_moving_destination(
-		string $object_type,
-		int $destination_object_id,
-		callable $replace
-	): array {
+	private function replace_while_concurrently_moving_destination( string $object_type, int $destination_object_id, array $created, callable $replace ): array {
 		global $wpdb;
-
 		self::assertTrue( function_exists( 'proc_open' ), 'The integration image must allow bounded worker processes.' );
+		$table = $this->translation_table( $object_type );
 
-		$ready_file  = tempnam( sys_get_temp_dir(), 'pwmlang-move-ready-' );
-		$signal_file = tempnam( sys_get_temp_dir(), 'pwmlang-move-signal-' );
-		$result_file = tempnam( sys_get_temp_dir(), 'pwmlang-move-result-' );
-		self::assertIsString( $ready_file );
-		self::assertIsString( $signal_file );
-		self::assertIsString( $result_file );
-		unlink( $ready_file );
-		unlink( $signal_file );
-		unlink( $result_file );
-
-		$wpdb->query( 'COMMIT' );
-		\PressWOW\MultiLanguage\Database\After_Commit_Publications::flush_deferred( $wpdb );
-		$command = array(
-			...pwmlang_php_worker_prefix(),
-			dirname( __DIR__, 3 ) . '/helpers/concurrent-membership-move-worker.php',
-			DB_HOST,
-			DB_USER,
-			DB_PASSWORD,
-			DB_NAME,
-			$wpdb->prefix,
+		return $this->run_worker_race(
+			'concurrent-membership-move-worker.php',
 			$object_type,
-			(string) $destination_object_id,
-			'90000000-0000-4000-8000-000000000001',
-			$ready_file,
-			$signal_file,
-			$result_file,
-		);
-		$pipes   = array();
-		$process = proc_open(
-			$command,
-			array(
-				0 => array( 'pipe', 'r' ),
-				1 => array( 'pipe', 'w' ),
-				2 => array( 'pipe', 'w' ),
-			),
-			$pipes
-		);
-		self::assertIsResource( $process );
-		fclose( $pipes[0] );
-
-		try {
-			$this->wait_for_file( $ready_file, $process, $pipes );
-			$mutation = $replace(
-				static function ( string $checkpoint ) use ( $signal_file, $result_file ): void {
-					if ( 'destination_locked' !== $checkpoint ) {
-						return;
+			$created,
+			3,
+			static fn( array $files ): array => array( DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, $wpdb->prefix, $object_type, $destination_object_id, '90000000-0000-4000-8000-000000000001', $files[0], $files[1], $files[2] ),
+			function ( array $worker, array $files ) use ( $table, $replace ): array {
+				$this->wait_for_file( $files[0], 5.0 );
+				$mutation      = $replace(
+					function ( string $checkpoint ) use ( $files, $table ): void {
+						if ( 'destination_locked' !== $checkpoint ) {
+							return;
+						}
+						// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Signals worker to attempt row lock.
+						file_put_contents( $files[1], 'move' );
+						$this->wait_for_row_lock_waiter_or_file( $table, $files[2], 2.0 );
 					}
+				);
+				$worker_result = $this->finish_worker_json( $worker, $files[2] );
+				self::assertArrayNotHasKey( 'error', $worker_result, wp_json_encode( $worker_result ) );
+				self::assertCount( 1, $mutation->unlinked );
 
-					file_put_contents( $signal_file, 'move' );
-					$deadline = microtime( true ) + 0.5;
-					while ( ! file_exists( $result_file ) && microtime( true ) < $deadline ) {
-						usleep( 20000 );
-					}
-				}
-			);
-			$this->wait_for_process( $process, $pipes );
-			$process = null;
-			$worker  = json_decode( (string) file_get_contents( $result_file ), true, 512, JSON_THROW_ON_ERROR );
-			self::assertArrayNotHasKey( 'error', $worker, wp_json_encode( $worker ) );
-			self::assertCount( 1, $mutation->unlinked );
-
-			return array(
-				'worker'             => $worker,
-				'unlinked_object_id' => $mutation->unlinked[0]['object_id'],
-			);
-		} finally {
-			if ( is_resource( $process ) ) {
-				proc_terminate( $process, 9 );
-				proc_close( $process );
+				return array_combine( array( 'worker', 'unlinked_object_id' ), array( $worker_result, $mutation->unlinked[0]['object_id'] ) );
 			}
-			foreach ( array( $ready_file, $signal_file, $result_file ) as $file ) {
-				if ( file_exists( $file ) ) {
-					unlink( $file );
-				}
-			}
-		}
+		);
 	}
 
-	/**
-	 * Wait at most five seconds for the concurrency worker.
-	 *
-	 * @param resource                       $process Worker process.
-	 * @param array<int, resource>           $pipes   Worker streams.
-	 */
-	private function wait_for_process( $process, array $pipes ): void {
-		$deadline = microtime( true ) + 5.0;
-		$status   = proc_get_status( $process );
-
-		while ( $status['running'] && microtime( true ) < $deadline ) {
-			usleep( 50000 );
-			$status = proc_get_status( $process );
-		}
-
-		if ( $status['running'] ) {
-			proc_terminate( $process, 9 );
-			proc_close( $process );
-			self::fail( 'The concurrent database worker exceeded its five-second deadline.' );
-		}
-
-		$stdout = stream_get_contents( $pipes[1] );
-		$stderr = stream_get_contents( $pipes[2] );
-		fclose( $pipes[1] );
-		fclose( $pipes[2] );
-		proc_close( $process );
-		self::assertSame( 0, $status['exitcode'], "Worker failed.\n{$stdout}\n{$stderr}" );
-	}
-
-	/**
-	 * Wait for the worker's explicit ready handshake.
-	 *
-	 * @param resource             $process Worker process.
-	 * @param array<int, resource> $pipes   Worker streams.
-	 */
-	private function wait_for_file( string $file, $process, array $pipes ): void {
-		$deadline = microtime( true ) + 5.0;
-
-		while ( ! file_exists( $file ) && microtime( true ) < $deadline ) {
-			if ( ! proc_get_status( $process )['running'] ) {
-				$stdout = stream_get_contents( $pipes[1] );
-				$stderr = stream_get_contents( $pipes[2] );
-				self::fail( "Worker exited before readiness.\n{$stdout}\n{$stderr}" );
+	private function wait_for_row_lock_waiter_or_file( string $table, string $result_file, float $timeout_seconds ): void {
+		global $wpdb;
+		$deadline      = microtime( true ) + $timeout_seconds;
+		$table_pattern = '%' . $wpdb->esc_like( $table ) . '%';
+		while ( microtime( true ) < $deadline ) {
+			clearstatcache( true, $result_file );
+			if ( file_exists( $result_file ) ) {
+				return;
 			}
-			usleep( 20000 );
+			$query = $wpdb->prepare( "SELECT ID FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID <> CONNECTION_ID() AND COMMAND = 'Query' AND INFO IS NOT NULL AND INFO LIKE %s AND INFO LIKE %s LIMIT 1", '%FOR UPDATE%', $table_pattern );
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
+			if ( null !== $wpdb->get_var( $query ) ) {
+				return;
+			}
+			usleep( 5000 );
 		}
-
-		self::assertFileExists( $file, 'Worker readiness exceeded its five-second deadline.' );
-	}
-
-	/**
-	 * Wait until MySQL confirms that the worker is blocked on the named lock.
-	 */
-	private function wait_for_process_state( mysqli $connection, int $connection_id, string $expected_state ): void {
-		$deadline = microtime( true ) + 5.0;
-		$state    = null;
-
-		while ( $expected_state !== $state && microtime( true ) < $deadline ) {
-			$result = $connection->query(
-				"SELECT STATE FROM information_schema.PROCESSLIST WHERE ID = {$connection_id}"
-			);
-			$row    = $result->fetch_assoc();
-			$state  = $row['STATE'] ?? null;
-			usleep( 20000 );
-		}
-
-		self::assertSame( $expected_state, $state, 'MySQL never observed the worker waiting on the named lock.' );
 	}
 }

@@ -1,9 +1,5 @@
 <?php
-/**
- * Pending post-language remapping storage and bounded migration.
- *
- * @package PressWOW\MultiLanguage
- */
+/** @package PressWOW\MultiLanguage */
 
 declare( strict_types=1 );
 
@@ -14,290 +10,122 @@ use PressWOW\MultiLanguage\Jobs\Option_Lease;
 use RuntimeException;
 use wpdb;
 
-/**
- * Owns durable pending-remapping state, compare-and-swap mutations, and bounded migrations.
- */
 final class Pending_Remapping_Migrator {
 
 	public const META_KEY = '_pwmlang_language_remapping';
 
-	private wpdb $wpdb;
-
 	private ?Closure $persister;
-
 	private ?Closure $deleter;
 
-	public function __construct(
-		wpdb $database,
-		?callable $persister = null,
-		?callable $deleter = null
-	) {
-		$this->wpdb      = $database;
-		$this->persister = null === $persister ? null : Closure::fromCallable( $persister );
-		$this->deleter   = null === $deleter ? null : Closure::fromCallable( $deleter );
+	public function __construct( private wpdb $wpdb, ?callable $persister = null, ?callable $deleter = null ) {
+		$this->persister = null === $persister ? null : $persister( ... );
+		$this->deleter   = null === $deleter ? null : $deleter( ... );
 	}
 
-	/**
-	 * Read pending intent without relying on a possibly stale object cache.
-	 *
-	 * @return array<string, scalar>|null
-	 */
-	public function read( int $post_id ): ?array {
-		$query = $this->wpdb->prepare(
-			'SELECT meta_value FROM %i WHERE post_id = %d AND meta_key = %s ORDER BY meta_id DESC LIMIT 1',
-			$this->wpdb->postmeta,
-			$post_id,
-			self::META_KEY
-		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		return $this->decode( $this->wpdb->get_var( $query ) );
+	/** @return array<string, scalar>|null */
+	public function read( int $post_id, ?int $meta_id = null ): ?array {
+		$wpdb   = $this->wpdb;
+		$stored = null !== $meta_id
+		? $wpdb->get_var( $wpdb->prepare( 'SELECT meta_value FROM %i WHERE meta_id = %d AND post_id = %d AND meta_key = %s', $wpdb->postmeta, $meta_id, $post_id, self::META_KEY ) )
+		: $wpdb->get_var( $wpdb->prepare( 'SELECT meta_value FROM %i WHERE post_id = %d AND meta_key = %s ORDER BY meta_id DESC LIMIT 1', $wpdb->postmeta, $post_id, self::META_KEY ) );
+		$state  = is_string( $stored ) ? maybe_unserialize( $stored ) : null;
+		return is_array( $state ) ? $state : null;
 	}
 
-	/**
-	 * Persist and verify new pending intent.
-	 *
-	 * @param array<string, scalar> $state Pending operation.
-	 */
+	/** @param array<string, scalar> $state Pending operation. */
 	public function create( int $post_id, array $state ): void {
 		wp_cache_delete( $post_id, 'post_meta' );
-		if ( null === $this->persister ) {
-			$persisted = false !== update_post_meta( $post_id, self::META_KEY, $state );
-		} else {
-			$persisted = false !== ( $this->persister )( $post_id, $state );
-		}
-		if ( ! $persisted ) {
-			throw new RuntimeException( 'Post-language remapping state could not be persisted.' );
-		}
-		if ( $state !== $this->read( $post_id ) ) {
-			throw new RuntimeException( 'Post-language remapping state could not be verified.' );
+		$persisted = null === $this->persister ? false !== update_post_meta( $post_id, self::META_KEY, $state ) : false !== ( $this->persister )( $post_id, $state );
+		if ( ! $persisted || $state !== $this->read( $post_id ) ) {
+			throw new RuntimeException( ! $persisted ? 'Post-language remapping state could not be persisted.' : 'Post-language remapping state could not be verified.' );
 		}
 	}
 
 	/**
-	 * Advance only the exact operation state observed by the caller.
-	 *
 	 * @param array<string, scalar> $expected Expected operation state.
 	 * @param array<string, scalar> $next     Advanced operation state.
 	 */
 	public function replace( int $post_id, array $expected, array $next ): bool {
-		if ( ! $this->same_operation( $expected, $next ) ) {
+		$operation_id = (string) ( $expected['operation_id'] ?? '' );
+		if ( '' === $operation_id || (string) ( $next['operation_id'] ?? '' ) !== $operation_id ) {
 			return false;
 		}
-
-		$query = $this->wpdb->prepare(
-			'UPDATE %i SET meta_value = %s
-			WHERE post_id = %d AND meta_key = %s AND BINARY meta_value = BINARY %s',
-			$this->wpdb->postmeta,
-			$this->encode( $next ),
-			$post_id,
-			self::META_KEY,
-			$this->encode( $expected )
-		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		$updated = $this->wpdb->query( $query );
+		$updated = $this->cas_update( $post_id, $expected, $next, null );
 		wp_cache_delete( $post_id, 'post_meta' );
-
 		return 1 === $updated && $next === $this->read( $post_id );
 	}
 
-	/**
-	 * Delete and verify only the exact completed operation.
-	 *
-	 * @param array<string, scalar> $state Completed operation state.
-	 */
+	/** @param array<string, scalar> $state Completed operation state. */
 	public function delete( int $post_id, array $state ): bool {
 		wp_cache_delete( $post_id, 'post_meta' );
-		if ( null === $this->deleter ) {
-			$deleted = delete_post_meta( $post_id, self::META_KEY, $state );
-		} else {
-			$deleted = false !== ( $this->deleter )( $post_id, $state );
-		}
+		$deleted = null === $this->deleter ? delete_post_meta( $post_id, self::META_KEY, $state ) : false !== ( $this->deleter )( $post_id, $state );
 		wp_cache_delete( $post_id, 'post_meta' );
-
 		return $deleted && null === $this->read( $post_id );
 	}
 
-	/**
-	 * @return array{cursor:int,scanned:int,migrated:int}
-	 */
+	/** @return array{cursor: int, scanned: int, migrated: int} */
 	public function migrate_batch( string $source, string $target, int $cursor, int $limit ): array {
-		$rows     = $this->scan_rows( $cursor, $limit );
+		$wpdb     = $this->wpdb;
+		$raw      = $wpdb->get_results( $wpdb->prepare( 'SELECT meta_id, post_id FROM %i WHERE meta_key = %s AND meta_id > %d ORDER BY meta_id ASC LIMIT %d', $wpdb->postmeta, self::META_KEY, $cursor, $limit ), ARRAY_A );
+		$rows     = is_array( $raw ) ? $raw : array();
 		$migrated = 0;
+		$last_id  = $cursor;
 		foreach ( $rows as $row ) {
-			if ( $this->migrate_row( (int) $row['meta_id'], (int) $row['post_id'], $source, $target ) ) {
-				++$migrated;
+			$last_id = (int) $row['meta_id'];
+			$post_id = (int) $row['post_id'];
+			$lease   = Option_Lease::acquire( Pending_Remapping_Runner::lease_name( $post_id ), Pending_Remapping_Runner::LEASE_TTL, $wpdb );
+			if ( null === $lease ) {
+				continue;
+			}
+			try {
+				$state = $this->read( $post_id, $last_id );
+				if ( ! is_array( $state ) ) {
+					continue;
+				}
+				$next = $state;
+				foreach ( array( 'old_language', 'new_language' ) as $key ) {
+					if ( ( $next[ $key ] ?? null ) === $source ) {
+						$next[ $key ] = $target;
+					}
+				}
+				if ( $next === $state ) {
+					continue;
+				}
+				$updated = $this->cas_update( $post_id, $state, $next, $last_id );
+				if ( false === $updated ) {
+					throw new RuntimeException( 'Pending post-language remapping state could not be migrated.' );
+				}
+				if ( 1 === $updated ) {
+					wp_cache_delete( $post_id, 'post_meta' );
+					++$migrated;
+				}
+			} finally {
+				$lease->release();
 			}
 		}
-
 		return array(
-			'cursor'   => array() === $rows ? $cursor : (int) $rows[ count( $rows ) - 1 ]['meta_id'],
+			'cursor'   => $last_id,
 			'scanned'  => count( $rows ),
 			'migrated' => $migrated,
 		);
 	}
 
-	/**
-	 * Verify exact codes from authoritative serialized rows.
-	 */
 	public function has_reference( string $code ): bool {
-		return $this->has_language_reference( $code );
+		$wpdb = $this->wpdb;
+		$len  = strlen( $code );
+		$old  = '%' . $wpdb->esc_like( 's:12:"old_language";s:' . $len . ':"' . $code . '";' ) . '%';
+		$new  = '%' . $wpdb->esc_like( 's:12:"new_language";s:' . $len . ':"' . $code . '";' ) . '%';
+		return null !== $wpdb->get_var( $wpdb->prepare( 'SELECT 1 FROM %i WHERE meta_key = %s AND (meta_value LIKE %s OR meta_value LIKE %s) LIMIT 1', $wpdb->postmeta, self::META_KEY, $old, $new ) );
 	}
 
 	/**
-	 * Verify exact language references in authoritative serialized rows.
+	 * @param array<string, scalar> $expected Expected state.
+	 * @param array<string, scalar> $next     Replacement state.
 	 */
-	public function has_language_reference( string $code ): bool {
-		$length = strlen( $code );
-		$old    = '%' . $this->wpdb->esc_like( 's:12:"old_language";s:' . $length . ':"' . $code . '";' ) . '%';
-		$new    = '%' . $this->wpdb->esc_like( 's:12:"new_language";s:' . $length . ':"' . $code . '";' ) . '%';
-		$query  = $this->wpdb->prepare(
-			'SELECT 1 FROM %i
-			WHERE meta_key = %s AND (meta_value LIKE %s OR meta_value LIKE %s)
-			LIMIT 1',
-			$this->wpdb->postmeta,
-			self::META_KEY,
-			$old,
-			$new
-		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		return null !== $this->wpdb->get_var( $query );
-	}
-
-	/**
-	 * Scan raw state identities for bounded migration.
-	 *
-	 * @return array<int, array{meta_id:int,post_id:int}>
-	 */
-	public function scan_rows( int $cursor, int $limit ): array {
-		$query = $this->wpdb->prepare(
-			'SELECT meta_id, post_id FROM %i
-			WHERE meta_key = %s AND meta_id > %d
-			ORDER BY meta_id ASC LIMIT %d',
-			$this->wpdb->postmeta,
-			self::META_KEY,
-			$cursor,
-			$limit
-		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		$rows = $this->wpdb->get_results( $query, ARRAY_A );
-		if ( ! is_array( $rows ) ) {
-			return array();
-		}
-
-		return array_map(
-			static fn( array $row ): array => array(
-				'meta_id' => (int) $row['meta_id'],
-				'post_id' => (int) $row['post_id'],
-			),
-			$rows
-		);
-	}
-
-	/**
-	 * Read one exact row for a migration that already owns the post lease.
-	 *
-	 * @return array<string, scalar>|null
-	 */
-	public function read_row( int $meta_id, int $post_id ): ?array {
-		$query = $this->wpdb->prepare(
-			'SELECT meta_value FROM %i WHERE meta_id = %d AND post_id = %d AND meta_key = %s',
-			$this->wpdb->postmeta,
-			$meta_id,
-			$post_id,
-			self::META_KEY
-		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		return $this->decode( $this->wpdb->get_var( $query ) );
-	}
-
-	/**
-	 * Replace one exact row for a migration that already owns the post lease.
-	 *
-	 * @param array<string, scalar> $expected Expected operation state.
-	 * @param array<string, scalar> $next     Replacement operation state.
-	 */
-	public function replace_row( int $meta_id, int $post_id, array $expected, array $next ): bool {
-		$query = $this->wpdb->prepare(
-			'UPDATE %i SET meta_value = %s
-			WHERE meta_id = %d AND post_id = %d AND meta_key = %s
-				AND BINARY meta_value = BINARY %s',
-			$this->wpdb->postmeta,
-			$this->encode( $next ),
-			$meta_id,
-			$post_id,
-			self::META_KEY,
-			$this->encode( $expected )
-		);
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above.
-		$updated = $this->wpdb->query( $query );
-		if ( false === $updated ) {
-			throw new RuntimeException( 'Pending post-language remapping state could not be migrated.' );
-		}
-		if ( 1 === $updated ) {
-			wp_cache_delete( $post_id, 'post_meta' );
-			return true;
-		}
-
-		return false;
-	}
-
-	private function migrate_row( int $meta_id, int $post_id, string $source, string $target ): bool {
-		$lease = Option_Lease::acquire(
-			Pending_Remapping_Runner::lease_name( $post_id ),
-			Pending_Remapping_Runner::LEASE_TTL,
-			$this->wpdb
-		);
-		if ( null === $lease ) {
-			return false;
-		}
-
-		try {
-			$state = $this->read_row( $meta_id, $post_id );
-			if ( ! is_array( $state ) ) {
-				return false;
-			}
-			$next = $state;
-			foreach ( array( 'old_language', 'new_language' ) as $key ) {
-				if ( ( $next[ $key ] ?? null ) === $source ) {
-					$next[ $key ] = $target;
-				}
-			}
-			if ( $next === $state ) {
-				return false;
-			}
-
-			return $this->replace_row( $meta_id, $post_id, $state, $next );
-		} finally {
-			$lease->release();
-		}
-	}
-
-	/**
-	 * @param array<string, scalar> $expected Expected operation state.
-	 * @param array<string, scalar> $next     Replacement operation state.
-	 */
-	private function same_operation( array $expected, array $next ): bool {
-		$operation_id = (string) ( $expected['operation_id'] ?? '' );
-
-		return '' !== $operation_id && (string) ( $next['operation_id'] ?? '' ) === $operation_id;
-	}
-
-	/**
-	 * @return array<string, scalar>|null
-	 */
-	private function decode( mixed $stored ): ?array {
-		if ( ! is_string( $stored ) ) {
-			return null;
-		}
-		$state = maybe_unserialize( $stored );
-
-		return is_array( $state ) ? $state : null;
-	}
-
-	/**
-	 * @param array<string, scalar> $state Pending operation.
-	 */
-	private function encode( array $state ): string {
-		return maybe_serialize( $state );
+	private function cas_update( int $post_id, array $expected, array $next, ?int $meta_id ): int|false {
+		$wpdb = $this->wpdb;
+		return null !== $meta_id
+		? $wpdb->query( $wpdb->prepare( 'UPDATE %i SET meta_value = %s WHERE meta_id = %d AND post_id = %d AND meta_key = %s AND BINARY meta_value = BINARY %s', $wpdb->postmeta, maybe_serialize( $next ), $meta_id, $post_id, self::META_KEY, maybe_serialize( $expected ) ) )
+		: $wpdb->query( $wpdb->prepare( 'UPDATE %i SET meta_value = %s WHERE post_id = %d AND meta_key = %s AND BINARY meta_value = BINARY %s', $wpdb->postmeta, maybe_serialize( $next ), $post_id, self::META_KEY, maybe_serialize( $expected ) ) );
 	}
 }

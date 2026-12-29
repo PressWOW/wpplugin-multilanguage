@@ -43,7 +43,7 @@
         "test:unit": "phpunit --configuration qa/phpunittests/phpunit.xml.dist",
         "test:integration": [
             "Composer\\Config::disableProcessTimeout",
-            "npm run test:php --"
+            "pnpm run test:php"
         ],
         "test": [
             "@test:unit",

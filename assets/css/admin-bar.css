@@ -24,20 +24,13 @@
 }
 
 #wpadminbar .pwmlang-admin-bar__globe {
-	align-items: center;
-	display: inline-flex;
+	display: inline-grid;
+	fill: currentcolor;
 	float: none;
 	height: 16px;
-	justify-content: center;
-	line-height: 16px;
 	margin: 0;
 	padding: 0;
-	width: 16px;
-}
-
-#wpadminbar .pwmlang-admin-bar__globe svg {
-	fill: currentcolor;
-	height: 16px;
+	place-items: center;
 	width: 16px;
 }
 

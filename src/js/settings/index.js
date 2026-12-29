@@ -1,495 +1,427 @@
 import apiFetch from '@wordpress/api-fetch';
+import { __, sprintf } from '@wordpress/i18n';
 
-/**
- * Enhance native settings tabs while preserving normal links and forms.
- *
- * @param {Document|HTMLElement}                   root     DOM root.
- * @param {((...args: unknown[]) => unknown)|null} onUpdate Called with the ordered language codes.
- */
+const $ = ( r, s ) => r.querySelector( s );
+const $$ = ( r, s ) => [ ...r.querySelectorAll( s ) ];
+const NOTICES = [ 'notice-success', 'notice-error', 'notice-info' ];
+const STATUS_CLASS = { error: 'notice-error', saved: 'notice-success' };
+const FIELDS = [ 'code', 'locale', 'name', 'native_name', 'direction', 'flag' ];
+
 export function initLanguageOrdering( root = document, onUpdate = null ) {
-	const table = root.querySelector( '[data-pwmlang-language-order]' );
-	const jQuery = window.jQuery;
-	if (
-		! table ||
-		'true' === table.dataset.pwmlangOrderingReady ||
-		! jQuery?.fn ||
-		'function' !== typeof jQuery.fn.sortable
-	) {
+	const table = $( root, '[data-pwmlang-language-order]' );
+	const body = table?.tBodies?.[ 0 ];
+	if ( ! table || ! body || table.dataset.pwmlangOrderingReady ) {
 		return;
 	}
 
-	const body = table.tBodies[ 0 ];
-	if ( ! body ) {
-		return;
-	}
+	const doc = table.ownerDocument;
+	const rows = () => $$( body, ':scope > tr[data-pwmlang-language-row]' );
+	const codes = () => rows().map( ( r ) => r.dataset.pwmlangLanguageRow );
 
-	const primaryRows = () => [
-		...body.querySelectorAll( ':scope > tr[data-pwmlang-language-row]' ),
-	];
-	const editorFor = ( code ) =>
-		[ ...body.children ].find(
-			( row ) => row.dataset.pwmlangLanguageEditor === code
+	const pairRows = ( list = rows() ) => {
+		const eds = new Map(
+			[ ...body.children ]
+				.filter( ( r ) => r.dataset.pwmlangLanguageEditor )
+				.map( ( r ) => [ r.dataset.pwmlangLanguageEditor, r ] )
 		);
-	const pairRows = () => {
-		primaryRows().forEach( ( row, index ) => {
-			const editor = editorFor( row.dataset.pwmlangLanguageRow );
-			body.appendChild( row );
-			if ( editor ) {
-				body.appendChild( editor );
-			}
-			row.classList.toggle( 'alternate', 1 === index % 2 );
-			editor?.classList.toggle( 'alternate', 1 === index % 2 );
-		} );
+		body.append(
+			...list.flatMap( ( r, i ) => {
+				const ed = eds.get( r.dataset.pwmlangLanguageRow );
+				const alt = i % 2 === 1;
+				r.classList.toggle( 'alternate', alt );
+				ed?.classList.toggle( 'alternate', alt );
+				return ed ? [ r, ed ] : [ r ];
+			} )
+		);
 	};
-	const orderedCodes = () =>
-		primaryRows().map( ( row ) => row.dataset.pwmlangLanguageRow );
-	const restoreOrder = ( codes ) => {
-		codes.forEach( ( code ) => {
-			const row = primaryRows().find(
-				( candidate ) => candidate.dataset.pwmlangLanguageRow === code
-			);
-			const editor = editorFor( code );
-			if ( row ) {
-				body.appendChild( row );
-			}
-			if ( editor ) {
-				body.appendChild( editor );
-			}
-		} );
-		pairRows();
+
+	const reorder = ( list, from, to ) => {
+		list.splice( to, 0, list.splice( from, 1 )[ 0 ] );
+		pairRows( list );
 	};
-	let confirmedOrder = orderedCodes();
-	table.dataset.pwmlangOrderingReady = 'true';
-	pairRows();
-	jQuery( body ).sortable( {
-		items: '> tr[data-pwmlang-language-row]',
-		handle: '[data-pwmlang-drag-handle]',
-		axis: 'y',
-		containment: table,
-		cancel: 'input, textarea, button:not([data-pwmlang-drag-handle]), select, option, a',
-		distance: 2,
-		opacity: 0.8,
-		tolerance: 'pointer',
-		start( event, ui ) {
-			ui.placeholder.height( ui.item.outerHeight() );
-		},
-		helper( event, row ) {
-			row.children().each( function () {
-				const cell = jQuery( this );
-				cell.width( cell.width() );
-			} );
-			return row;
-		},
-		stop( event, ui ) {
-			ui.item.children().css( 'width', '' );
-		},
-		update() {
-			pairRows();
-			if ( 'function' !== typeof onUpdate ) {
-				confirmedOrder = orderedCodes();
-				return;
-			}
-			const requestedOrder = orderedCodes();
-			Promise.resolve( onUpdate( requestedOrder ) )
-				.then( () => {
-					confirmedOrder = requestedOrder;
-				} )
-				.catch( () => restoreOrder( confirmedOrder ) );
-		},
-	} );
-}
 
-const formatMessage = ( template, first, second ) =>
-	template.replace( '%1$s', first ).replace( '%2$s', second );
-
-function initLanguageMutations( root, closeEditor ) {
-	const container = root.querySelector( '[data-pwmlang-language-settings]' );
-	const config =
-		'undefined' === typeof window ? {} : window.pwmlangSettings || {};
-	if ( ! container || ! config.settingsPath || ! config.nonce ) {
-		return;
-	}
-
-	const status = container.querySelector( '[data-pwmlang-settings-status]' );
-	const showStatus = ( state, message ) => {
-		if ( ! status ) {
+	let confirmed = codes();
+	const commit = () => {
+		const next = codes();
+		if ( next.join() === confirmed.join() ) {
 			return;
 		}
-		status.hidden = false;
-		status.classList.remove(
-			'notice-success',
-			'notice-error',
-			'notice-info'
-		);
-		let noticeClass = 'notice-info';
-		if ( 'error' === state ) {
-			noticeClass = 'notice-error';
-		} else if ( 'saved' === state ) {
-			noticeClass = 'notice-success';
+		if ( typeof onUpdate !== 'function' ) {
+			confirmed = next;
+			return;
 		}
-		status.classList.add( noticeClass );
-		status.setAttribute( 'role', 'error' === state ? 'alert' : 'status' );
-		const messageNode = status.querySelector( 'p' ) || status;
-		messageNode.textContent = message;
-		if ( 'error' === state ) {
-			status.focus();
+		Promise.resolve( onUpdate( next ) )
+			.then( () => ( confirmed = next ) )
+			.catch( () => {
+				const map = new Map(
+					rows().map( ( r ) => [ r.dataset.pwmlangLanguageRow, r ] )
+				);
+				pairRows(
+					confirmed.map( ( c ) => map.get( c ) ).filter( Boolean )
+				);
+			} );
+	};
+
+	table.dataset.pwmlangOrderingReady = 'true';
+	pairRows();
+
+	body.addEventListener( 'pointerdown', ( e ) => {
+		const h =
+			e.button === 0 &&
+			e.target.closest?.( '[data-pwmlang-drag-handle]' );
+		const dragged = h && h.closest( 'tr[data-pwmlang-language-row]' );
+		if ( ! dragged ) {
+			return;
 		}
-	};
-	const request = ( data ) =>
-		apiFetch( {
-			path: config.settingsPath,
-			method: 'POST',
-			headers: { 'X-WP-Nonce': config.nonce },
-			data,
-		} );
-	let queue = Promise.resolve();
-	const enqueue = ( operation, onSuccess, onFailure ) => {
-		showStatus( 'saving', config.savingMessage || 'Saving…' );
-		const current = queue.then( operation );
-		queue = current.catch( () => undefined );
-		current
-			.then( ( response ) => {
-				onSuccess?.( response );
-				showStatus( 'saved', config.savedMessage || 'Saved.' );
-			} )
-			.catch( ( error ) => {
-				onFailure?.( error );
-				showStatus(
-					'error',
-					error?.message ||
-						config.failedMessage ||
-						'The language change could not be saved.'
-				);
+		e.preventDefault();
+		const toggleDrag = ( on ) => {
+			dragged.classList.toggle( 'pwmlang-row--dragging', on );
+			table.classList.toggle( 'pwmlang-languages--reordering', on );
+		};
+		toggleDrag( true );
+		const ac = new AbortController();
+		const opt = { signal: ac.signal };
+		const onMove = ( { clientY: y } ) => {
+			const list = rows();
+			const from = list.indexOf( dragged );
+			const to = list.findIndex( ( row, i ) => {
+				const { top, height } = row.getBoundingClientRect();
+				const mid = top + height / 2;
+				return row !== dragged && ( from < i ? y >= mid : y <= mid );
 			} );
-
-		return current;
-	};
-	const fieldValue = ( editor, code, field ) =>
-		editor.querySelector( `[name="languages[${ code }][${ field }]"]` )
-			?.value || '';
-
-	container
-		.querySelectorAll( '[data-pwmlang-save-language]' )
-		.forEach( ( button ) => {
-			const code = button.dataset.pwmlangSaveLanguage;
-			const editor = root.querySelector(
-				`[data-pwmlang-language-editor="${ code }"]`
-			);
-			if ( ! editor ) {
-				return;
+			if ( to >= 0 ) {
+				reorder( list, from, to );
 			}
-			button.addEventListener( 'click', () => {
-				const targetCode = fieldValue( editor, code, 'code' );
-				const language = {
-					locale: fieldValue( editor, code, 'locale' ),
-					name: fieldValue( editor, code, 'name' ),
-					native_name: fieldValue( editor, code, 'native_name' ),
-					direction: fieldValue( editor, code, 'direction' ),
-					flag:
-						editor.querySelector(
-							`[name="languages[${ code }][flag]"]:checked`
-						)?.value || '',
-				};
-				button.disabled = true;
-				enqueue(
-					async () => {
-						const response = await request( {
-							action: 'update_language',
-							code,
-							language,
-						} );
-						if ( targetCode !== code ) {
-							return request( {
-								action: 'change_code',
-								code,
-								target_code: targetCode,
-							} );
-						}
-						return response;
-					},
-					() => {
-						button.disabled = false;
-						const row = root.querySelector(
-							`[data-pwmlang-language-row="${ code }"]`
-						);
-						const nativeName = row?.querySelector(
-							'[data-pwmlang-language-native]'
-						);
-						const metadata = row?.querySelector(
-							'[data-pwmlang-language-meta]'
-						);
-						const locale = row?.querySelector(
-							'[data-pwmlang-language-locale]'
-						);
-						if ( nativeName ) {
-							nativeName.textContent = language.native_name;
-						}
-						if ( metadata ) {
-							metadata.textContent = `${
-								language.name
-							} · ${ targetCode.toUpperCase() }`;
-						}
-						if ( locale ) {
-							locale.textContent = language.locale;
-						}
-						closeEditor( code );
-					},
-					() => {
-						button.disabled = false;
-					}
-				);
-			} );
-		} );
-
-	container
-		.querySelectorAll( '[data-pwmlang-active-language]' )
-		.forEach( ( checkbox ) => {
-			let confirmed = checkbox.checked;
-			checkbox.addEventListener( 'change', () => {
-				const requested = checkbox.checked;
-				checkbox.disabled = true;
-				enqueue(
-					() =>
-						request( {
-							action: 'activate_language',
-							code: checkbox.dataset.pwmlangActiveLanguage,
-							active: requested,
-						} ),
-					() => {
-						confirmed = requested;
-						checkbox.defaultChecked = requested;
-						checkbox.disabled = false;
-					},
-					() => {
-						checkbox.checked = confirmed;
-						checkbox.disabled = false;
-					}
-				);
-			} );
-		} );
-
-	const defaultControls = [
-		...container.querySelectorAll( '[data-pwmlang-default-language]' ),
-	];
-	let confirmedDefault = defaultControls.find(
-		( control ) => control.checked
-	)?.dataset.pwmlangDefaultLanguage;
-	defaultControls.forEach( ( radio ) => {
-		radio.addEventListener( 'change', () => {
-			if ( ! radio.checked ) {
-				return;
-			}
-			const requested = radio.dataset.pwmlangDefaultLanguage;
-			defaultControls.forEach( ( control ) => {
-				control.disabled = true;
-			} );
-			enqueue(
-				() => request( { action: 'set_default', code: requested } ),
-				() => {
-					confirmedDefault = requested;
-					defaultControls.forEach( ( control ) => {
-						control.defaultChecked =
-							control.dataset.pwmlangDefaultLanguage ===
-							requested;
-						control.disabled = false;
-					} );
-					container
-						.querySelectorAll( '[data-pwmlang-delete-language]' )
-						.forEach( ( link ) => {
-							link.hidden =
-								link.dataset.pwmlangDeleteLanguage ===
-								requested;
-						} );
-					container
-						.querySelectorAll(
-							'[data-pwmlang-default-delete-note]'
-						)
-						.forEach( ( note ) => {
-							note.hidden =
-								note.dataset.pwmlangDefaultDeleteNote !==
-								requested;
-						} );
-				},
-				() => {
-					defaultControls.forEach( ( control ) => {
-						control.checked =
-							control.dataset.pwmlangDefaultLanguage ===
-							confirmedDefault;
-						control.disabled = false;
-					} );
-				}
-			);
-		} );
+		};
+		const onEnd = () => {
+			ac.abort();
+			toggleDrag( false );
+			commit();
+		};
+		doc.addEventListener( 'pointermove', onMove, opt );
+		doc.addEventListener( 'pointerup', onEnd, opt );
+		doc.addEventListener( 'pointercancel', onEnd, opt );
 	} );
 
-	initLanguageOrdering( root, ( codes ) =>
-		enqueue(
-			() => request( { action: 'reorder_languages', codes } ),
-			null,
-			null
-		)
+	body.addEventListener( 'keydown', ( e ) => {
+		const delta = { ArrowUp: -1, ArrowDown: 1 }[ e.key ];
+		const h = delta && e.target.closest?.( '[data-pwmlang-drag-handle]' );
+		const row = h?.closest( 'tr[data-pwmlang-language-row]' );
+		const list = row ? rows() : [];
+		const from = list.indexOf( row );
+		const to = from + delta;
+		if ( ! row || to < 0 || to >= list.length ) {
+			return;
+		}
+		e.preventDefault();
+		reorder( list, from, to );
+		h.focus();
+		commit();
+	} );
+}
+
+function showStatus( status, state, msg ) {
+	if ( ! status ) {
+		return;
+	}
+	status.hidden = false;
+	status.classList.remove( ...NOTICES );
+	status.classList.add( STATUS_CLASS[ state ] || 'notice-info' );
+	status.setAttribute( 'role', state === 'error' ? 'alert' : 'status' );
+	( $( status, 'p' ) || status ).textContent = msg;
+	if ( state === 'error' ) {
+		status.focus();
+	}
+}
+
+function syncDefaultUi( box, radios, code ) {
+	radios.forEach(
+		( c ) =>
+			( c.defaultChecked = c.dataset.pwmlangDefaultLanguage === code )
+	);
+	const toggle = ( sel, key, match ) =>
+		$$( box, sel ).forEach(
+			( n ) => ( n.hidden = ( n.dataset[ key ] === code ) === match )
+		);
+	toggle( '[data-pwmlang-delete-language]', 'pwmlangDeleteLanguage', true );
+	toggle(
+		'[data-pwmlang-default-delete-note]',
+		'pwmlangDefaultDeleteNote',
+		false
 	);
 }
 
-function initLanguageDeletionConfirmation( root ) {
-	root.querySelectorAll( '[data-pwmlang-confirm-language-deletion]' ).forEach(
-		( form ) => {
-			form.addEventListener( 'submit', ( event ) => {
-				const replacement = form.elements.namedItem( 'replacement' );
-				const option =
-					replacement?.options?.[ replacement.selectedIndex ];
-				if ( ! replacement?.value || ! option ) {
-					return;
-				}
-				const template =
-					window.pwmlangSettings?.deleteConfirmMessage ||
-					'Delete %1$s and move its content to %2$s?';
-				const message = formatMessage(
-					template,
-					form.dataset.pwmlangLanguageName || '',
-					option.textContent.trim()
-				);
-				// eslint-disable-next-line no-alert -- The approved destructive action uses the browser's native confirmation.
-				if ( ! window.confirm( message ) ) {
-					event.preventDefault();
-				}
-			} );
+function updateRowDisplay( root, code, lang, targetCode ) {
+	const row = $( root, `[data-pwmlang-language-row="${ code }"]` );
+	if ( ! row ) {
+		return;
+	}
+	const vals = {
+		native: lang.native_name,
+		meta: `${ lang.name } · ${ targetCode.toUpperCase() }`,
+		locale: lang.locale,
+	};
+	Object.entries( vals ).forEach( ( [ k, v ] ) => {
+		const el = $( row, `[data-pwmlang-language-${ k }]` );
+		if ( el ) {
+			el.textContent = v;
 		}
+	} );
+}
+
+function initLanguageMutations( root, closeEditor ) {
+	const box = $( root, '[data-pwmlang-language-settings]' );
+	const cfg =
+		typeof window === 'undefined' ? {} : window.pwmlangSettings || {};
+	if ( ! box || ! cfg.settingsPath || ! cfg.nonce ) {
+		return;
+	}
+
+	const status = $( box, '[data-pwmlang-settings-status]' );
+	const post = ( data ) =>
+		apiFetch( {
+			path: cfg.settingsPath,
+			method: 'POST',
+			headers: { 'X-WP-Nonce': cfg.nonce },
+			data,
+		} );
+
+	let queue = Promise.resolve();
+	const mutate = ( op, { controls = [], onSuccess, onError } = {} ) => {
+		const setDis = ( d ) => controls.forEach( ( c ) => ( c.disabled = d ) );
+		setDis( true );
+		showStatus(
+			status,
+			'saving',
+			cfg.savingMessage || __( 'Saving…', 'presswow-multilanguage' )
+		);
+		const cur = queue.then(
+			typeof op === 'function' ? op : () => post( op )
+		);
+		queue = cur.catch( () => undefined );
+		const fail =
+			cfg.failedMessage ||
+			__(
+				'The language change could not be saved.',
+				'presswow-multilanguage'
+			);
+		cur.then( ( res ) => {
+			onSuccess?.( res );
+			setDis( false );
+			showStatus(
+				status,
+				'saved',
+				cfg.savedMessage || __( 'Saved.', 'presswow-multilanguage' )
+			);
+		} ).catch( ( err ) => {
+			onError?.( err );
+			setDis( false );
+			showStatus( status, 'error', err?.message || fail );
+		} );
+		return cur;
+	};
+
+	box.addEventListener( 'click', ( e ) => {
+		const btn = e.target.closest?.( '[data-pwmlang-save-language]' );
+		const code = btn?.dataset.pwmlangSaveLanguage;
+		const ed =
+			code && $( root, `[data-pwmlang-language-editor="${ code }"]` );
+		if ( ! ed ) {
+			return;
+		}
+		const val = ( k, s = '' ) =>
+			$( ed, `[name="languages[${ code }][${ k }]"]${ s }` )?.value || '';
+		const nextCode = val( 'code' );
+		const lang = Object.fromEntries(
+			FIELDS.slice( 1 ).map( ( k ) => [
+				k,
+				val( k, k === 'flag' ? ':checked' : '' ),
+			] )
+		);
+		mutate(
+			async () => {
+				const res = await post( {
+					action: 'update_language',
+					code,
+					language: lang,
+				} );
+				return nextCode !== code
+					? post( {
+							action: 'change_code',
+							code,
+							target_code: nextCode,
+						} )
+					: res;
+			},
+			{
+				controls: [ btn ],
+				onSuccess: () => {
+					updateRowDisplay( root, code, lang, nextCode );
+					closeEditor( code );
+				},
+			}
+		);
+	} );
+
+	box.addEventListener(
+		'change',
+		( e ) => {
+			const el = e.target;
+			if ( el.matches?.( '[data-pwmlang-active-language]' ) ) {
+				const active = el.checked;
+				mutate(
+					{
+						action: 'activate_language',
+						code: el.dataset.pwmlangActiveLanguage,
+						active,
+					},
+					{
+						controls: [ el ],
+						onSuccess: () => ( el.defaultChecked = active ),
+						onError: () => ( el.checked = el.defaultChecked ),
+					}
+				);
+			} else if (
+				el.matches?.( '[data-pwmlang-default-language]' ) &&
+				el.checked
+			) {
+				const code = el.dataset.pwmlangDefaultLanguage;
+				const radios = $$( box, '[data-pwmlang-default-language]' );
+				mutate(
+					{ action: 'set_default', code },
+					{
+						controls: radios,
+						onSuccess: () => syncDefaultUi( box, radios, code ),
+						onError: () =>
+							radios.forEach(
+								( c ) => ( c.checked = c.defaultChecked )
+							),
+					}
+				);
+			}
+		},
+		true
 	);
+
+	initLanguageOrdering( root, ( list ) =>
+		mutate( { action: 'reorder_languages', codes: list } )
+	);
+}
+
+function handleDeleteConfirm( e ) {
+	const form = e.currentTarget;
+	const rep = form.elements.namedItem( 'replacement' );
+	const opt = rep?.options?.[ rep.selectedIndex ];
+	if ( ! rep?.value || ! opt ) {
+		return;
+	}
+	const tpl =
+		window.pwmlangSettings?.deleteConfirmMessage ||
+		/* translators: 1: Language being deleted. 2: Replacement language. */
+		__(
+			'Delete %1$s and move its content to %2$s? This cannot be undone after reassignment starts.',
+			'presswow-multilanguage'
+		);
+	const msg = sprintf(
+		tpl,
+		form.dataset.pwmlangLanguageName || '',
+		opt.textContent.trim()
+	);
+	// eslint-disable-next-line no-alert -- Approved native confirmation for destructive deletion.
+	if ( ! window.confirm( msg ) ) {
+		e.preventDefault();
+	}
+}
+
+function handlePresetChange( e ) {
+	const sel = e.currentTarget;
+	const form = sel.closest( 'form' );
+	if ( ! form ) {
+		return;
+	}
+	if ( sel.value === 'custom' ) {
+		const d = $( form, '[data-pwmlang-language-details]' );
+		if ( d ) {
+			d.open = true;
+		}
+		form.elements.namedItem( 'language[code]' )?.focus();
+		return;
+	}
+	const raw = sel.options[ sel.selectedIndex ]?.dataset.language;
+	if ( ! raw ) {
+		return;
+	}
+	const lang = JSON.parse( raw );
+	FIELDS.forEach( ( f ) => {
+		const c = form.elements.namedItem( `language[${ f }]` );
+		if ( c ) {
+			c.value = lang[ f ] || '';
+		}
+	} );
 }
 
 export function initSettings( root = document ) {
-	root.querySelectorAll( '[data-pwmlang-tabs]' ).forEach( ( container ) => {
-		const tabs = [ ...container.querySelectorAll( '[role="tab"]' ) ];
-		tabs.forEach( ( tab, index ) => {
-			tab.addEventListener( 'keydown', ( event ) => {
-				if (
-					! [ 'ArrowLeft', 'ArrowRight', 'Home', 'End' ].includes(
-						event.key
-					)
-				) {
-					return;
-				}
-				event.preventDefault();
-				let target = index;
-				if ( event.key === 'ArrowRight' ) {
-					target = ( index + 1 ) % tabs.length;
-				} else if ( event.key === 'ArrowLeft' ) {
-					target = ( index - 1 + tabs.length ) % tabs.length;
-				} else if ( event.key === 'Home' ) {
-					target = 0;
-				} else {
-					target = tabs.length - 1;
-				}
-				if ( tabs[ target ].tagName === 'A' ) {
-					tabs.forEach( ( candidate, candidateIndex ) => {
-						candidate.tabIndex = candidateIndex === target ? 0 : -1;
-					} );
-					tabs[ target ].focus();
-					return;
-				}
-				tabs.forEach( ( candidate, candidateIndex ) => {
-					const active = candidateIndex === target;
-					candidate.setAttribute(
-						'aria-selected',
-						active ? 'true' : 'false'
-					);
-					candidate.tabIndex = active ? 0 : -1;
-					const panel = root.querySelector(
-						`#${ candidate.getAttribute( 'aria-controls' ) }`
-					);
-					if ( panel ) {
-						panel.hidden = ! active;
-					}
-				} );
-				tabs[ target ].focus();
-			} );
+	$$( root, '[data-pwmlang-tabs]' ).forEach( ( bar ) => {
+		const tabs = $$( bar, '[role="tab"]' );
+		bar.addEventListener( 'keydown', ( e ) => {
+			const i = tabs.indexOf( e.target );
+			const n = tabs.length;
+			const next =
+				i < 0
+					? undefined
+					: {
+							ArrowRight: ( i + 1 ) % n,
+							ArrowLeft: ( i - 1 + n ) % n,
+							Home: 0,
+							End: n - 1,
+						}[ e.key ];
+			if ( next === undefined ) {
+				return;
+			}
+			e.preventDefault();
+			tabs.forEach(
+				( t, idx ) => ( t.tabIndex = idx === next ? 0 : -1 )
+			);
+			tabs[ next ].focus();
 		} );
 	} );
 
-	const editorClosers = new Map();
-	root.querySelectorAll( '[data-pwmlang-edit-language]' ).forEach(
-		( button ) => {
-			const code = button.getAttribute( 'data-pwmlang-edit-language' );
-			const editor = root.querySelector(
-				`#pwmlang-language-editor-${ code }`
-			);
-			if ( ! editor ) {
-				return;
-			}
-			editor.hidden = true;
-			const setOpen = ( open ) => {
-				editor.hidden = ! open;
-				button.setAttribute( 'aria-expanded', open ? 'true' : 'false' );
-				if ( open ) {
-					editor.querySelector( 'input, select, button' )?.focus();
-				} else {
-					button.focus();
-				}
-			};
-			editorClosers.set( code, () => setOpen( false ) );
-			button.addEventListener( 'click', () => {
-				setOpen( 'true' !== button.getAttribute( 'aria-expanded' ) );
-			} );
-			root.querySelector(
-				`[data-pwmlang-close-language="${ code }"]`
-			)?.addEventListener( 'click', () => setOpen( false ) );
+	const closers = new Map();
+	$$( root, '[data-pwmlang-edit-language]' ).forEach( ( btn ) => {
+		const code = btn.dataset.pwmlangEditLanguage;
+		const ed = $( root, `#pwmlang-language-editor-${ code }` );
+		if ( ! ed ) {
+			return;
 		}
-	);
+		ed.hidden = true;
+		const setOpen = ( open ) => {
+			ed.hidden = ! open;
+			btn.setAttribute( 'aria-expanded', String( open ) );
+			( open ? $( ed, 'input, select, button' ) : btn )?.focus();
+		};
+		closers.set( code, () => setOpen( false ) );
+		btn.addEventListener( 'click', () =>
+			setOpen( btn.getAttribute( 'aria-expanded' ) !== 'true' )
+		);
+	} );
 
-	initLanguageMutations( root, ( code ) => editorClosers.get( code )?.() );
-	if ( ! root.querySelector( '[data-pwmlang-language-settings]' ) ) {
+	initLanguageMutations( root, ( c ) => closers.get( c )?.() );
+	if ( ! $( root, '[data-pwmlang-language-settings]' ) ) {
 		initLanguageOrdering( root );
 	}
-	initLanguageDeletionConfirmation( root );
-
-	root.querySelectorAll( '[data-pwmlang-language-preset]' ).forEach(
-		( select ) => {
-			select.addEventListener( 'change', () => {
-				const option = select.options[ select.selectedIndex ];
-				const form = select.closest( 'form' );
-				const details = form?.querySelector(
-					'[data-pwmlang-language-details]'
-				);
-				if ( ! form ) {
-					return;
-				}
-				if ( 'custom' === select.value ) {
-					if ( details ) {
-						details.open = true;
-					}
-					form.elements.namedItem( 'language[code]' )?.focus();
-					return;
-				}
-				if ( ! option?.dataset.language ) {
-					return;
-				}
-				const language = JSON.parse( option.dataset.language );
-				[
-					'code',
-					'locale',
-					'name',
-					'native_name',
-					'direction',
-					'flag',
-				].forEach( ( field ) => {
-					const control = form.elements.namedItem(
-						`language[${ field }]`
-					);
-					if ( control ) {
-						control.value = language[ field ] || '';
-					}
-				} );
-			} );
-		}
+	$$( root, '[data-pwmlang-confirm-language-deletion]' ).forEach( ( f ) =>
+		f.addEventListener( 'submit', handleDeleteConfirm )
+	);
+	$$( root, '[data-pwmlang-language-preset]' ).forEach( ( s ) =>
+		s.addEventListener( 'change', handlePresetChange )
 	);
 
-	const error = root.querySelector( '[data-pwmlang-error]' );
-	if ( error ) {
-		error.setAttribute( 'role', 'alert' );
-		error.focus();
-		if ( 'undefined' !== typeof window ) {
-			window.addEventListener( 'load', () => error.focus(), {
+	const err = $( root, '[data-pwmlang-error]' );
+	if ( err ) {
+		err.setAttribute( 'role', 'alert' );
+		err.focus();
+		if ( typeof window !== 'undefined' ) {
+			window.addEventListener( 'load', () => err.focus(), {
 				once: true,
 			} );
 		}
@@ -497,11 +429,10 @@ export function initSettings( root = document ) {
 }
 
 if ( typeof document !== 'undefined' ) {
+	const start = () => initSettings( document );
 	if ( document.readyState === 'loading' ) {
-		document.addEventListener( 'DOMContentLoaded', () =>
-			initSettings( document )
-		);
+		document.addEventListener( 'DOMContentLoaded', start );
 	} else {
-		initSettings( document );
+		start();
 	}
 }
